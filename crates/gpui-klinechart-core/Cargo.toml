@@ -1,0 +1,12 @@
+[package]
+name = "gpui-klinechart-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Framework-agnostic K-line engine for gpui-klinechart (zero GPUI dependency)"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

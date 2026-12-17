@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/gpui-klinechart-core",
+  "crates/gpui-klinechart",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/rionnw/gpui-klinechart"
+
+[workspace.dependencies]
+gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.1.0-alpha.1" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

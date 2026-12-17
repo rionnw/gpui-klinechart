@@ -1,0 +1,18 @@
+[package]
+name = "gpui-klinechart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone cross-platform GPUI K-line chart component library"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional analytics modules (payoff / vol curve / equity).
+analytics = []
+
+[dependencies]
+gpui-klinechart-core.workspace = true
