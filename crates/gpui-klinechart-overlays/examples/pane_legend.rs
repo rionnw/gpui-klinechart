@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueScaleMode, ValueSeries};
 use gpui_klinechart::{
@@ -418,6 +419,7 @@ impl Render for PaneLegendView {
         let btn = |id: &'static str, label: String| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(4.0))
@@ -568,7 +570,14 @@ impl Render for PaneLegendView {
                             ),
                     ),
             )
-            .child(div().flex_1().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

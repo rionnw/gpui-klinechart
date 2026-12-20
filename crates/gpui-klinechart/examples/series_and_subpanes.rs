@@ -6,6 +6,7 @@
 //! Run with:
 //! `cargo run -p gpui-klinechart --example series_and_subpanes`
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueSeries};
 use gpui_klinechart::{
@@ -320,9 +321,10 @@ fn toolbar_button(
     border: Rgba,
     bg: Rgba,
     text: Rgba,
-) -> Stateful<Div> {
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement {
     div()
         .id(id)
+        .test_support()
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(4.0))
@@ -417,7 +419,15 @@ impl Render for SeriesSubpanesView {
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme)),
                     ),
             )
-            .child(div().flex_1().min_h_0().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

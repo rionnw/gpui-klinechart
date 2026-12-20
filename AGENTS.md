@@ -252,8 +252,9 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 - Avoid per-frame `Vec` clones and repeated color conversions; parsed GPUI
   style caches should be keyed by style revision once a renderer exists.
 - Headless entity interaction tests live in `src/chart_entity_tests.rs` and use
-  the dev-only `gpui-kit` `test-support` feature; keep `test-support` out of
-  normal dependencies and never enable `component`.
+  the dev-only `gpui-kit` `test-support` feature (and `driver` for real-window
+  example verification); keep both out of normal dependencies and never enable
+  `component`.
 - Performance smoke tests are `#[ignore]` and run in release:
 
 ```bash
@@ -279,6 +280,8 @@ done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py
+python3 scripts/verify-examples.py              # 7 core interactive GUI examples + GPU screenshots
+python3 scripts/verify-examples.py --suite all  # all 18 examples (16 GUI + 2 CLI; screenshots skipped on Windows)
 ```
 
 - Add unit tests for new behavior, error paths, and incremental-vs-rebuild

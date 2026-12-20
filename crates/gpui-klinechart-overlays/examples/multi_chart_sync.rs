@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, CrosshairMode, KLineChart, PaneId};
@@ -468,6 +469,7 @@ impl Render for MultiChartSyncView {
         let btn = |id: &'static str, label: String| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(4.0))
@@ -587,6 +589,8 @@ impl Render for MultiChartSyncView {
             )
             .child(
                 div()
+                    .id("chart-host")
+                    .test_support()
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()

@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ChartModel, ValueScale, ValueScaleMode};
 use gpui_klinechart::{
@@ -215,6 +216,7 @@ impl Render for StatelessPreviewView {
                     .child(
                         div()
                             .id("toggle-theme")
+                            .test_support()
                             .px(px(9.0))
                             .py(px(3.0))
                             .rounded(px(4.0))
@@ -232,6 +234,8 @@ impl Render for StatelessPreviewView {
             )
             .child(
                 div()
+                    .id("chart-host")
+                    .test_support()
                     .flex()
                     .flex_col()
                     .flex_1()
