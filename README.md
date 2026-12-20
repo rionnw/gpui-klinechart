@@ -8,7 +8,7 @@ A standalone, embeddable **cross-platform GPUI K-line chart component library**
 for Rust desktop applications. It is independent of any trading terminal,
 broker integration, storage, or runtime.
 
-> Early development (`0.2.0`): public APIs are not stable before `1.0.0`.
+> Early development (`0.1.0`): public APIs are not stable before `1.0.0`.
 
 ## GPUI & `gpui-kit` Compatibility
 
@@ -37,7 +37,7 @@ Add the chart crate and `gpui-kit` (engine only, no `component` feature) to
 
 ```toml
 [dependencies]
-# Not yet published to crates.io (use `gpui-klinechart = "0.2"` once released).
+# Not yet published to crates.io (use `gpui-klinechart = "0.1"` once released).
 gpui-klinechart = { git = "https://github.com/rionnw/gpui-klinechart" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 ```
