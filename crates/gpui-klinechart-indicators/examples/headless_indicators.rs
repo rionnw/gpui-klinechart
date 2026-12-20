@@ -1,19 +1,22 @@
 //! Pure headless (zero-GPUI) indicator engine example.
 //!
-//! Demonstrates `BarStore`, `IndicatorManager` with all 14 built-in `Send`
+//! Demonstrates `BarStore`, `IndicatorManager` with all 19 built-in `Send`
 //! indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`,
-//! `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`), a custom
-//! incremental [`Indicator`] implementation (`MidRangeIndicator`),
-//! `sync_all_into` incremental updates, `try_sync_plot_to_value_series`, and
-//! moving the manager onto a worker thread.
+//! `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`, `StochRsi`,
+//! `Adx`, `ParabolicSar`, `KeltnerChannel`, `WilliamsR`), a
+//! [`DerivedIndicator`] (`SMA(9) of RSI(14)`), a custom incremental
+//! [`Indicator`] implementation (`MidRangeIndicator`), `sync_all_into`
+//! incremental updates, `try_sync_plot_to_value_series`, and moving the
+//! manager onto a worker thread.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-indicators --no-default-features --example headless_indicators`
 
 use gpui_klinechart_core::{Bar, BarStore, ValueSeries};
 use gpui_klinechart_indicators::{
-    Atr, Boll, Cci, Donchian, Ema, Ichimoku, Indicator, IndicatorError, IndicatorManager,
-    IndicatorPlot, IndicatorUpdate, Kdj, Macd, Obv, Rsi, Sma, SuperTrend, Volume, Vwap,
+    Adx, Atr, Boll, Cci, DerivedIndicator, Donchian, Ema, Ichimoku, Indicator, IndicatorError,
+    IndicatorManager, IndicatorPlot, IndicatorUpdate, Kdj, KeltnerChannel, Macd, Obv, ParabolicSar,
+    Rsi, Sma, SmoothingMethod, StochRsi, SuperTrend, Volume, Vwap, WilliamsR,
     try_sync_plot_to_value_series,
 };
 
@@ -158,6 +161,26 @@ fn main() {
     let cci_id = manager.add(Box::new(Cci::new(20).expect("valid cci")));
     let obv_id = manager.add(Box::new(Obv::new()));
     let dc_id = manager.add(Box::new(Donchian::new(20).expect("valid donchian")));
+    let stoch_rsi_id = manager.add(Box::new(
+        StochRsi::try_new(14, 14, 3, 3).expect("valid stoch rsi"),
+    ));
+    let adx_id = manager.add(Box::new(Adx::try_new(14).expect("valid adx")));
+    let psar_id = manager.add(Box::new(
+        ParabolicSar::try_new(0.02, 0.2).expect("valid psar"),
+    ));
+    let kc_id = manager.add(Box::new(
+        KeltnerChannel::try_new(20, 10, 2.0).expect("valid keltner"),
+    ));
+    let wr_id = manager.add(Box::new(WilliamsR::try_new(14).expect("valid williams r")));
+    let derived_id = manager.add(Box::new(
+        DerivedIndicator::try_new(
+            Box::new(Rsi::new(14).expect("valid rsi")),
+            "rsi",
+            SmoothingMethod::Sma,
+            9,
+        )
+        .expect("valid derived indicator"),
+    ));
     let custom_id = manager.add(Box::new(
         MidRangeIndicator::new(10).expect("valid custom mid-range"),
     ));
@@ -242,12 +265,21 @@ fn main() {
             tail_of(obv_id, "obv"),
         );
         println!(
-            "trend/cloud -> SuperTrend={:?}, Tenkan={:?}, SenkouA={:?}, Donchian.Mid={:?}, Custom.MidRange={:?}",
+            "trend/cloud -> SuperTrend={:?}, Tenkan={:?}, SenkouA={:?}, Donchian.Mid={:?}, PSAR={:?}, KC.Mid={:?}, Custom.MidRange={:?}",
             tail_of(st_id, "supertrend"),
             tail_of(ich_id, "tenkan"),
             tail_of(ich_id, "senkou_a"),
             tail_of(dc_id, "middle"),
+            tail_of(psar_id, "psar"),
+            tail_of(kc_id, "middle"),
             tail_of(custom_id, "mid_range"),
+        );
+        println!(
+            "momentum/derived -> StochRSI.K={:?}, ADX={:?}, %R(14)={:?}, SMA(9) of RSI(14)={:?}",
+            tail_of(stoch_rsi_id, "k"),
+            tail_of(adx_id, "adx"),
+            tail_of(wr_id, "wr"),
+            tail_of(derived_id, "smoothed"),
         );
     });
 
