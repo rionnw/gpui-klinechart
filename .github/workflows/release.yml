@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      test_oidc:
+        description: "Test release environment approval and crates.io OIDC token exchange without publishing"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   verify:
@@ -21,20 +28,35 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev pkg-config
-      - name: Verify tag matches workspace version
+      - name: Verify version and changelog notes
         run: |
           python3 - <<'PY'
-          import os, sys, tomllib
+          import os, re, sys, tomllib
 
-          tag = os.environ["GITHUB_REF_NAME"]
-          if not tag.startswith("v"):
-              sys.exit(f"expected tag starting with 'v', got {tag!r}")
-          expected = tag[1:]
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["workspace"]["package"]["version"]
-          if version != expected:
-              sys.exit(f"tag {tag} does not match Cargo.toml workspace.package.version={version}")
-          print(f"verified tag {tag} == workspace version {version}")
+
+          if os.environ.get("GITHUB_EVENT_NAME") == "push":
+              tag = os.environ["GITHUB_REF_NAME"]
+              if not tag.startswith("v"):
+                  sys.exit(f"expected tag starting with 'v', got {tag!r}")
+              expected = tag[1:]
+              if version != expected:
+                  sys.exit(f"tag {tag} does not match Cargo.toml workspace.package.version={version}")
+              print(f"verified tag {tag} == workspace version {version}")
+          else:
+              print(f"workflow_dispatch dry-run for workspace version {version} (no publish)")
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match and match.group(1).strip():
+              print(f"verified CHANGELOG.md section for {version} ({len(match.group(1).strip())} chars)")
+          else:
+              print(f"warning: no CHANGELOG.md section found for {version}; release will fall back to --generate-notes")
           PY
       - name: Format
         run: cargo fmt --all -- --check
@@ -67,8 +89,28 @@ jobs:
       - name: Publish dry-run
         run: cargo publish --workspace --dry-run
 
+  verify-oidc:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.test_oidc
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Authenticate with crates.io (Trusted Publishing dry-run)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Confirm temporary token was issued (without printing it)
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          test -n "$TOKEN"
+          echo "OIDC token exchange succeeded (no package published)"
+
   publish:
     needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
     permissions:
