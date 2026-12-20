@@ -1,7 +1,7 @@
 # gpui-klinechart
 
 [![CI](https://github.com/rionnw/gpui-klinechart/actions/workflows/ci.yml/badge.svg)](https://github.com/rionnw/gpui-klinechart/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/rionnw/gpui-klinechart/blob/main/LICENSE)
 [![MSRV: 1.88+ (core/indicators); stable (GPUI)](https://img.shields.io/badge/MSRV-1.88%2B%20core%2Findicators%20%7C%20stable%20GPUI-orange.svg)](#development--verification)
 
 A standalone, embeddable **cross-platform GPUI K-line chart component library**
@@ -26,7 +26,7 @@ the library never reads host or global theme state.
 | Crate | Purpose | Required deps | Cargo features |
 | --- | --- | --- | --- |
 | `gpui-klinechart-core` | Framework-agnostic K-line engine: columnar `BarStore`, scalar `ValueSeries`, time/value scales & projections, view-time filtering | `thiserror` | `serde` |
-| `gpui-klinechart` | GPUI component (`KLineChart`), multi-pane renderer, crosshair/magnet, `Primitive` v2 slot, `ChartStyle`, `prelude` | `gpui-klinechart-core`, `gpui-kit` (no `component`), `thiserror` | `serde` (enables `gpui-klinechart-core/serde`) |
+| `gpui-klinechart` | GPUI component (`KLineChart`), multi-pane renderer, crosshair/magnet, `Primitive` extension slot, `ChartStyle`, `prelude` | `gpui-klinechart-core`, `gpui-kit` (no `component`), `thiserror` | `serde` (enables `gpui-klinechart-core/serde`) |
 | `gpui-klinechart-indicators` | Pure `Send` incremental indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`, `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`) and `IndicatorManager` | `gpui-klinechart-core`, `thiserror` (zero GPUI) | `chart` (`IndicatorOverlayController`, enables `gpui-klinechart` + `gpui-kit`) |
 | `gpui-klinechart-overlays` | Official `Primitive` overlays built solely on `gpui-klinechart`'s public API | `gpui-klinechart`, `gpui-kit`, `thiserror` | `serde` (enables `gpui-klinechart/serde`); default-on overlay features: `background`, `watermark`, `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`, `band-fill`, `volume-profile` |
 
@@ -37,8 +37,7 @@ Add the chart crate and `gpui-kit` (engine only, no `component` feature) to
 
 ```toml
 [dependencies]
-# Not yet published to crates.io (use `gpui-klinechart = "0.1"` once released).
-gpui-klinechart = { git = "https://github.com/rionnw/gpui-klinechart" }
+gpui-klinechart = "0.1"
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 ```
 
@@ -189,4 +188,4 @@ python3 scripts/check-boundaries.py
 
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE).
+Apache-2.0 — see [`LICENSE`](https://github.com/rionnw/gpui-klinechart/blob/main/LICENSE).

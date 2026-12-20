@@ -13,7 +13,7 @@
 //! - **Styling & formatters**: [`ChartStyle`], [`ChartStyleOverrides`], [`LineStyle`],
 //!   [`SeriesAppearance`], and `Arc`-shared `Send + Sync` [`TimeFormatter`] / [`ValueFormatter`]
 //! - **Options & interaction**: [`ChartOptions`], [`CrosshairMode`], [`callbacks`], [`PaneId`], [`SeriesId`]
-//! - **Extensions & stateless rendering**: [`Primitive`] v2 traits/contexts, [`ChartFrame`],
+//! - **Extensions & stateless rendering**: [`Primitive`] traits/contexts, [`ChartFrame`],
 //!   [`paint_chart`], and [`paint_chart_frame`]
 //! - **Serialization**: optional default-off `serde` feature (enables `gpui-klinechart-core/serde`)
 //!

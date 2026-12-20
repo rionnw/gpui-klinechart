@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-20
 
 ### Added
 
@@ -20,7 +20,7 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   - `gpui-klinechart`: multi-pane `KLineChart` kernel component (no
     `gpui-component` dependency; uses `gpui-kit ~1.0` with
     `features = ["gpui-pre"]`), 6 base series renderers, high-density LOD
-    conflation, crosshair & magnet snapping, `Primitive` v2 extension slot,
+    conflation, crosshair & magnet snapping, `Primitive` extension slot,
     stateless `ChartFrame` / `paint_chart_frame`, and explicit `ChartStyle` /
     `ChartStyleOverrides` theming.
   - `gpui-klinechart-indicators`: 14 pure `Send` incremental indicators (`Sma`,
@@ -36,7 +36,7 @@ this project adheres to Semantic Versioning (public APIs are not stable before
 - `gpui_klinechart::prelude` for common imports.
 - Chainable `with_*` builder methods on `ChartOptions`, `ChartStyleOverrides`,
   `LineStyleOverrides`, `HistogramStyleOverrides`, `PriceLineSpec`,
-  `ShapeStyle`, and `ShapeEntity`.
+  `ShapeStyle`, `ShapeEntity`, and `VolumeProfileStyle`.
 - Optional default-off `serde` feature across `gpui-klinechart-core`,
   `gpui-klinechart`, and `gpui-klinechart-overlays` (validating OHLCV invariants
   on `Bar` deserialization and skipping formatter closures).
