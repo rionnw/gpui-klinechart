@@ -1,16 +1,19 @@
 //! `gpui-klinechart-core` — framework-agnostic K-line engine.
 //!
 //! This crate is the pure model/math layer behind `gpui-klinechart`. It owns
-//! the data model and derived calculations — columnar bar storage, series and
-//! studies, time/price scales, annotations, primitives, and style-agnostic
-//! palette tokens — while leaving all rendering and windowing to the UI crate.
+//! the data model and coordinate projections — columnar bar storage, generic
+//! scalar [`ValueSeries`], time/value scales and projections, and view-time
+//! filtering — while leaving indicators, overlays, rendering, and windowing to
+//! upper crates.
 //! Keeping the engine UI-free lets the same model back GPUI views, headless
-//! tests, and future analytics crates.
+//! tests, and background analytics crates.
 //!
 //! # Invariants
 //!
 //! - No `gpui-kit`, `gpui`, or UI framework dependency (enforced by
-//!   `scripts/check-boundaries.py`).
+//!   `scripts/check-boundaries.py`); `thiserror` is the only allowed third-party
+//!   dependency.
+//! - Timestamps across the workspace are Unix milliseconds (`i64`).
 //! - No network, storage, runtime, broker, or product-specific dependency.
 //! - No known panics on malformed or untrusted input; fallible public APIs
 //!   return `Result` and internal invariants use `debug_assert!`.
@@ -29,6 +32,22 @@
 // Deny unsafe operations inside `unsafe fn` across the crate; new `unsafe`
 // blocks require review.
 #![forbid(unsafe_op_in_unsafe_fn)]
+
+mod bar;
+mod bar_store;
+mod chart_model;
+mod time_scale;
+mod value_scale;
+mod value_series;
+
+pub use bar::{Bar, BarError};
+pub use bar_store::{BarIter, BarStore, BarStoreError, LastUpdate};
+pub use chart_model::{ChartModel, ChartModelError};
+pub use time_scale::{TimeProjection, TimeScale, TimeScaleError, TimeTickWeight, civil_time_parts};
+pub use value_scale::{ValueProjection, ValueScale, ValueScaleError, ValueScaleMode};
+pub use value_series::{
+    ValueConstraint, ValueSeries, ValueSeriesError, align_timestamps_to_base, fitted_value_range,
+};
 
 /// Returns the crate version compiled into this build.
 ///
