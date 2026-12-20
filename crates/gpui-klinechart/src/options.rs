@@ -43,11 +43,12 @@ impl CrosshairMode {
         matches!(self, Self::Magnet | Self::MagnetWeak)
     }
 
-    /// Resolves the effective mode while `Shift` is held (temporarily engages
-    /// strong [`CrosshairMode::Magnet`] unless [`CrosshairMode::Hidden`]).
+    /// Resolves the effective mode while the temporary magnet modifier
+    /// (`Cmd`/`Ctrl`) is held (temporarily engages strong
+    /// [`CrosshairMode::Magnet`] unless [`CrosshairMode::Hidden`]).
     #[must_use]
-    pub const fn resolve_with_shift(self, shift_held: bool) -> Self {
-        if shift_held && !matches!(self, Self::Hidden) {
+    pub const fn resolve_with_temporary_magnet(self, held: bool) -> Self {
+        if held && !matches!(self, Self::Hidden) {
             Self::Magnet
         } else {
             self

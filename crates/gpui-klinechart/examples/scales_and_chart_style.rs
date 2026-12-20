@@ -327,7 +327,7 @@ impl Render for ScalesAndStyleView {
                     .unwrap_or_else(|| "—".to_owned()),
             )
         } else {
-            "Move cursor over chart for time_to_x / value_to_y / pane_at_y (hold Shift for Magnet)"
+            "Move cursor over chart for time_to_x / value_to_y / pane_at_y (hold Cmd/Ctrl for Magnet)"
                 .to_owned()
         };
 

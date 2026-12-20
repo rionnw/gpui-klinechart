@@ -11,9 +11,10 @@ use crate::style::MainSeriesStyle;
 
 use super::ChartRuntime;
 
-/// Computes the `shift_magnet` target state for `mouse_up_out`, or `None` when
-/// no drag is active on this chart so sibling charts never clobber `Shift`.
-pub(crate) fn mouse_up_out_shift_magnet(active_drag: bool) -> Option<bool> {
+/// Computes the `temporary_magnet` target state for `mouse_up_out`, or `None`
+/// when no drag is active on this chart so sibling charts never clobber
+/// `Cmd`/`Ctrl` magnet state.
+pub(crate) fn mouse_up_out_temporary_magnet(active_drag: bool) -> Option<bool> {
     active_drag.then_some(false)
 }
 
@@ -266,11 +267,11 @@ impl ChartRuntime {
     pub(crate) fn effective_crosshair_mode(&self) -> CrosshairMode {
         self.options
             .crosshair_mode
-            .resolve_with_shift(self.shift_magnet_active)
+            .resolve_with_temporary_magnet(self.temporary_magnet_active)
     }
 
-    pub(crate) fn shift_magnet_active(&self) -> bool {
-        self.shift_magnet_active
+    pub(crate) fn temporary_magnet_active(&self) -> bool {
+        self.temporary_magnet_active
     }
 
     pub(crate) fn set_crosshair_mode(&mut self, mode: CrosshairMode) -> bool {
@@ -281,11 +282,11 @@ impl ChartRuntime {
         true
     }
 
-    pub(crate) fn set_shift_magnet(&mut self, held: bool) -> bool {
-        if self.shift_magnet_active == held {
+    pub(crate) fn set_temporary_magnet(&mut self, held: bool) -> bool {
+        if self.temporary_magnet_active == held {
             return false;
         }
-        self.shift_magnet_active = held;
+        self.temporary_magnet_active = held;
         true
     }
 
@@ -382,7 +383,7 @@ mod tests {
     use gpui_klinechart_core::{Bar, ValueConstraint, ValueSeries};
 
     use super::{
-        MAGNET_WEAK_THRESHOLD_PX, mouse_up_out_shift_magnet, resolve_crosshair,
+        MAGNET_WEAK_THRESHOLD_PX, mouse_up_out_temporary_magnet, resolve_crosshair,
         resolve_external_crosshair,
     };
     use crate::callbacks::{ChartHitRegion, PointerEventKind};
@@ -399,42 +400,42 @@ mod tests {
     }
 
     #[test]
-    fn crosshair_mode_shift_resolution_matches_lwc_semantics() {
+    fn crosshair_mode_temporary_magnet_resolution_matches_lwc_semantics() {
         assert!(!CrosshairMode::Normal.is_magnet());
         assert!(CrosshairMode::Magnet.is_magnet());
         assert!(CrosshairMode::MagnetWeak.is_magnet());
         assert!(!CrosshairMode::Hidden.is_magnet());
 
         assert_eq!(
-            CrosshairMode::Normal.resolve_with_shift(false),
+            CrosshairMode::Normal.resolve_with_temporary_magnet(false),
             CrosshairMode::Normal
         );
         assert_eq!(
-            CrosshairMode::Normal.resolve_with_shift(true),
+            CrosshairMode::Normal.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Magnet.resolve_with_shift(false),
+            CrosshairMode::Magnet.resolve_with_temporary_magnet(false),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Magnet.resolve_with_shift(true),
+            CrosshairMode::Magnet.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::MagnetWeak.resolve_with_shift(false),
+            CrosshairMode::MagnetWeak.resolve_with_temporary_magnet(false),
             CrosshairMode::MagnetWeak
         );
         assert_eq!(
-            CrosshairMode::MagnetWeak.resolve_with_shift(true),
+            CrosshairMode::MagnetWeak.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Hidden.resolve_with_shift(false),
+            CrosshairMode::Hidden.resolve_with_temporary_magnet(false),
             CrosshairMode::Hidden
         );
         assert_eq!(
-            CrosshairMode::Hidden.resolve_with_shift(true),
+            CrosshairMode::Hidden.resolve_with_temporary_magnet(true),
             CrosshairMode::Hidden
         );
     }
@@ -778,9 +779,9 @@ mod tests {
     }
 
     #[test]
-    fn mouse_up_out_shift_magnet_preserves_idle_and_clears_on_drag_release() {
-        assert_eq!(mouse_up_out_shift_magnet(false), None);
-        assert_eq!(mouse_up_out_shift_magnet(true), Some(false));
+    fn mouse_up_out_temporary_magnet_preserves_idle_and_clears_on_drag_release() {
+        assert_eq!(mouse_up_out_temporary_magnet(false), None);
+        assert_eq!(mouse_up_out_temporary_magnet(true), Some(false));
     }
 
     #[test]

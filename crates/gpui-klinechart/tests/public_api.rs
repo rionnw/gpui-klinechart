@@ -25,7 +25,7 @@ fn public_chart_options_and_style_surface_work() {
     assert_eq!(chart.options().crosshair_mode, CrosshairMode::Normal);
     assert_eq!(chart.crosshair_mode(), CrosshairMode::Normal);
     assert_eq!(chart.effective_crosshair_mode(), CrosshairMode::Normal);
-    assert!(!chart.shift_magnet_active());
+    assert!(!chart.temporary_magnet_active());
     assert!(chart.style().validate().is_ok());
 
     let mut options = ChartOptions::default();

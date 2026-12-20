@@ -98,7 +98,7 @@ impl DrawingToolsView {
                             .to_owned()
                     } else {
                         format!(
-                            "Placing {:?}: click next anchor (Shift constrains, Esc cancels)",
+                            "Placing {:?}: click next anchor (Cmd/Ctrl magnet, Shift line lock, Esc cancels)",
                             h.tool()
                         )
                     };
@@ -193,7 +193,9 @@ impl DrawingToolsView {
             DrawingTool::Polyline => {
                 "Polyline: click vertices, double-click or Enter commits, Esc cancels".to_owned()
             }
-            other => format!("{other:?} tool active (Shift constrains, Esc cancels)"),
+            other => {
+                format!("{other:?} tool active (Cmd/Ctrl magnet, Shift line lock, Esc cancels)")
+            }
         };
         self.invalidate(cx);
     }

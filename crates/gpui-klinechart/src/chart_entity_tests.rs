@@ -1903,7 +1903,8 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
         window.change_modifiers(Modifiers::default(), cx);
         window.render_frame(cx);
 
-        // 5. Shift temporary magnet in Normal mode while focused and hovering stationary.
+        // 5. Cmd/Ctrl temporary magnet in Normal mode while focused and hovering stationary.
+        // Shift must NOT engage temporary magnet snapping (reserved for line-drawing axis lock).
         chart.update(cx, |chart, cx| {
             chart.set_crosshair_mode(CrosshairMode::Normal, cx);
         });
@@ -1911,13 +1912,13 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
         window.pointer_down(near_pt, MouseButton::Left, cx);
         window.pointer_up(near_pt, MouseButton::Left, cx);
         window.render_frame(cx);
-        assert!(!chart.read(cx).shift_magnet_active());
+        assert!(!chart.read(cx).temporary_magnet_active());
         assert_eq!(
             chart.read(cx).effective_crosshair_mode(),
             CrosshairMode::Normal
         );
-        let before_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((before_shift - bar.close).abs() > 1e-4);
+        let before_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((before_magnet - bar.close).abs() > 1e-4);
 
         window.change_modifiers(
             Modifiers {
@@ -1927,23 +1928,44 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
             cx,
         );
         window.render_frame(cx);
-        assert!(chart.read(cx).shift_magnet_active());
-        assert_eq!(
-            chart.read(cx).effective_crosshair_mode(),
-            CrosshairMode::Magnet
-        );
-        let during_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((during_shift - bar.close).abs() < 1e-9);
-
-        window.change_modifiers(Modifiers::default(), cx);
-        window.render_frame(cx);
-        assert!(!chart.read(cx).shift_magnet_active());
+        assert!(!chart.read(cx).temporary_magnet_active());
         assert_eq!(
             chart.read(cx).effective_crosshair_mode(),
             CrosshairMode::Normal
         );
-        let after_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((after_shift - bar.close).abs() > 1e-4);
+        let during_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_shift - bar.close).abs() > 1e-4);
+
+        for mods in [
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        ] {
+            window.change_modifiers(mods, cx);
+            window.render_frame(cx);
+            assert!(chart.read(cx).temporary_magnet_active());
+            assert_eq!(
+                chart.read(cx).effective_crosshair_mode(),
+                CrosshairMode::Magnet
+            );
+            let during_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+            assert!((during_magnet - bar.close).abs() < 1e-9);
+        }
+
+        window.change_modifiers(Modifiers::default(), cx);
+        window.render_frame(cx);
+        assert!(!chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Normal
+        );
+        let after_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((after_magnet - bar.close).abs() > 1e-4);
     });
 }
 
@@ -4587,7 +4609,7 @@ fn occluded_sibling_overlay_clears_crosshair_suppresses_hit_and_emits_leave(
         // 4. Direct on_hover(false) with no drag clears pointer state and emits Leave once.
         events.borrow_mut().clear();
         chart.update(cx, |c, cx| {
-            let _ = c.state.borrow_mut().set_shift_magnet(true);
+            let _ = c.state.borrow_mut().set_temporary_magnet(true);
             c.on_hover(&false, window, cx);
         });
         assert_eq!(
@@ -4599,7 +4621,7 @@ fn occluded_sibling_overlay_clears_crosshair_suppresses_hit_and_emits_leave(
             assert!(!state.pointer.was_inside_bounds);
             assert_eq!(state.pointer.cursor_local, None);
             assert_eq!(state.pointer.hover_cursor, None);
-            assert!(!state.shift_magnet_active());
+            assert!(!state.temporary_magnet_active());
         }
         // Calling on_hover(false) again is a no-op with no duplicate Leave.
         events.borrow_mut().clear();

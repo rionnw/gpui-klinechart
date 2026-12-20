@@ -1353,6 +1353,156 @@ mod shapes_v2_tests {
         })
         .unwrap();
     }
+
+    #[gpui_kit::test]
+    fn cmd_magnet_snaps_both_anchors_while_shift_locks_lines_only(cx: &mut TestAppContext) {
+        let bars = (0..30)
+            .map(|i| {
+                let close = 100.0 + i as f64 * 0.8;
+                Bar::new(
+                    1_000_000 + i * 60_000,
+                    close - 0.5,
+                    close + 2.0,
+                    close - 2.0,
+                    close,
+                    1_000.0,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let shapes = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |chart, cx| {
+            chart.try_set_bars(&bars, 0.08, cx).unwrap();
+            chart
+                .try_add_primitive(Box::new(shapes.clone()), cx)
+                .unwrap();
+            let s_cb = shapes.clone();
+            let h_cb = helper.clone();
+            chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                let mut s = s_cb.borrow_mut();
+                h_cb.borrow_mut().handle_pointer_event(ev, &mut s)
+            })));
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(800.0), px(500.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let (p1, p2) = {
+                let c = chart.read(cx);
+                let x1 = c.time_to_x(bars[10].timestamp).unwrap();
+                let y1 = c.value_to_y(&PaneId::Main, bars[10].high - 0.35).unwrap();
+                let x2 = c.time_to_x(bars[20].timestamp).unwrap();
+                let y2 = c.value_to_y(&PaneId::Main, bars[20].low + 0.35).unwrap();
+                (
+                    point(px(x1 as f32), px(y1 as f32)),
+                    point(px(x2 as f32), px(y2 as f32)),
+                )
+            };
+
+            // 1. Cmd/Ctrl temporary magnet snaps BOTH anchors of TrendLine to exact OHLC
+            //    without forcing horizontal/vertical axis lock.
+            helper
+                .borrow_mut()
+                .set_tool(DrawingTool::TrendLine, &mut shapes.borrow_mut());
+            window.change_modifiers(
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.pointer_move(p1, None, cx);
+            window.pointer_down(p1, MouseButton::Left, cx);
+            window.pointer_up(p1, MouseButton::Left, cx);
+            window.pointer_move(p2, None, cx);
+            window.pointer_down(p2, MouseButton::Left, cx);
+            window.pointer_up(p2, MouseButton::Left, cx);
+            window.change_modifiers(Modifiers::default(), cx);
+            assert_eq!(shapes.borrow().len(), 1);
+            let first_kind = {
+                let s = shapes.borrow();
+                let id = s.ids()[0];
+                s.get(id).unwrap().kind.clone()
+            };
+            let ShapeKind::TrendLine { start, end, .. } = first_kind else {
+                panic!("expected TrendLine");
+            };
+            assert_eq!(start.timestamp, bars[10].timestamp);
+            assert!((start.price - bars[10].high).abs() < 1e-9);
+            assert_eq!(end.timestamp, bars[20].timestamp);
+            assert!((end.price - bars[20].low).abs() < 1e-9);
+            assert!((end.price - start.price).abs() > 1.0);
+
+            // 2. Shift locks TrendLine second anchor horizontally to start.price.
+            shapes.borrow_mut().clear();
+            helper
+                .borrow_mut()
+                .set_tool(DrawingTool::TrendLine, &mut shapes.borrow_mut());
+            window.pointer_move(p1, None, cx);
+            window.pointer_down(p1, MouseButton::Left, cx);
+            window.pointer_up(p1, MouseButton::Left, cx);
+            window.change_modifiers(
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.pointer_move(p2, None, cx);
+            window.pointer_down(p2, MouseButton::Left, cx);
+            window.pointer_up(p2, MouseButton::Left, cx);
+            window.change_modifiers(Modifiers::default(), cx);
+            let second_kind = {
+                let s = shapes.borrow();
+                let id = s.ids()[0];
+                s.get(id).unwrap().kind.clone()
+            };
+            let ShapeKind::TrendLine { start, end, .. } = second_kind else {
+                panic!("expected TrendLine");
+            };
+            assert!((end.price - start.price).abs() < 1e-9);
+            assert_eq!(end.timestamp, bars[20].timestamp);
+
+            // 3. Shift does NOT flatten Rect into a zero-height horizontal line.
+            shapes.borrow_mut().clear();
+            helper
+                .borrow_mut()
+                .set_tool(DrawingTool::Rect, &mut shapes.borrow_mut());
+            window.pointer_move(p1, None, cx);
+            window.pointer_down(p1, MouseButton::Left, cx);
+            window.pointer_up(p1, MouseButton::Left, cx);
+            window.change_modifiers(
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.pointer_move(p2, None, cx);
+            window.pointer_down(p2, MouseButton::Left, cx);
+            window.pointer_up(p2, MouseButton::Left, cx);
+            window.change_modifiers(Modifiers::default(), cx);
+            let third_kind = {
+                let s = shapes.borrow();
+                let id = s.ids()[0];
+                s.get(id).unwrap().kind.clone()
+            };
+            let ShapeKind::Rect { start, end, .. } = third_kind else {
+                panic!("expected Rect");
+            };
+            assert!((end.price - start.price).abs() > 1.0);
+            assert_eq!(end.timestamp, bars[20].timestamp);
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(all(feature = "serde", feature = "legend", feature = "shapes"))]

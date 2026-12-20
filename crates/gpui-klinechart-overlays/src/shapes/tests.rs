@@ -60,13 +60,72 @@ fn shapes_crud_validation_hit_parsing_and_drag_math() {
         })
     );
 
-    // Shift constraint snaps near-horizontal handle drag to reference price.
+    // Shift constraint snaps near-horizontal handle drag to reference price
+    // for line-like tools (TrendLine, Arrow, Polyline).
     let mut kind = trend.kind.clone();
     apply_handle_drag(&mut kind, 1, 260, 50.5, true);
     let ShapeKind::TrendLine { end, .. } = kind else {
         panic!("expected trendline");
     };
     assert_eq!(end, ShapeAnchor::new(260, 50.0));
+
+    let mut arrow = ShapeKind::arrow(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 50.0));
+    apply_handle_drag(&mut arrow, 1, 260, 50.5, true);
+    let ShapeKind::Arrow { end, .. } = arrow else {
+        panic!("expected arrow");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.0));
+
+    let mut poly = ShapeKind::polyline(vec![
+        ShapeAnchor::new(100, 50.0),
+        ShapeAnchor::new(200, 52.0),
+    ]);
+    apply_handle_drag(&mut poly, 1, 260, 50.5, true);
+    let ShapeKind::Polyline { points, .. } = poly else {
+        panic!("expected polyline");
+    };
+    assert_eq!(points[1], ShapeAnchor::new(260, 50.0));
+
+    // 2D area/range/retracement tools ignore Shift so they never flatten to a line.
+    let mut rect = ShapeKind::Rect {
+        start: ShapeAnchor::new(100, 50.0),
+        end: ShapeAnchor::new(200, 60.0),
+        fill_color: None,
+        border_color: None,
+        border_width: 1.5,
+    };
+    apply_handle_drag(&mut rect, 1, 260, 50.5, true);
+    let ShapeKind::Rect { end, .. } = rect else {
+        panic!("expected rect");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut range =
+        ShapeKind::price_date_range(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 60.0));
+    apply_handle_drag(&mut range, 1, 260, 50.5, true);
+    let ShapeKind::PriceDateRange { end, .. } = range else {
+        panic!("expected range");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut fib =
+        ShapeKind::fib_retracement(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 60.0));
+    apply_handle_drag(&mut fib, 1, 260, 50.5, true);
+    let ShapeKind::FibRetracement { end, .. } = fib else {
+        panic!("expected fib");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut rr = ShapeKind::long_position(
+        ShapeAnchor::new(100, 50.0),
+        ShapeAnchor::new(100, 45.0),
+        ShapeAnchor::new(200, 60.0),
+    );
+    apply_handle_drag(&mut rr, 2, 260, 50.5, true);
+    let ShapeKind::RiskReward { take_profit, .. } = rr else {
+        panic!("expected risk reward");
+    };
+    assert_eq!(take_profit, ShapeAnchor::new(260, 50.5));
 
     // Body shift translates both anchors equally.
     apply_body_shift(&mut kind, 10, 5.0);
@@ -347,7 +406,7 @@ fn fib_extension_constructors_validation_bounds_handles_and_shift() {
     let mut kind = ext;
     apply_handle_drag(&mut kind, 0, 110, 105.0, false);
     apply_handle_drag(&mut kind, 1, 210, 125.0, false);
-    apply_handle_drag(&mut kind, 2, 310, 126.0, true); // within 5% of 125 -> snaps price to 125.0
+    apply_handle_drag(&mut kind, 2, 310, 126.0, true); // 2D fib extension ignores Shift axis lock
     apply_body_shift(&mut kind, 50, -5.0);
     let ShapeKind::FibExtension {
         start,
@@ -360,7 +419,7 @@ fn fib_extension_constructors_validation_bounds_handles_and_shift() {
     };
     assert_eq!(start, ShapeAnchor::new(160, 100.0));
     assert_eq!(end, ShapeAnchor::new(260, 120.0));
-    assert_eq!(retracement, ShapeAnchor::new(360, 120.0));
+    assert_eq!(retracement, ShapeAnchor::new(360, 121.0));
 }
 
 #[test]

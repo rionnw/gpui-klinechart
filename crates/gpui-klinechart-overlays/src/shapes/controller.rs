@@ -231,13 +231,14 @@ impl DragMode {
 ///
 /// Handles 1-click, 2-click, 3-click, and multi-click (`Polyline`) drawing
 /// creation across all [`DrawingTool`] variants, selection toggling, anchor
-/// handle dragging (with `Shift` horizontal/vertical constraint), whole-shape
-/// translation dragging, `locked` enforcement, `stay_in_drawing_mode`, bounded
-/// undo/redo history (`Cmd+Z`/`Ctrl+Z`, `Cmd+Shift+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`),
-/// optional OHLC magnet snapping, and keyboard shortcuts (`Esc`
-/// cancel/rollback/deselect, `Enter` polyline commit, `Delete`/`Backspace`
-/// removal). Mount inside `KLineChart::set_on_pointer_event` and
-/// `set_on_key_down` for zero-delay single-frame feedback.
+/// handle dragging (with `Shift` horizontal/vertical constraint on line-like
+/// tools, pairing cleanly with `KLineChart`'s `Cmd`/`Ctrl` temporary magnet),
+/// whole-shape translation dragging, `locked` enforcement,
+/// `stay_in_drawing_mode`, bounded undo/redo history (`Cmd+Z`/`Ctrl+Z`,
+/// `Cmd+Shift+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`), optional OHLC magnet snapping, and
+/// keyboard shortcuts (`Esc` cancel/rollback/deselect, `Enter` polyline commit,
+/// `Delete`/`Backspace` removal). Mount inside `KLineChart::set_on_pointer_event`
+/// and `set_on_key_down` for zero-delay single-frame feedback.
 #[derive(Debug, Default, Clone)]
 pub struct ShapesInteractionHelper {
     drag: Option<DragMode>,
@@ -820,7 +821,7 @@ impl ShapesInteractionHelper {
                             start,
                             snapped.timestamp,
                             snapped.price,
-                            event.modifiers.shift,
+                            event.modifiers.shift && supports_axis_lock_tool(tool),
                         );
                         if matches!(
                             shapes.try_update_draft_geometry(shape_id, start, end, 0.0, end),
@@ -926,14 +927,14 @@ impl ShapesInteractionHelper {
                 let update_res = match stage {
                     PlacementStage::SecondAnchor {
                         shape_id,
-                        tool: _,
+                        tool,
                         start,
                     } => {
                         let end = constrain_anchor_with_shift(
                             start,
                             snapped.timestamp,
                             snapped.price,
-                            event.modifiers.shift,
+                            event.modifiers.shift && supports_axis_lock_tool(tool),
                         );
                         shapes.try_update_draft_geometry(shape_id, start, end, 0.0, end)
                     }
@@ -1063,6 +1064,18 @@ fn draft_kind(
     }
 }
 
+const fn supports_axis_lock_tool(tool: DrawingTool) -> bool {
+    matches!(
+        tool,
+        DrawingTool::TrendLine
+            | DrawingTool::Ray
+            | DrawingTool::ExtendedLine
+            | DrawingTool::ParallelChannel
+            | DrawingTool::Arrow
+            | DrawingTool::Polyline
+    )
+}
+
 fn constrain_anchor_with_shift(
     reference: ShapeAnchor,
     ts: i64,
@@ -1088,15 +1101,20 @@ pub(super) fn apply_handle_drag(
     shift: bool,
 ) {
     match kind {
-        ShapeKind::TrendLine { start, end, .. }
-        | ShapeKind::Rect { start, end, .. }
-        | ShapeKind::FibRetracement { start, end, .. }
-        | ShapeKind::PriceDateRange { start, end, .. }
-        | ShapeKind::Arrow { start, end, .. } => {
+        ShapeKind::TrendLine { start, end, .. } | ShapeKind::Arrow { start, end, .. } => {
             if index == 0 {
                 *start = constrain_anchor_with_shift(*end, ts, price, shift);
             } else if index == 1 {
                 *end = constrain_anchor_with_shift(*start, ts, price, shift);
+            }
+        }
+        ShapeKind::Rect { start, end, .. }
+        | ShapeKind::FibRetracement { start, end, .. }
+        | ShapeKind::PriceDateRange { start, end, .. } => {
+            if index == 0 {
+                *start = ShapeAnchor::new(ts, price);
+            } else if index == 1 {
+                *end = ShapeAnchor::new(ts, price);
             }
         }
         ShapeKind::RiskReward {
@@ -1106,14 +1124,14 @@ pub(super) fn apply_handle_drag(
             ..
         } => match index {
             0 => {
-                *entry = constrain_anchor_with_shift(*take_profit, ts, price, shift);
+                *entry = ShapeAnchor::new(ts, price);
                 stop_loss.timestamp = entry.timestamp;
             }
             1 => {
                 stop_loss.timestamp = entry.timestamp;
                 stop_loss.price = price;
             }
-            2 => *take_profit = constrain_anchor_with_shift(*entry, ts, price, shift),
+            2 => *take_profit = ShapeAnchor::new(ts, price),
             _ => {}
         },
         ShapeKind::Polyline { points, .. } => {
@@ -1161,9 +1179,9 @@ pub(super) fn apply_handle_drag(
             retracement,
             ..
         } => match index {
-            0 => *start = constrain_anchor_with_shift(*end, ts, price, shift),
-            1 => *end = constrain_anchor_with_shift(*start, ts, price, shift),
-            2 => *retracement = constrain_anchor_with_shift(*end, ts, price, shift),
+            0 => *start = ShapeAnchor::new(ts, price),
+            1 => *end = ShapeAnchor::new(ts, price),
+            2 => *retracement = ShapeAnchor::new(ts, price),
             _ => {}
         },
     }

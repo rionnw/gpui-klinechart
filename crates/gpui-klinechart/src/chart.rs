@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use gpui_kit::{
     Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, InteractiveElement, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
-    Window, canvas, div,
+    KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 use gpui_klinechart_core::{Bar, BarStore, LastUpdate, ValueScale, ValueScaleMode, ValueSeries};
 
@@ -22,7 +22,12 @@ use crate::pane::{PaneId, SeriesId, ValueScaleId};
 use crate::primitive::{Primitive, PrimitiveId, TextShapeCache};
 use crate::render::{RenderCache, paint_runtime};
 use crate::runtime::ChartRuntime;
-use crate::runtime::crosshair::mouse_up_out_shift_magnet;
+use crate::runtime::crosshair::mouse_up_out_temporary_magnet;
+
+#[inline]
+fn is_magnet_modifier(modifiers: &Modifiers) -> bool {
+    modifiers.platform || modifiers.control
+}
 use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, Color, MainSeriesAppearance,
     MainSeriesStyle, SeriesAppearance, SeriesStyle, ValueFormat,
@@ -1681,22 +1686,22 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_apply_style_overrides(overrides))
     }
 
-    /// Configured base crosshair mode (before temporary `Shift`-magnet).
+    /// Configured base crosshair mode (before temporary `Cmd`/`Ctrl`-magnet).
     #[must_use]
     pub fn crosshair_mode(&self) -> CrosshairMode {
         self.state.borrow().crosshair_mode()
     }
 
-    /// Effective crosshair mode after applying temporary `Shift`-magnet.
+    /// Effective crosshair mode after applying temporary `Cmd`/`Ctrl`-magnet.
     #[must_use]
     pub fn effective_crosshair_mode(&self) -> CrosshairMode {
         self.state.borrow().effective_crosshair_mode()
     }
 
-    /// Whether temporary `Shift`-magnet snapping is currently engaged.
+    /// Whether temporary `Cmd`/`Ctrl`-magnet snapping is currently engaged.
     #[must_use]
-    pub fn shift_magnet_active(&self) -> bool {
-        self.state.borrow().shift_magnet_active()
+    pub fn temporary_magnet_active(&self) -> bool {
+        self.state.borrow().temporary_magnet_active()
     }
 
     /// Updates the base crosshair mode, notifies crosshair listeners, and
@@ -1812,9 +1817,9 @@ impl KLineChart {
     ) {
         let changed = {
             let mut state = self.state.borrow_mut();
-            let allow = event.modifiers.shift
+            let allow = is_magnet_modifier(&event.modifiers)
                 && (state.pointer.cursor_local.is_some() || !state.pointer.drag.is_none());
-            state.set_shift_magnet(allow)
+            state.set_temporary_magnet(allow)
         };
         if changed {
             self.notify_after_change(cx);
@@ -1858,7 +1863,7 @@ impl KLineChart {
         let shift_changed = self
             .state
             .borrow_mut()
-            .set_shift_magnet(event.modifiers.shift);
+            .set_temporary_magnet(is_magnet_modifier(&event.modifiers));
         let (local, pointer_event) = {
             let state = self.state.borrow();
             let Some(local) = state.local_from_window(event.position) else {
@@ -1962,7 +1967,7 @@ impl KLineChart {
             if state.pointer.hover_cursor.take().is_some() {
                 changed = true;
             }
-            changed |= state.set_shift_magnet(false);
+            changed |= state.set_temporary_magnet(false);
             let pe = (was_inside && self.on_pointer_event.is_some()).then(|| {
                 state.build_pointer_event(
                     PointerEventKind::Leave,
@@ -2019,12 +2024,12 @@ impl KLineChart {
                 state.pointer.was_inside_bounds = is_inside;
                 state.pointer.cursor_local = is_inside.then_some(local);
                 state.pointer.hover_cursor = hit.as_ref().and_then(|(_, h)| h.cursor);
-                let next_shift = if released && !is_inside {
+                let next_magnet = if released && !is_inside {
                     false
                 } else {
-                    event.modifiers.shift
+                    is_magnet_modifier(&event.modifiers)
                 };
-                let shift_changed = state.set_shift_magnet(next_shift);
+                let shift_changed = state.set_temporary_magnet(next_magnet);
                 if released {
                     state.pointer.drag = ActiveDrag::None;
                 }
@@ -2065,7 +2070,7 @@ impl KLineChart {
                 let mut state = self.state.borrow_mut();
                 state.pointer.was_inside_bounds = false;
                 state.pointer.cursor_local = None;
-                state.set_shift_magnet(false);
+                state.set_temporary_magnet(false);
                 state.pointer.hover_cursor = None;
                 state.build_pointer_event(
                     PointerEventKind::Leave,
@@ -2096,7 +2101,7 @@ impl KLineChart {
                 if state.pointer.hover_cursor.take().is_some() {
                     changed = true;
                 }
-                changed |= state.set_shift_magnet(false);
+                changed |= state.set_temporary_magnet(false);
                 changed
             };
             if changed {
@@ -2112,7 +2117,7 @@ impl KLineChart {
             let hover_changed = state.pointer.hover_cursor != new_hover;
             state.pointer.hover_cursor = new_hover;
             let shift_changed = if is_inside || !drag_snapshot.is_none() {
-                state.set_shift_magnet(event.modifiers.shift)
+                state.set_temporary_magnet(is_magnet_modifier(&event.modifiers))
             } else {
                 false
             };
@@ -2177,9 +2182,10 @@ impl KLineChart {
                     state.pointer.cursor_local = None;
                     state.pointer.hover_cursor = None;
                     state.pointer.was_inside_bounds = false;
-                    mouse_up_out_shift_magnet(true).is_some_and(|next| state.set_shift_magnet(next))
+                    mouse_up_out_temporary_magnet(true)
+                        .is_some_and(|next| state.set_temporary_magnet(next))
                 } else {
-                    state.set_shift_magnet(event.modifiers.shift)
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers))
                 };
                 let hit = if out {
                     None
@@ -2214,10 +2220,10 @@ impl KLineChart {
                     state.pointer.cursor_local = None;
                     state.pointer.hover_cursor = None;
                     state.pointer.was_inside_bounds = false;
-                    mouse_up_out_shift_magnet(was_dragging)
-                        .is_some_and(|next| state.set_shift_magnet(next))
+                    mouse_up_out_temporary_magnet(was_dragging)
+                        .is_some_and(|next| state.set_temporary_magnet(next))
                 } else {
-                    state.set_shift_magnet(event.modifiers.shift)
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers))
                 };
                 let hit = if out {
                     None
@@ -2342,7 +2348,7 @@ impl KLineChart {
         let mut force_notify = self
             .state
             .borrow_mut()
-            .set_shift_magnet(event.modifiers.shift);
+            .set_temporary_magnet(is_magnet_modifier(&event.modifiers));
         if self.on_pointer_event.is_some() {
             let scroll_event = {
                 let state = self.state.borrow();
