@@ -293,6 +293,10 @@ impl DerivedIndicator {
         }
         if copy_len < len {
             self.plot.values.resize(len, None);
+            self.prev_sma_valid_count = 0;
+            self.last_sma_valid_count = 0;
+            self.prev_ema_state = EmaStepState::default();
+            self.last_ema_state = EmaStepState::default();
         }
     }
 }
@@ -310,7 +314,6 @@ impl Indicator for DerivedIndicator {
         let source_update = self.source.sync(store);
         let len = store.len();
         let values_len = self.plot.values.len();
-        let alpha = self.alpha();
 
         if let Some(source_values) = self
             .source
@@ -336,6 +339,7 @@ impl Indicator for DerivedIndicator {
                             self.plot.values[index] = smoothed;
                         }
                         SmoothingMethod::Ema => {
+                            let alpha = self.alpha();
                             let (next, smoothed) = ema_step(
                                 self.prev_ema_state,
                                 source_values[index],
@@ -360,6 +364,7 @@ impl Indicator for DerivedIndicator {
                             self.plot.values.push(smoothed);
                         }
                         SmoothingMethod::Ema => {
+                            let alpha = self.alpha();
                             let prev = self.last_ema_state;
                             let (next, smoothed) =
                                 ema_step(prev, source_values[index], self.period, alpha);

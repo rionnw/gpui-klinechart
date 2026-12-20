@@ -1346,11 +1346,36 @@ fn parabolic_sar_reference_and_af_cap() {
         Bar::new(3, 16.0, 25.0, 14.0, 24.0, 1.0).unwrap(), // outside reversal up (new low 14.0 clamped!)
     ];
     store.try_replace_all(&down_bars).unwrap();
-    let mut psar_cap = ParabolicSar::try_new(0.1, 0.1).unwrap();
+    let mut psar_cap_eq = ParabolicSar::try_new(0.1, 0.1).unwrap();
+    psar_cap_eq.sync(&store);
+    assert_opt_slices_close(
+        psar_cap_eq.values(),
+        &[None, Some(22.0), Some(22.0), Some(14.0)],
+        1e-12,
+    );
+
+    // step < max_step: verify AF increments from 0.05 -> 0.10 -> 0.12 (capped, not 0.15) -> 0.12.
+    let rally_bars = [
+        Bar::new(0, 10.0, 11.0, 9.0, 10.0, 1.0).unwrap(),
+        Bar::new(1, 10.0, 15.0, 10.0, 14.0, 1.0).unwrap(),
+        Bar::new(2, 14.0, 20.0, 13.0, 19.0, 1.0).unwrap(),
+        Bar::new(3, 19.0, 30.0, 18.0, 29.0, 1.0).unwrap(),
+        Bar::new(4, 29.0, 40.0, 28.0, 39.0, 1.0).unwrap(),
+        Bar::new(5, 39.0, 50.0, 38.0, 49.0, 1.0).unwrap(),
+    ];
+    store.try_replace_all(&rally_bars).unwrap();
+    let mut psar_cap = ParabolicSar::try_new(0.05, 0.12).unwrap();
     psar_cap.sync(&store);
     assert_opt_slices_close(
         psar_cap.values(),
-        &[None, Some(22.0), Some(22.0), Some(14.0)],
+        &[
+            None,
+            Some(9.0),
+            Some(9.0),
+            Some(10.0),
+            Some(12.4),
+            Some(15.712),
+        ],
         1e-12,
     );
 }
@@ -1748,5 +1773,299 @@ fn v02_indicators_and_derived_incremental_vs_rebuild_bit_parity() {
     for ind in &mut instances {
         assert_eq!(ind.sync(&store), IndicatorUpdate::Rebuilt);
         assert!(ind.values().is_empty());
+    }
+}
+
+#[test]
+fn derived_indicator_incremental_gap_rollback_bit_parity() {
+    use crate::{IndicatorPlot, SyncPlan, SyncState};
+
+    /// Test-only source emitting `None` (vol 0), `Some(NaN)` (vol 1),
+    /// `Some(+inf)` (vol 2), or `Some(close)` otherwise.
+    struct GapSource {
+        plot: IndicatorPlot,
+        state: SyncState,
+    }
+
+    impl GapSource {
+        fn new() -> Self {
+            Self {
+                plot: IndicatorPlot::line("val", "GapVal"),
+                state: SyncState::new(),
+            }
+        }
+
+        fn value_at(closes: &[f64], volumes: &[f64], index: usize) -> Option<f64> {
+            match volumes[index] {
+                0.0 => None,
+                1.0 => Some(f64::NAN),
+                2.0 => Some(f64::INFINITY),
+                _ => Some(closes[index]),
+            }
+        }
+    }
+
+    impl Indicator for GapSource {
+        fn name(&self) -> &str {
+            "GapVal"
+        }
+
+        fn plots(&self) -> &[IndicatorPlot] {
+            std::slice::from_ref(&self.plot)
+        }
+
+        fn sync(&mut self, store: &BarStore) -> IndicatorUpdate {
+            let closes = store.closes();
+            let volumes = store.volumes();
+            let values_len = self.plot.values().len();
+            let mut state = self.state;
+            let update = state.sync(store, values_len, |plan| match plan {
+                SyncPlan::UpdatedLast => {
+                    let Some(idx) = closes.len().checked_sub(1) else {
+                        return false;
+                    };
+                    self.plot.values_mut()[idx] = Self::value_at(closes, volumes, idx);
+                    true
+                }
+                SyncPlan::Appended => {
+                    let idx = closes.len() - 1;
+                    self.plot
+                        .values_mut()
+                        .push(Self::value_at(closes, volumes, idx));
+                    true
+                }
+                SyncPlan::Rebuilt | SyncPlan::Unchanged => {
+                    let out = self.plot.values_mut();
+                    out.clear();
+                    for i in 0..closes.len() {
+                        out.push(Self::value_at(closes, volumes, i));
+                    }
+                    true
+                }
+            });
+            self.state = state;
+            update
+        }
+    }
+
+    let assert_gap_parity = |store: &BarStore,
+                             sma: &DerivedIndicator,
+                             ema: &DerivedIndicator,
+                             sma1: &DerivedIndicator,
+                             ema1: &DerivedIndicator| {
+        let mut src_ref = GapSource::new();
+        src_ref.sync(store);
+        let raw = src_ref.plot("val").unwrap().values();
+
+        assert_opt_slices_bits_eq(
+            sma.values(),
+            &try_sma_series(raw, 3).unwrap(),
+            "gap_sma3_batch",
+        );
+        assert_opt_slices_bits_eq(
+            ema.values(),
+            &try_ema_series(raw, 3).unwrap(),
+            "gap_ema3_batch",
+        );
+        assert_opt_slices_bits_eq(
+            sma1.values(),
+            &try_sma_series(raw, 1).unwrap(),
+            "gap_sma1_batch",
+        );
+        assert_opt_slices_bits_eq(
+            ema1.values(),
+            &try_ema_series(raw, 1).unwrap(),
+            "gap_ema1_batch",
+        );
+
+        assert_indicator_bits_match_fresh(
+            store,
+            sma,
+            &mut DerivedIndicator::try_new(
+                Box::new(GapSource::new()),
+                "val",
+                SmoothingMethod::Sma,
+                3,
+            )
+            .unwrap(),
+        );
+        assert_indicator_bits_match_fresh(
+            store,
+            ema,
+            &mut DerivedIndicator::try_new(
+                Box::new(GapSource::new()),
+                "val",
+                SmoothingMethod::Ema,
+                3,
+            )
+            .unwrap(),
+        );
+        assert_indicator_bits_match_fresh(
+            store,
+            sma1,
+            &mut DerivedIndicator::try_new(
+                Box::new(GapSource::new()),
+                "val",
+                SmoothingMethod::Sma,
+                1,
+            )
+            .unwrap(),
+        );
+        assert_indicator_bits_match_fresh(
+            store,
+            ema1,
+            &mut DerivedIndicator::try_new(
+                Box::new(GapSource::new()),
+                "val",
+                SmoothingMethod::Ema,
+                1,
+            )
+            .unwrap(),
+        );
+    };
+
+    let mut store = BarStore::new();
+    let mut sma =
+        DerivedIndicator::try_new(Box::new(GapSource::new()), "val", SmoothingMethod::Sma, 3)
+            .unwrap();
+    let mut ema =
+        DerivedIndicator::try_new(Box::new(GapSource::new()), "val", SmoothingMethod::Ema, 3)
+            .unwrap();
+    let mut sma1 =
+        DerivedIndicator::try_new(Box::new(GapSource::new()), "val", SmoothingMethod::Sma, 1)
+            .unwrap();
+    let mut ema1 =
+        DerivedIndicator::try_new(Box::new(GapSource::new()), "val", SmoothingMethod::Ema, 1)
+            .unwrap();
+
+    let mk = |ts: i64, close: f64, vol: f64| {
+        Bar::new(ts, close, close + 1.0, close - 1.0, close, vol).unwrap()
+    };
+
+    // Initial 5 valid bars -> SMA(3) and EMA(3) are warmed up and active.
+    for (i, c) in [10.0, 11.0, 12.0, 13.0, 14.0].into_iter().enumerate() {
+        store.try_append(mk(i as i64 * 1000, c, 10.0)).unwrap();
+        let expected = if i == 0 {
+            IndicatorUpdate::Rebuilt
+        } else {
+            IndicatorUpdate::Appended
+        };
+        assert_eq!(sma.sync(&store), expected);
+        assert_eq!(ema.sync(&store), expected);
+        assert_eq!(sma1.sync(&store), expected);
+        assert_eq!(ema1.sync(&store), expected);
+        assert_gap_parity(&store, &sma, &ema, &sma1, &ema1);
+    }
+
+    // Consecutive UpdatedLast toggles across Some -> None -> Some -> NaN -> inf -> Some.
+    for (c, vol) in [
+        (14.0, 0.0),
+        (20.0, 10.0),
+        (20.0, 1.0),
+        (18.0, 10.0),
+        (18.0, 0.0),
+        (18.0, 2.0),
+        (15.0, 10.0),
+    ] {
+        store.try_upsert_last(mk(4000, c, vol)).unwrap();
+        assert_eq!(sma.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(ema.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(sma1.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(ema1.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_gap_parity(&store, &sma, &ema, &sma1, &ema1);
+    }
+
+    // Append a None gap bar, then toggle it Some -> None -> NaN -> Some.
+    store.try_append(mk(5000, 16.0, 0.0)).unwrap();
+    assert_eq!(sma.sync(&store), IndicatorUpdate::Appended);
+    assert_eq!(ema.sync(&store), IndicatorUpdate::Appended);
+    assert_eq!(sma1.sync(&store), IndicatorUpdate::Appended);
+    assert_eq!(ema1.sync(&store), IndicatorUpdate::Appended);
+    assert_eq!(sma.values()[5], None);
+    assert_eq!(ema.values()[5], None);
+    assert_gap_parity(&store, &sma, &ema, &sma1, &ema1);
+
+    for (c, vol) in [
+        (30.0, 10.0),
+        (30.0, 0.0),
+        (30.0, 1.0),
+        (25.0, 10.0),
+        (25.0, 0.0),
+    ] {
+        store.try_upsert_last(mk(5000, c, vol)).unwrap();
+        assert_eq!(sma.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(ema.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(sma1.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_eq!(ema1.sync(&store), IndicatorUpdate::UpdatedLast);
+        assert_gap_parity(&store, &sma, &ema, &sma1, &ema1);
+    }
+
+    // Append 4 valid bars after the gap so both SMA(3) and EMA(3) re-seed cleanly.
+    for (i, c) in [26.0, 27.0, 28.0, 29.0].into_iter().enumerate() {
+        store
+            .try_append(mk((6 + i as i64) * 1000, c, 10.0))
+            .unwrap();
+        assert_eq!(sma.sync(&store), IndicatorUpdate::Appended);
+        assert_eq!(ema.sync(&store), IndicatorUpdate::Appended);
+        assert_eq!(sma1.sync(&store), IndicatorUpdate::Appended);
+        assert_eq!(ema1.sync(&store), IndicatorUpdate::Appended);
+        assert_gap_parity(&store, &sma, &ema, &sma1, &ema1);
+    }
+    assert_eq!(sma.values()[6], None);
+    assert_eq!(sma.values()[7], None);
+    assert!(sma.values()[8].is_some());
+    assert!(ema.values()[8].is_some());
+}
+
+#[test]
+fn v02_period_one_incremental_parity() {
+    type Builder = fn() -> Box<dyn Indicator>;
+    let specs: [(&str, Builder); 4] = [
+        ("stoch_rsi_1", || {
+            Box::new(StochRsi::try_new(1, 1, 1, 1).unwrap())
+        }),
+        ("adx_1", || Box::new(Adx::try_new(1).unwrap())),
+        ("keltner_1", || {
+            Box::new(KeltnerChannel::try_new(1, 1, 2.0).unwrap())
+        }),
+        ("williams_r_1", || Box::new(WilliamsR::try_new(1).unwrap())),
+    ];
+    let mut instances: Vec<Box<dyn Indicator>> = specs.iter().map(|(_, b)| b()).collect();
+    let mut store = BarStore::new();
+
+    for (i, &c) in [100.0, 104.0, 104.0, 98.0, 105.0, 103.0].iter().enumerate() {
+        let ts = i as i64 * 1000;
+        store
+            .try_append(Bar::new(ts, c, c + 2.0, c - 1.5, c + 0.5, 50.0).unwrap())
+            .unwrap();
+        for (ind, (label, build)) in instances.iter_mut().zip(specs.iter()) {
+            let expected = if i == 0 {
+                IndicatorUpdate::Rebuilt
+            } else {
+                IndicatorUpdate::Appended
+            };
+            assert_eq!(ind.sync(&store), expected, "{label} append at i={i}");
+            let mut fresh = build();
+            assert_indicator_bits_match_fresh(&store, ind.as_ref(), fresh.as_mut());
+        }
+
+        for (h, l, close) in [
+            (c, c, c),
+            (c + 5.0, c - 0.5, c + 4.5),
+            (c + 0.5, c - 4.0, c - 3.5),
+        ] {
+            store
+                .try_upsert_last(Bar::new(ts, c, h.max(close), l.min(close), close, 60.0).unwrap())
+                .unwrap();
+            for (ind, (label, build)) in instances.iter_mut().zip(specs.iter()) {
+                assert_eq!(
+                    ind.sync(&store),
+                    IndicatorUpdate::UpdatedLast,
+                    "{label} upsert at i={i}"
+                );
+                let mut fresh = build();
+                assert_indicator_bits_match_fresh(&store, ind.as_ref(), fresh.as_mut());
+            }
+        }
     }
 }
