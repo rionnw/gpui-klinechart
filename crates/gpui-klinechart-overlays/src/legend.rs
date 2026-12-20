@@ -247,7 +247,20 @@ struct CachedHitKey {
     padding_y_bits: u32,
     anchor: LegendAnchor,
     layout: LegendLayout,
-    series_count: usize,
+    crosshair_index: Option<usize>,
+    main_series_visible: bool,
+    ohlc_primary: bool,
+    meta_hash: u64,
+}
+
+fn clip_bounds_to_row(inner: Bounds<Pixels>, row: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let x0 = f32::from(inner.origin.x).max(f32::from(row.origin.x));
+    let y0 = f32::from(inner.origin.y).max(f32::from(row.origin.y));
+    let x1 = (f32::from(inner.origin.x) + f32::from(inner.size.width))
+        .min(f32::from(row.origin.x) + f32::from(row.size.width));
+    let y1 = (f32::from(inner.origin.y) + f32::from(inner.size.height))
+        .min(f32::from(row.origin.y) + f32::from(row.size.height));
+    (x1 > x0 && y1 > y0).then(|| Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0))))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -312,7 +325,16 @@ impl LegendPrimitive {
     }
 
     fn cache_key(&self, ctx: &PrimitivePaintContext<'_>) -> CachedHitKey {
+        use std::hash::{Hash, Hasher};
+
         let bounds = ctx.plot_bounds();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ctx.style().font_family.hash(&mut hasher);
+        for s in ctx.pane_series() {
+            s.id.hash(&mut hasher);
+            s.visible.hash(&mut hasher);
+            s.title.hash(&mut hasher);
+        }
         CachedHitKey {
             plot_bounds_bits: [
                 f32::from(bounds.origin.x).to_bits(),
@@ -325,7 +347,13 @@ impl LegendPrimitive {
             padding_y_bits: self.style.padding_y.to_bits(),
             anchor: self.style.anchor,
             layout: self.layout,
-            series_count: ctx.pane_series().count(),
+            crosshair_index: ctx.crosshair_index(),
+            main_series_visible: ctx.is_main_series_visible(),
+            ohlc_primary: matches!(
+                ctx.main_series_style(),
+                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar
+            ),
+            meta_hash: hasher.finish(),
         }
     }
 
@@ -635,7 +663,9 @@ impl Primitive for LegendPrimitive {
                 for item in row.items {
                     let dim_factor = if item.dimmed { DIM_ALPHA_FACTOR } else { 1.0 };
                     if let Some((series_id, toggle_bounds)) = item.toggle_hit {
-                        next_hits.push((series_id, false, toggle_bounds));
+                        if let Some(clipped) = clip_bounds_to_row(toggle_bounds, row.bounds) {
+                            next_hits.push((series_id, false, clipped));
+                        }
                         let glyph = if item.dimmed { "○" } else { "●" };
                         let mut glyph_color = item.swatch.unwrap_or(text_color);
                         glyph_color.a *= if item.dimmed {
@@ -698,7 +728,9 @@ impl Primitive for LegendPrimitive {
                         );
                     }
                     if let Some((series_id, remove_bounds)) = item.remove_hit {
-                        next_hits.push((series_id, true, remove_bounds));
+                        if let Some(clipped) = clip_bounds_to_row(remove_bounds, row.bounds) {
+                            next_hits.push((series_id, true, clipped));
+                        }
                         let mut color = muted_color;
                         if item.dimmed {
                             color.a *= REMOVE_DIM_ALPHA_FACTOR;

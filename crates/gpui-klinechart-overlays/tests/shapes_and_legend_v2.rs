@@ -396,6 +396,137 @@ mod legend_v2_tests {
         })
         .unwrap();
     }
+
+    #[gpui_kit::test]
+    fn legend_narrow_pane_clips_remove_hit_and_key_tracks_crosshair_and_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        let bars = sample_bars();
+        let legend = Rc::new(RefCell::new(LegendPrimitive::new()));
+        legend.borrow_mut().set_interactive(true);
+        legend
+            .borrow_mut()
+            .try_set_style(LegendStyle::default().with_padding_x(8.0))
+            .unwrap();
+        let known_ids: Rc<RefCell<HashMap<u64, SeriesId>>> = Rc::new(RefCell::new(HashMap::new()));
+        type HitLog = Rc<RefCell<Vec<(LegendHit, f32)>>>;
+        let seen_hits: HitLog = Rc::new(RefCell::new(Vec::new()));
+        let ids_cb = known_ids.clone();
+        let seen_cb = seen_hits.clone();
+        let mut s_id = None;
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                let mut s = ValueSeries::new();
+                let pts: Vec<(i64, Option<f64>)> =
+                    bars.iter().map(|b| (b.timestamp, Some(b.close))).collect();
+                s.try_replace_all(&pts).unwrap();
+                let id = chart
+                    .try_add_series(
+                        s,
+                        PaneId::Main,
+                        SeriesAppearance::ThemeLine {
+                            palette_slot: 0,
+                            overrides: Default::default(),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                chart
+                    .try_set_series_title(
+                        id,
+                        Some("VERY_LONG_SERIES_LABEL_FOR_CLIPPING".to_owned()),
+                        cx,
+                    )
+                    .unwrap();
+                s_id = Some(id);
+                known_ids.borrow_mut().insert(id.get(), id);
+                chart
+                    .try_add_primitive(Box::new(legend.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.kind == PointerEventKind::Move
+                        && let Some((_, ref hit)) = ev.hit
+                    {
+                        let parsed =
+                            LegendHit::parse_with(hit, |raw| ids_cb.borrow().get(&raw).copied());
+                        if let Some(parsed) = parsed {
+                            seen_cb
+                                .borrow_mut()
+                                .push((parsed, f32::from(ev.window_position.x)));
+                        }
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+        let s_id = s_id.unwrap();
+
+        // Narrow window where the long series label pushes the `×` button past row.bounds.
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(170.0), px(220.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            seen_hits.borrow_mut().clear();
+            // First verify the toggle button is visible while the clipped `×` button is not.
+            for y in (6..190).step_by(4) {
+                for x in (8..168).step_by(4) {
+                    window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+                }
+            }
+            assert!(
+                seen_hits
+                    .borrow()
+                    .iter()
+                    .any(|(h, _)| *h == LegendHit::ToggleSeries(s_id)),
+                "toggle button on narrow pane must remain hit-testable, got {:?}",
+                seen_hits.borrow()
+            );
+            // The clipped-off `×` button beyond the narrow row must never register as clickable.
+            assert!(
+                !seen_hits
+                    .borrow()
+                    .iter()
+                    .any(|(h, _)| *h == LegendHit::RemoveSeries(s_id)),
+                "clipped remove button on narrow pane must not be hit-testable, got {:?}",
+                seen_hits.borrow()
+            );
+
+            // Moving crosshair updates crosshair_index (invalidating CachedHitKey) and
+            // toggling series.visible updates meta_hash without panics or stale hits.
+            window.pointer_move(point(px(60.0), px(120.0)), None, cx);
+            chart.update(cx, |c, cx| {
+                c.try_set_series_visible(s_id, false, cx).unwrap();
+            });
+            seen_hits.borrow_mut().clear();
+            for y in (6..190).step_by(6) {
+                for x in (8..160).step_by(6) {
+                    window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+                }
+            }
+            assert!(
+                seen_hits
+                    .borrow()
+                    .iter()
+                    .any(|(h, _)| *h == LegendHit::ToggleSeries(s_id)),
+                "toggle button must stay hit-testable after cache-key invalidation, got {:?}",
+                seen_hits.borrow()
+            );
+            assert!(
+                !seen_hits
+                    .borrow()
+                    .iter()
+                    .any(|(h, _)| *h == LegendHit::RemoveSeries(s_id))
+            );
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "shapes")]
