@@ -13,7 +13,18 @@ use super::context::RenderContext;
 use super::draw::paint_text_aligned;
 
 const MAX_TIME_TICKS: usize = 128;
-const WEIGHT_SLOT_COUNT: usize = 18;
+const CALENDAR_SLOT_COUNT: usize = 3;
+const CALENDAR_SLOT_DAY: usize = 0;
+const CALENDAR_SLOT_MONTH: usize = 1;
+const CALENDAR_SLOT_YEAR: usize = 2;
+const STEP_SAMPLE_CAP: usize = 32;
+/// Clean clock periods that each divide `MS_PER_DAY` (`86_400_000 ms`) evenly,
+/// in ascending order. Consecutive ratios never exceed `2.5x` (`2 -> 5`).
+const INTRADAY_PERIODS_MS: &[i64] = &[
+    1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000,
+    120_000, 300_000, 600_000, 900_000, 1_800_000, 3_600_000, 7_200_000, 10_800_000, 14_400_000,
+    21_600_000, 43_200_000,
+];
 const MS_PER_DAY: i128 = 86_400_000;
 const DEFAULT_TICK_MARK_MAX_CHAR_LEN: f64 = 8.0;
 const SECOND_TICK_MARK_MAX_CHAR_LEN: f64 = 9.0;
@@ -53,7 +64,10 @@ struct TimeTicksCacheKey {
 /// by [`super::cache::RenderCache`].
 #[derive(Debug)]
 pub(crate) struct TimeTickScratch {
-    buckets: [Vec<i64>; WEIGHT_SLOT_COUNT],
+    calendar_buckets: [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
+    intraday_cands: Vec<(i64, TimeTickWeight)>,
+    fallback_cands: Vec<(i64, TimeTickWeight)>,
+    gap_scratch: Vec<usize>,
     marks: Vec<(i64, TimeTickWeight)>,
     next_marks: Vec<(i64, TimeTickWeight)>,
     cache_key: Option<TimeTicksCacheKey>,
@@ -69,7 +83,10 @@ pub(crate) struct TimeTickScratch {
 impl Default for TimeTickScratch {
     fn default() -> Self {
         Self {
-            buckets: std::array::from_fn(|_| Vec::new()),
+            calendar_buckets: std::array::from_fn(|_| Vec::new()),
+            intraday_cands: Vec::new(),
+            fallback_cands: Vec::new(),
+            gap_scratch: Vec::new(),
             marks: Vec::new(),
             next_marks: Vec::new(),
             cache_key: None,
@@ -117,13 +134,138 @@ fn extrapolated_timestamp(anchor_idx: i64, anchor_ts: i64, step: i64, index: i64
     i64::try_from(ts).ok()
 }
 
-fn push_extrapolated_index(
+fn infer_nominal_step_ms_in_range(
+    lo: usize,
+    hi: usize,
+    total_bars: usize,
+    timestamp_at: &impl Fn(usize) -> Option<i64>,
+) -> (Option<i64>, usize) {
+    let mut samples = [0i64; STEP_SAMPLE_CAP];
+    let mut count = 0usize;
+    if lo < hi {
+        let span = hi - lo;
+        if span <= STEP_SAMPLE_CAP {
+            for i in lo..hi {
+                if let (Some(t0), Some(t1)) = (timestamp_at(i), timestamp_at(i + 1)) {
+                    let dt = t1.saturating_sub(t0);
+                    if dt > 0 {
+                        samples[count] = dt;
+                        count += 1;
+                    }
+                }
+            }
+        } else {
+            for k in 0..STEP_SAMPLE_CAP {
+                let i = lo + (k * span) / STEP_SAMPLE_CAP;
+                if let (Some(t0), Some(t1)) = (timestamp_at(i), timestamp_at(i + 1)) {
+                    let dt = t1.saturating_sub(t0);
+                    if dt > 0 {
+                        samples[count] = dt;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    } else if lo == hi {
+        let pair = if lo + 1 < total_bars {
+            (timestamp_at(lo), timestamp_at(lo + 1))
+        } else if lo > 0 {
+            (timestamp_at(lo - 1), timestamp_at(lo))
+        } else {
+            (None, None)
+        };
+        if let (Some(t0), Some(t1)) = pair {
+            let dt = t1.saturating_sub(t0);
+            if dt > 0 {
+                samples[0] = dt;
+                count = 1;
+            }
+        }
+    }
+    if count == 0 {
+        return (None, 0);
+    }
+    samples[..count].sort_unstable();
+    (Some(samples[count / 2]), count)
+}
+
+fn choose_intraday_period(nominal_step_ms: Option<i64>, max_indexes_per_mark: i64) -> Option<i64> {
+    let step = nominal_step_ms.filter(|&s| s > 0 && i128::from(s) < MS_PER_DAY)?;
+    let m = max_indexes_per_mark.max(1);
+    if m == 1 {
+        return Some(if MS_PER_DAY % i128::from(step) == 0 {
+            step
+        } else {
+            1
+        });
+    }
+    let min_tick_ms = i128::from(m).saturating_mul(i128::from(step));
+    if min_tick_ms >= MS_PER_DAY {
+        return None;
+    }
+    if let Some(&period) = INTRADAY_PERIODS_MS
+        .iter()
+        .find(|&&p| i128::from(p) >= min_tick_ms && p % step == 0)
+    {
+        return Some(period);
+    }
+    INTRADAY_PERIODS_MS
+        .iter()
+        .copied()
+        .find(|&p| i128::from(p) >= min_tick_ms)
+}
+
+fn classify_and_push_candidate(
+    index: i64,
+    prev: i64,
+    cur: i64,
+    chosen_period: Option<i64>,
+    tz_offset_seconds: i64,
+    calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
+    intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
+) {
+    if cur <= prev {
+        return;
+    }
+    let tz_ms = i128::from(tz_offset_seconds) * 1_000;
+    let prev_local = i128::from(prev) + tz_ms;
+    let cur_local = i128::from(cur) + tz_ms;
+    let prev_day = prev_local.div_euclid(MS_PER_DAY);
+    let cur_day = cur_local.div_euclid(MS_PER_DAY);
+    if cur_day != prev_day {
+        let (prev_year, prev_month, ..) = civil_time_parts(prev, tz_offset_seconds);
+        let (year, month, ..) = civil_time_parts(cur, tz_offset_seconds);
+        if year != prev_year {
+            calendar_buckets[CALENDAR_SLOT_YEAR].push((index, TimeTickWeight::Year));
+        } else if month != prev_month {
+            calendar_buckets[CALENDAR_SLOT_MONTH].push((index, TimeTickWeight::Month));
+        } else {
+            calendar_buckets[CALENDAR_SLOT_DAY].push((index, TimeTickWeight::Day));
+        }
+        return;
+    }
+    if let Some(period) = chosen_period {
+        let period = period as u32;
+        let prev_ms = (prev_local - prev_day * MS_PER_DAY) as u32;
+        let cur_ms = (cur_local - cur_day * MS_PER_DAY) as u32;
+        if prev_ms / period != cur_ms / period
+            && let Some(weight) = TimeTickWeight::between(prev, cur, tz_offset_seconds)
+        {
+            intraday_cands.push((index, weight));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_extrapolated_candidate(
     index: i64,
     anchor_idx: i64,
     anchor_ts: i64,
     step: i64,
+    chosen_period: Option<i64>,
     tz_offset_seconds: i64,
-    buckets: &mut [Vec<i64>; WEIGHT_SLOT_COUNT],
+    calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
+    intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
     let Some(timestamp) = extrapolated_timestamp(anchor_idx, anchor_ts, step, index) else {
         return;
@@ -131,34 +273,44 @@ fn push_extrapolated_index(
     let Some(prev) = timestamp.checked_sub(step) else {
         return;
     };
-    if let Some(weight) = TimeTickWeight::between(prev, timestamp, tz_offset_seconds) {
-        buckets[weight_slot(weight)].push(index);
-    }
+    classify_and_push_candidate(
+        index,
+        prev,
+        timestamp,
+        chosen_period,
+        tz_offset_seconds,
+        calendar_buckets,
+        intraday_cands,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_extrapolated_buckets(
+fn populate_extrapolated_candidates(
     seg_lo: i64,
     seg_hi: i64,
     anchor_idx: i64,
     anchor_ts: i64,
     step: i64,
     max_indexes_per_mark: i64,
+    chosen_period: Option<i64>,
     tz_offset_seconds: i64,
-    buckets: &mut [Vec<i64>; WEIGHT_SLOT_COUNT],
+    calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
+    intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
     if seg_lo > seg_hi || step <= 0 {
         return;
     }
     if seg_hi.saturating_sub(seg_lo) <= MAX_DIRECT_EXTRAPOLATED_SCAN {
         for index in seg_lo..=seg_hi {
-            push_extrapolated_index(
+            push_extrapolated_candidate(
                 index,
                 anchor_idx,
                 anchor_ts,
                 step,
+                chosen_period,
                 tz_offset_seconds,
-                buckets,
+                calendar_buckets,
+                intraday_cands,
             );
         }
         return;
@@ -191,7 +343,16 @@ fn populate_extrapolated_buckets(
         let cur_ts =
             anchor_ts_128.saturating_add((idx_128 - anchor_idx_128).saturating_mul(step_128));
         if last_pushed != Some(idx) {
-            push_extrapolated_index(idx, anchor_idx, anchor_ts, step, tz_offset_seconds, buckets);
+            push_extrapolated_candidate(
+                idx,
+                anchor_idx,
+                anchor_ts,
+                step,
+                chosen_period,
+                tz_offset_seconds,
+                calendar_buckets,
+                intraday_cands,
+            );
             last_pushed = Some(idx);
         }
         Some(cur_ts)
@@ -272,15 +433,10 @@ fn populate_extrapolated_buckets(
         return;
     }
 
-    const DIVISORS: &[i128] = &[
-        86_400_000, 43_200_000, 21_600_000, 10_800_000, 3_600_000, 1_800_000, 300_000, 60_000,
-        30_000, 15_000, 5_000, 1_000, 500, 100, 10, 1,
-    ];
-    let d = DIVISORS
-        .iter()
-        .copied()
-        .find(|&candidate| candidate <= min_tick_ms)
-        .unwrap_or(1);
+    let d = match chosen_period {
+        Some(p) if p > 0 && MS_PER_DAY % i128::from(p) == 0 => i128::from(p),
+        _ => MS_PER_DAY,
+    };
     let mut k = ts_prev_start.saturating_add(tz_ms_128).div_euclid(d) + 1;
     for _ in 0..MAX_FAST_BOUNDARY_ITERS {
         let boundary_utc = k.saturating_mul(d).saturating_sub(tz_ms_128);
@@ -379,62 +535,12 @@ pub(super) fn prepare_time_ticks(
         |index| model.view_timestamp(index),
         |index| time_projection.logical_to_x(index as f64),
         style.time_zone_offset_seconds,
-        &mut scratch.buckets,
-        &mut scratch.marks,
-        &mut scratch.next_marks,
-        &mut scratch.cached_ticks,
+        scratch,
     );
     scratch.cache_key = Some(key);
     scratch.cached_count = count;
     scratch.cached_max_label_width = max_label_width;
     count
-}
-
-fn weight_slot(weight: TimeTickWeight) -> usize {
-    match weight {
-        TimeTickWeight::Millisecond1 => 0,
-        TimeTickWeight::Millisecond10 => 1,
-        TimeTickWeight::Millisecond100 => 2,
-        TimeTickWeight::Millisecond500 => 3,
-        TimeTickWeight::Second => 4,
-        TimeTickWeight::Second5 => 5,
-        TimeTickWeight::Second15 => 6,
-        TimeTickWeight::Second30 => 7,
-        TimeTickWeight::Minute1 => 8,
-        TimeTickWeight::Minute5 => 9,
-        TimeTickWeight::Minute30 => 10,
-        TimeTickWeight::Hour1 => 11,
-        TimeTickWeight::Hour3 => 12,
-        TimeTickWeight::Hour6 => 13,
-        TimeTickWeight::Hour12 => 14,
-        TimeTickWeight::Day => 15,
-        TimeTickWeight::Month => 16,
-        TimeTickWeight::Year => 17,
-        _ => 17,
-    }
-}
-
-fn slot_weight(slot: usize) -> TimeTickWeight {
-    match slot {
-        0 => TimeTickWeight::Millisecond1,
-        1 => TimeTickWeight::Millisecond10,
-        2 => TimeTickWeight::Millisecond100,
-        3 => TimeTickWeight::Millisecond500,
-        4 => TimeTickWeight::Second,
-        5 => TimeTickWeight::Second5,
-        6 => TimeTickWeight::Second15,
-        7 => TimeTickWeight::Second30,
-        8 => TimeTickWeight::Minute1,
-        9 => TimeTickWeight::Minute5,
-        10 => TimeTickWeight::Minute30,
-        11 => TimeTickWeight::Hour1,
-        12 => TimeTickWeight::Hour3,
-        13 => TimeTickWeight::Hour6,
-        14 => TimeTickWeight::Hour12,
-        15 => TimeTickWeight::Day,
-        16 => TimeTickWeight::Month,
-        _ => TimeTickWeight::Year,
-    }
 }
 
 fn finer_step(head_step: Option<i64>, tail_step: Option<i64>) -> Option<i64> {
@@ -555,15 +661,13 @@ fn select_time_ticks(
     tz_offset_seconds: i64,
     selected: &mut [SelectedTimeTick],
 ) -> usize {
-    if visible.is_empty() || total_bars == 0 {
+    if visible.is_empty() || total_bars == 0 || selected.is_empty() {
         return 0;
     }
     let vis_start = visible.start as i64;
     let vis_end_inclusive = visible.end.saturating_sub(1) as i64;
-    let mut buckets: [Vec<i64>; WEIGHT_SLOT_COUNT] = std::array::from_fn(|_| Vec::new());
-    let mut marks = Vec::with_capacity(selected.len().min(64));
-    let mut next_marks = Vec::with_capacity(selected.len().min(64));
-    select_time_ticks_with_scratch(
+    let mut scratch = TimeTickScratch::default();
+    let count = select_time_ticks_with_scratch(
         (vis_start, vis_end_inclusive),
         total_bars,
         (None, timestamp_at(0)),
@@ -573,11 +677,336 @@ fn select_time_ticks(
         timestamp_at,
         |index| usize::try_from(index).ok().and_then(&x_at),
         tz_offset_seconds,
-        &mut buckets,
-        &mut marks,
-        &mut next_marks,
-        selected,
-    )
+        &mut scratch,
+    );
+    let len = count.min(selected.len());
+    selected[..len].copy_from_slice(&scratch.cached_ticks[..len]);
+    len
+}
+
+fn has_open_gap_in_marks(
+    marks: &[(i64, TimeTickWeight)],
+    sent_lo: i64,
+    sent_hi: i64,
+    min_open_gap: i64,
+) -> bool {
+    let Some(first) = marks.first() else {
+        return sent_hi.saturating_sub(sent_lo) >= min_open_gap;
+    };
+    if first.0.saturating_sub(sent_lo) >= min_open_gap {
+        return true;
+    }
+    for pair in marks.windows(2) {
+        if pair[1].0.saturating_sub(pair[0].0) >= min_open_gap {
+            return true;
+        }
+    }
+    marks
+        .last()
+        .is_some_and(|last| sent_hi.saturating_sub(last.0) >= min_open_gap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_candidates_balanced(
+    cands: &[(i64, TimeTickWeight)],
+    marks: &mut Vec<(i64, TimeTickWeight)>,
+    next_marks: &mut Vec<(i64, TimeTickWeight)>,
+    gap_scratch: &mut Vec<usize>,
+    sent_lo: i64,
+    sent_hi: i64,
+    max_indexes_per_mark: i64,
+    min_open_gap: i64,
+) -> bool {
+    if cands.is_empty() {
+        return has_open_gap_in_marks(marks, sent_lo, sent_hi, min_open_gap);
+    }
+    next_marks.clear();
+    let min_gap = 2_i64.saturating_mul(max_indexes_per_mark);
+    let mut has_open_gap = false;
+
+    if marks.is_empty() {
+        let lo_target = sent_lo.saturating_add(max_indexes_per_mark);
+        let hi_target = sent_hi.saturating_sub(max_indexes_per_mark);
+        if lo_target > hi_target {
+            return sent_hi.saturating_sub(sent_lo) >= min_open_gap;
+        }
+        let lo = cands.partition_point(|&(x, _)| x < lo_target);
+        let hi = cands.partition_point(|&(x, _)| x <= hi_target);
+        let sub = &cands[lo..hi];
+        if sub.is_empty() {
+            return sent_hi.saturating_sub(sent_lo) >= min_open_gap;
+        }
+        let mut start = 0usize;
+        if max_indexes_per_mark > 1
+            && sub.len() > 1
+            && sub[1].0.saturating_sub(sub[0].0) < max_indexes_per_mark
+        {
+            let first_limit = sub[0].0.saturating_add(max_indexes_per_mark);
+            for (i, &(x, _)) in sub.iter().enumerate() {
+                if x >= first_limit {
+                    break;
+                }
+                if x.rem_euclid(max_indexes_per_mark) == 0 {
+                    start = i;
+                    break;
+                }
+            }
+        }
+        let mut cur_left = sent_lo;
+        let mut cursor = start;
+        while cursor < sub.len() {
+            let cand = sub[cursor];
+            if cand.0.saturating_sub(cur_left) >= min_open_gap {
+                has_open_gap = true;
+            }
+            next_marks.push(cand);
+            cur_left = cand.0;
+            let next_target = cur_left.saturating_add(max_indexes_per_mark);
+            cursor += 1;
+            let rel = sub[cursor..].partition_point(|&(x, _)| x < next_target);
+            cursor += rel;
+        }
+        if sent_hi.saturating_sub(cur_left) >= min_open_gap {
+            has_open_gap = true;
+        }
+        std::mem::swap(marks, next_marks);
+        return has_open_gap;
+    }
+
+    // Left sentinel `(sent_lo, marks[0].0)`: pack right-to-left from `marks[0]`
+    // so panning the left viewport edge does not shift established phase.
+    let first_mark = marks[0].0;
+    if first_mark.saturating_sub(sent_lo) >= min_gap {
+        let lo_target = sent_lo.saturating_add(max_indexes_per_mark);
+        let hi_target = first_mark.saturating_sub(max_indexes_per_mark);
+        let lo = cands.partition_point(|&(x, _)| x < lo_target);
+        let hi = cands.partition_point(|&(x, _)| x <= hi_target);
+        let sub = &cands[lo..hi];
+        gap_scratch.clear();
+        let mut cur_right = first_mark;
+        let mut hi_limit = sub.len();
+        while hi_limit > 0 {
+            let target = cur_right.saturating_sub(max_indexes_per_mark);
+            let pos = sub[..hi_limit].partition_point(|&(x, _)| x <= target);
+            if pos == 0 {
+                break;
+            }
+            let picked = pos - 1;
+            gap_scratch.push(picked);
+            cur_right = sub[picked].0;
+            hi_limit = picked;
+        }
+        gap_scratch.reverse();
+        let mut cur_left = sent_lo;
+        for &idx in gap_scratch.iter() {
+            let cand = sub[idx];
+            if cand.0.saturating_sub(cur_left) >= min_open_gap {
+                has_open_gap = true;
+            }
+            next_marks.push(cand);
+            cur_left = cand.0;
+        }
+        if first_mark.saturating_sub(cur_left) >= min_open_gap {
+            has_open_gap = true;
+        }
+    } else if first_mark.saturating_sub(sent_lo) >= min_open_gap {
+        has_open_gap = true;
+    }
+    next_marks.push(marks[0]);
+
+    // Interior gaps `(left_bound, right_bound)`: exact 2-pass balanced placement.
+    for pair in marks.windows(2) {
+        let left_bound = pair[0].0;
+        let right_bound = pair[1].0;
+        if right_bound.saturating_sub(left_bound) >= min_gap {
+            let lo_target = left_bound.saturating_add(max_indexes_per_mark);
+            let hi_target = right_bound.saturating_sub(max_indexes_per_mark);
+            let lo = cands.partition_point(|&(x, _)| x < lo_target);
+            let hi = cands.partition_point(|&(x, _)| x <= hi_target);
+            let sub = &cands[lo..hi];
+            if sub.is_empty() {
+                if right_bound.saturating_sub(left_bound) >= min_open_gap {
+                    has_open_gap = true;
+                }
+            } else {
+                // Pass 1: right-to-left greedy finds maximum feasible count `k`
+                // and each pick's rightmost feasible candidate index.
+                gap_scratch.clear();
+                let mut cur_right = right_bound;
+                let mut hi_limit = sub.len();
+                while hi_limit > 0 {
+                    let target = cur_right.saturating_sub(max_indexes_per_mark);
+                    let pos = sub[..hi_limit].partition_point(|&(x, _)| x <= target);
+                    if pos == 0 {
+                        break;
+                    }
+                    let picked = pos - 1;
+                    gap_scratch.push(picked);
+                    cur_right = sub[picked].0;
+                    hi_limit = picked;
+                }
+                gap_scratch.reverse();
+                let k = gap_scratch.len();
+                if k == 0 {
+                    if right_bound.saturating_sub(left_bound) >= min_open_gap {
+                        has_open_gap = true;
+                    }
+                } else {
+                    // Pass 2: left-to-right centered snapping within `[cand_lo, max_idx]`.
+                    let gap = i128::from(right_bound) - i128::from(left_bound);
+                    let denom = (k + 1) as i128;
+                    let mut cur_left = left_bound;
+                    let mut cand_lo = 0usize;
+                    for (j, &max_idx) in gap_scratch.iter().enumerate() {
+                        let min_x = cur_left.saturating_add(max_indexes_per_mark);
+                        let rel = sub[cand_lo..=max_idx].partition_point(|&(x, _)| x < min_x);
+                        cand_lo += rel;
+                        if cand_lo > max_idx {
+                            break;
+                        }
+                        let ideal = (i128::from(left_bound)
+                            + (gap * (j as i128 + 1) + denom / 2) / denom)
+                            as i64;
+                        let slice = &sub[cand_lo..=max_idx];
+                        let pos = slice.partition_point(|&(x, _)| x < ideal);
+                        let chosen_rel = if pos == 0 {
+                            0
+                        } else if pos >= slice.len() {
+                            slice.len() - 1
+                        } else {
+                            let d_left = i128::from(ideal) - i128::from(slice[pos - 1].0);
+                            let d_right = i128::from(slice[pos].0) - i128::from(ideal);
+                            if d_left <= d_right { pos - 1 } else { pos }
+                        };
+                        let chosen = cand_lo + chosen_rel;
+                        let cand = sub[chosen];
+                        if cand.0.saturating_sub(cur_left) >= min_open_gap {
+                            has_open_gap = true;
+                        }
+                        next_marks.push(cand);
+                        cur_left = cand.0;
+                        cand_lo = chosen + 1;
+                    }
+                    if right_bound.saturating_sub(cur_left) >= min_open_gap {
+                        has_open_gap = true;
+                    }
+                }
+            }
+        } else if right_bound.saturating_sub(left_bound) >= min_open_gap {
+            has_open_gap = true;
+        }
+        next_marks.push(pair[1]);
+    }
+
+    // Right sentinel `(last_mark, sent_hi)`: pack left-to-right from `last_mark`.
+    let last_mark = marks[marks.len() - 1].0;
+    if sent_hi.saturating_sub(last_mark) >= min_gap {
+        let lo_target = last_mark.saturating_add(max_indexes_per_mark);
+        let hi_target = sent_hi.saturating_sub(max_indexes_per_mark);
+        let lo = cands.partition_point(|&(x, _)| x < lo_target);
+        let hi = cands.partition_point(|&(x, _)| x <= hi_target);
+        let sub = &cands[lo..hi];
+        let mut cur_left = last_mark;
+        let mut cursor = 0usize;
+        while cursor < sub.len() {
+            let cand = sub[cursor];
+            if cand.0.saturating_sub(cur_left) >= min_open_gap {
+                has_open_gap = true;
+            }
+            next_marks.push(cand);
+            cur_left = cand.0;
+            let next_target = cur_left.saturating_add(max_indexes_per_mark);
+            cursor += 1;
+            let rel = sub[cursor..].partition_point(|&(x, _)| x < next_target);
+            cursor += rel;
+        }
+        if sent_hi.saturating_sub(cur_left) >= min_open_gap {
+            has_open_gap = true;
+        }
+    } else if sent_hi.saturating_sub(last_mark) >= min_open_gap {
+        has_open_gap = true;
+    }
+
+    std::mem::swap(marks, next_marks);
+    has_open_gap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_mixed_gap_candidates(
+    g_lo: i64,
+    g_hi: i64,
+    real_lo: i64,
+    real_hi: i64,
+    total_bars: usize,
+    first_ts: Option<i64>,
+    head_step: Option<i64>,
+    max_indexes_per_mark: i64,
+    chosen_period: Option<i64>,
+    timestamp_at: &impl Fn(usize) -> Option<i64>,
+    tz_offset_seconds: i64,
+    fallback_cands: &mut Vec<(i64, TimeTickWeight)>,
+) {
+    let min_open_gap = 3_i64.saturating_mul(max_indexes_per_mark);
+    if g_hi.saturating_sub(g_lo) < min_open_gap {
+        return;
+    }
+    let gap_real_lo = g_lo.max(real_lo);
+    let gap_real_hi = g_hi.min(real_hi);
+    if gap_real_lo >= gap_real_hi {
+        return;
+    }
+    let (local_step, _) = infer_nominal_step_ms_in_range(
+        gap_real_lo as usize,
+        gap_real_hi as usize,
+        total_bars,
+        timestamp_at,
+    );
+    let Some(local_period) = choose_intraday_period(local_step, max_indexes_per_mark) else {
+        return;
+    };
+    if chosen_period.is_some_and(|p| local_period >= p) {
+        return;
+    }
+    let cand_lo = g_lo.saturating_add(max_indexes_per_mark).max(gap_real_lo);
+    let cand_hi = g_hi.saturating_sub(max_indexes_per_mark).min(gap_real_hi);
+    if cand_lo > cand_hi {
+        return;
+    }
+    let tz_ms = i128::from(tz_offset_seconds) * 1_000;
+    let period_u32 = local_period as u32;
+    let start_u = cand_lo as usize;
+    let end_u = cand_hi as usize;
+    let mut previous = if start_u > 0 {
+        timestamp_at(start_u - 1)
+    } else if let (Some(t0), Some(step)) = (first_ts, head_step) {
+        t0.checked_sub(step)
+    } else {
+        None
+    };
+    for index in start_u..=end_u {
+        let Some(timestamp) = timestamp_at(index) else {
+            continue;
+        };
+        if let Some(prev) = previous
+            && timestamp > prev
+        {
+            let prev_local = i128::from(prev) + tz_ms;
+            let cur_local = i128::from(timestamp) + tz_ms;
+            let prev_day = prev_local.div_euclid(MS_PER_DAY);
+            let cur_day = cur_local.div_euclid(MS_PER_DAY);
+            if cur_day == prev_day {
+                let prev_ms = (prev_local - prev_day * MS_PER_DAY) as u32;
+                let cur_ms = (cur_local - cur_day * MS_PER_DAY) as u32;
+                if prev_ms / period_u32 != cur_ms / period_u32
+                    && let Some(weight) =
+                        TimeTickWeight::between(prev, timestamp, tz_offset_seconds)
+                {
+                    fallback_cands.push((index as i64, weight));
+                }
+            }
+        }
+        previous = Some(timestamp);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,12 +1020,9 @@ fn select_time_ticks_with_scratch(
     timestamp_at: impl Fn(usize) -> Option<i64>,
     x_at: impl Fn(i64) -> Option<f64>,
     tz_offset_seconds: i64,
-    buckets: &mut [Vec<i64>; WEIGHT_SLOT_COUNT],
-    marks: &mut Vec<(i64, TimeTickWeight)>,
-    next_marks: &mut Vec<(i64, TimeTickWeight)>,
-    selected: &mut [SelectedTimeTick],
+    scratch: &mut TimeTickScratch,
 ) -> usize {
-    let capacity = selected.len();
+    let capacity = scratch.cached_ticks.len();
     if vis_start > vis_end_inclusive
         || total_bars == 0
         || capacity == 0
@@ -634,31 +1060,52 @@ fn select_time_ticks_with_scratch(
     let sent_lo = win_lo.saturating_sub(max_indexes_per_mark);
     let sent_hi = win_hi.saturating_add(max_indexes_per_mark);
 
-    for bucket in buckets.iter_mut() {
+    for bucket in scratch.calendar_buckets.iter_mut() {
         bucket.clear();
     }
-    marks.clear();
-    next_marks.clear();
+    scratch.intraday_cands.clear();
+    scratch.fallback_cands.clear();
+    scratch.marks.clear();
+    scratch.next_marks.clear();
+
+    let real_lo = win_lo.max(0);
+    let real_hi = win_hi.min(last_valid);
+    let nominal_step_ms = if real_lo <= real_hi {
+        let (median, sample_count) = infer_nominal_step_ms_in_range(
+            real_lo as usize,
+            real_hi as usize,
+            total_bars,
+            &timestamp_at,
+        );
+        if sample_count >= 3 {
+            median
+        } else {
+            finer_step(head_step, tail_step).or(median)
+        }
+    } else {
+        finer_step(head_step, tail_step)
+    };
+    let chosen_period = choose_intraday_period(nominal_step_ms, max_indexes_per_mark);
 
     // Segment 1: left extrapolated slots `< 0`.
     if win_lo < 0
         && let (Some(step), Some(anchor)) = (head_step, first_ts)
     {
-        populate_extrapolated_buckets(
+        populate_extrapolated_candidates(
             win_lo,
             win_hi.min(-1),
             0,
             anchor,
             step,
             max_indexes_per_mark,
+            chosen_period,
             tz_offset_seconds,
-            buckets,
+            &mut scratch.calendar_buckets,
+            &mut scratch.intraday_cands,
         );
     }
 
     // Segment 2: real bars inside `0..=last_valid`.
-    let real_lo = win_lo.max(0);
-    let real_hi = win_hi.min(last_valid);
     if real_lo <= real_hi {
         let real_lo_u = real_lo as usize;
         let real_hi_u = real_hi as usize;
@@ -673,23 +1120,23 @@ fn select_time_ticks_with_scratch(
             let Some(timestamp) = timestamp_at(index) else {
                 continue;
             };
-            let weight = match previous {
-                Some(previous_timestamp) => {
-                    TimeTickWeight::between(previous_timestamp, timestamp, tz_offset_seconds)
-                }
-                None => {
-                    let fallback_prev = timestamp_at(index + 1)
-                        .and_then(|next| next.checked_sub(timestamp))
-                        .filter(|&delta| delta > 0)
-                        .and_then(|delta| timestamp.checked_sub(delta))
-                        .unwrap_or_else(|| timestamp.saturating_sub(1));
-                    TimeTickWeight::between(fallback_prev, timestamp, tz_offset_seconds)
-                }
-            };
+            let prev_ts = previous.unwrap_or_else(|| {
+                timestamp_at(index + 1)
+                    .and_then(|next| next.checked_sub(timestamp))
+                    .filter(|&delta| delta > 0)
+                    .and_then(|delta| timestamp.checked_sub(delta))
+                    .unwrap_or_else(|| timestamp.saturating_sub(1))
+            });
+            classify_and_push_candidate(
+                index as i64,
+                prev_ts,
+                timestamp,
+                chosen_period,
+                tz_offset_seconds,
+                &mut scratch.calendar_buckets,
+                &mut scratch.intraday_cands,
+            );
             previous = Some(timestamp);
-            if let Some(weight) = weight {
-                buckets[weight_slot(weight)].push(index as i64);
-            }
         }
     }
 
@@ -697,101 +1144,143 @@ fn select_time_ticks_with_scratch(
     if win_hi > last_valid
         && let (Some(step), Some(anchor)) = (tail_step, last_ts)
     {
-        populate_extrapolated_buckets(
+        populate_extrapolated_candidates(
             (last_valid + 1).max(win_lo),
             win_hi,
             last_valid,
             anchor,
             step,
             max_indexes_per_mark,
+            chosen_period,
             tz_offset_seconds,
-            buckets,
+            &mut scratch.calendar_buckets,
+            &mut scratch.intraday_cands,
         );
     }
 
+    // Phase 1: calendar hierarchy (Year -> Month -> Day) with balanced subdivision.
     let min_gap = 2_i64.saturating_mul(max_indexes_per_mark);
-    for slot in (0..WEIGHT_SLOT_COUNT).rev() {
-        let slice = &buckets[slot];
+    let mut has_open_gap = true;
+    for slot in [CALENDAR_SLOT_YEAR, CALENDAR_SLOT_MONTH, CALENDAR_SLOT_DAY] {
+        let slice = &scratch.calendar_buckets[slot];
         if slice.is_empty() {
             continue;
         }
-        let weight = slot_weight(slot);
-        next_marks.clear();
-        let mut has_open_gap = false;
-        let mut left_bound = sent_lo;
-        let mut slice_cursor = 0usize;
-
-        for &(existing, existing_weight) in marks.iter() {
-            let right_bound = existing;
-            if right_bound.saturating_sub(left_bound) >= min_gap {
-                let mut cur_left = left_bound;
-                let limit = right_bound.saturating_sub(max_indexes_per_mark);
-                loop {
-                    let target = cur_left.saturating_add(max_indexes_per_mark);
-                    if target > limit {
-                        break;
-                    }
-                    let rel = slice[slice_cursor..].partition_point(|&x| x < target);
-                    slice_cursor += rel;
-                    if slice_cursor >= slice.len() {
-                        break;
-                    }
-                    let cand = slice[slice_cursor];
-                    if cand > limit {
-                        break;
-                    }
-                    if cand.saturating_sub(cur_left) >= min_gap {
-                        has_open_gap = true;
-                    }
-                    next_marks.push((cand, weight));
-                    cur_left = cand;
-                    slice_cursor += 1;
-                }
-                if right_bound.saturating_sub(cur_left) >= min_gap {
-                    has_open_gap = true;
-                }
-            }
-            next_marks.push((existing, existing_weight));
-            left_bound = right_bound;
-        }
-
-        if sent_hi.saturating_sub(left_bound) >= min_gap {
-            let mut cur_left = left_bound;
-            let limit = sent_hi.saturating_sub(max_indexes_per_mark);
-            loop {
-                let target = cur_left.saturating_add(max_indexes_per_mark);
-                if target > limit {
-                    break;
-                }
-                let rel = slice[slice_cursor..].partition_point(|&x| x < target);
-                slice_cursor += rel;
-                if slice_cursor >= slice.len() {
-                    break;
-                }
-                let cand = slice[slice_cursor];
-                if cand > limit {
-                    break;
-                }
-                if cand.saturating_sub(cur_left) >= min_gap {
-                    has_open_gap = true;
-                }
-                next_marks.push((cand, weight));
-                cur_left = cand;
-                slice_cursor += 1;
-            }
-            if sent_hi.saturating_sub(cur_left) >= min_gap {
-                has_open_gap = true;
-            }
-        }
-
-        std::mem::swap(marks, next_marks);
+        has_open_gap = merge_candidates_balanced(
+            slice,
+            &mut scratch.marks,
+            &mut scratch.next_marks,
+            &mut scratch.gap_scratch,
+            sent_lo,
+            sent_hi,
+            max_indexes_per_mark,
+            min_gap,
+        );
         if !has_open_gap {
             break;
         }
     }
 
+    // Phase 2: single clean intraday period filling remaining gaps.
+    let min_open_gap = 3_i64.saturating_mul(max_indexes_per_mark);
+    let has_large_open_gap = if has_open_gap && chosen_period.is_some() {
+        merge_candidates_balanced(
+            &scratch.intraday_cands,
+            &mut scratch.marks,
+            &mut scratch.next_marks,
+            &mut scratch.gap_scratch,
+            sent_lo,
+            sent_hi,
+            max_indexes_per_mark,
+            min_open_gap,
+        )
+    } else if has_open_gap {
+        has_open_gap_in_marks(&scratch.marks, sent_lo, sent_hi, min_open_gap)
+    } else {
+        false
+    };
+
+    // Mixed-frequency fallback: only when gaps >= 3 * M remain open.
+    if has_large_open_gap && real_lo < real_hi {
+        if scratch.marks.is_empty() {
+            collect_mixed_gap_candidates(
+                sent_lo,
+                sent_hi,
+                real_lo,
+                real_hi,
+                total_bars,
+                first_ts,
+                head_step,
+                max_indexes_per_mark,
+                chosen_period,
+                &timestamp_at,
+                tz_offset_seconds,
+                &mut scratch.fallback_cands,
+            );
+        } else {
+            let first_mark = scratch.marks[0].0;
+            collect_mixed_gap_candidates(
+                sent_lo,
+                first_mark,
+                real_lo,
+                real_hi,
+                total_bars,
+                first_ts,
+                head_step,
+                max_indexes_per_mark,
+                chosen_period,
+                &timestamp_at,
+                tz_offset_seconds,
+                &mut scratch.fallback_cands,
+            );
+            for pair in scratch.marks.windows(2) {
+                collect_mixed_gap_candidates(
+                    pair[0].0,
+                    pair[1].0,
+                    real_lo,
+                    real_hi,
+                    total_bars,
+                    first_ts,
+                    head_step,
+                    max_indexes_per_mark,
+                    chosen_period,
+                    &timestamp_at,
+                    tz_offset_seconds,
+                    &mut scratch.fallback_cands,
+                );
+            }
+            let last_mark = scratch.marks[scratch.marks.len() - 1].0;
+            collect_mixed_gap_candidates(
+                last_mark,
+                sent_hi,
+                real_lo,
+                real_hi,
+                total_bars,
+                first_ts,
+                head_step,
+                max_indexes_per_mark,
+                chosen_period,
+                &timestamp_at,
+                tz_offset_seconds,
+                &mut scratch.fallback_cands,
+            );
+        }
+        if !scratch.fallback_cands.is_empty() {
+            let _ = merge_candidates_balanced(
+                &scratch.fallback_cands,
+                &mut scratch.marks,
+                &mut scratch.next_marks,
+                &mut scratch.gap_scratch,
+                sent_lo,
+                sent_hi,
+                max_indexes_per_mark,
+                min_open_gap,
+            );
+        }
+    }
+
     let mut len = 0usize;
-    for &(index, weight) in marks.iter() {
+    for &(index, weight) in scratch.marks.iter() {
         if index < first_bar || index > last_bar {
             continue;
         }
@@ -826,7 +1315,7 @@ fn select_time_ticks_with_scratch(
         if len == capacity {
             break;
         }
-        selected[len] = (timestamp, weight, x);
+        scratch.cached_ticks[len] = (timestamp, weight, x);
         len += 1;
     }
     len
@@ -1292,9 +1781,7 @@ mod tests {
             "time tick selection regressed to {per_frame_ms:.3} ms/frame"
         );
 
-        let mut buckets: [Vec<i64>; super::WEIGHT_SLOT_COUNT] = std::array::from_fn(|_| Vec::new());
-        let mut marks = Vec::new();
-        let mut next_marks = Vec::new();
+        let mut scratch = super::TimeTickScratch::default();
         // Warm scratch capacity once.
         let vis_pair = (visible.start as i64, visible.end.saturating_sub(1) as i64);
         let first_ts = timestamps.first().copied();
@@ -1309,10 +1796,7 @@ mod tests {
             |index| timestamps.get(index).copied(),
             |index| Some(index as f64 * bar_spacing),
             0,
-            &mut buckets,
-            &mut marks,
-            &mut next_marks,
-            &mut selected,
+            &mut scratch,
         );
         let begin_scratch = Instant::now();
         for _ in 0..iterations {
@@ -1326,10 +1810,7 @@ mod tests {
                 |index| timestamps.get(index).copied(),
                 |index| Some(index as f64 * bar_spacing),
                 0,
-                &mut buckets,
-                &mut marks,
-                &mut next_marks,
-                &mut selected,
+                &mut scratch,
             );
         }
         let scratch_ms = begin_scratch.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
@@ -1575,65 +2056,55 @@ mod tests {
         for (step, bar_spacing, seg_len, tz) in cases {
             let max_label_width = max_tick_label_width(11.5, false, Some(step));
             let max_indexes_per_mark = (max_label_width / bar_spacing).ceil().max(1.0) as i64;
-            let mut fast_buckets: [Vec<i64>; super::WEIGHT_SLOT_COUNT] =
+            let chosen_period = super::choose_intraday_period(Some(step), max_indexes_per_mark);
+            let mut fast_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
                 std::array::from_fn(|_| Vec::new());
-            let mut direct_buckets: [Vec<i64>; super::WEIGHT_SLOT_COUNT] =
+            let mut fast_intraday: Vec<(i64, TimeTickWeight)> = Vec::new();
+            let mut direct_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
                 std::array::from_fn(|_| Vec::new());
-            super::populate_extrapolated_buckets(
+            let mut direct_intraday: Vec<(i64, TimeTickWeight)> = Vec::new();
+            super::populate_extrapolated_candidates(
                 1,
                 seg_len,
                 0,
                 start,
                 step,
                 max_indexes_per_mark,
+                chosen_period,
                 tz,
-                &mut fast_buckets,
+                &mut fast_cal,
+                &mut fast_intraday,
             );
             for index in 1..=seg_len {
-                super::push_extrapolated_index(index, 0, start, step, tz, &mut direct_buckets);
+                super::push_extrapolated_candidate(
+                    index,
+                    0,
+                    start,
+                    step,
+                    chosen_period,
+                    tz,
+                    &mut direct_cal,
+                    &mut direct_intraday,
+                );
             }
             let min_tick_ms = (max_indexes_per_mark as i128) * (step as i128);
             let check_from_slot = if min_tick_ms >= 366 * super::MS_PER_DAY {
-                super::weight_slot(TimeTickWeight::Year)
+                super::CALENDAR_SLOT_YEAR
             } else if min_tick_ms >= 31 * super::MS_PER_DAY {
-                super::weight_slot(TimeTickWeight::Month)
-            } else if min_tick_ms >= super::MS_PER_DAY {
-                super::weight_slot(TimeTickWeight::Day)
-            } else if min_tick_ms >= 12 * 3_600_000 {
-                super::weight_slot(TimeTickWeight::Hour12)
-            } else if min_tick_ms >= 6 * 3_600_000 {
-                super::weight_slot(TimeTickWeight::Hour6)
-            } else if min_tick_ms >= 3 * 3_600_000 {
-                super::weight_slot(TimeTickWeight::Hour3)
-            } else if min_tick_ms >= 3_600_000 {
-                super::weight_slot(TimeTickWeight::Hour1)
-            } else if min_tick_ms >= 30 * 60_000 {
-                super::weight_slot(TimeTickWeight::Minute30)
-            } else if min_tick_ms >= 5 * 60_000 {
-                super::weight_slot(TimeTickWeight::Minute5)
-            } else if min_tick_ms >= 60_000 {
-                super::weight_slot(TimeTickWeight::Minute1)
-            } else if min_tick_ms >= 30_000 {
-                super::weight_slot(TimeTickWeight::Second30)
-            } else if min_tick_ms >= 15_000 {
-                super::weight_slot(TimeTickWeight::Second15)
-            } else if min_tick_ms >= 5_000 {
-                super::weight_slot(TimeTickWeight::Second5)
-            } else if min_tick_ms >= 1_000 {
-                super::weight_slot(TimeTickWeight::Second)
-            } else if min_tick_ms >= 500 {
-                super::weight_slot(TimeTickWeight::Millisecond500)
-            } else if min_tick_ms >= 100 {
-                super::weight_slot(TimeTickWeight::Millisecond100)
-            } else if min_tick_ms >= 10 {
-                super::weight_slot(TimeTickWeight::Millisecond10)
+                super::CALENDAR_SLOT_MONTH
             } else {
-                0
+                super::CALENDAR_SLOT_DAY
             };
-            for slot in check_from_slot..super::WEIGHT_SLOT_COUNT {
+            for slot in check_from_slot..super::CALENDAR_SLOT_COUNT {
                 assert_eq!(
-                    fast_buckets[slot], direct_buckets[slot],
-                    "mismatch for step={step}, bar_spacing={bar_spacing}, tz={tz}, slot={slot}"
+                    fast_cal[slot], direct_cal[slot],
+                    "calendar mismatch for step={step}, bar_spacing={bar_spacing}, tz={tz}, slot={slot}"
+                );
+            }
+            if min_tick_ms < 31 * super::MS_PER_DAY {
+                assert_eq!(
+                    fast_intraday, direct_intraday,
+                    "intraday mismatch for step={step}, bar_spacing={bar_spacing}, tz={tz}"
                 );
             }
         }
@@ -1677,5 +2148,262 @@ mod tests {
             let label = crate::style::format_time_tick_label(ts, weight, tz_offset);
             label.starts_with("08:00:") && label.contains('.')
         }));
+    }
+
+    #[test]
+    fn subsecond_500ms_and_intraday_zooms_produce_uniform_intervals() {
+        // 2025-11-30 16:00:00.000 UTC
+        let start = 1_764_518_400_000_i64;
+        let max_label_width = max_tick_label_width(11.5, false, Some(500));
+
+        // Screenshot 1 repro: 500ms bars at M = 4 must select exact 2_000ms spacing.
+        let bars_500ms: Vec<i64> = (0..400).map(|i| start + i * 500).collect();
+        let spacing_m4 = max_label_width / 3.5; // ceil = 4
+        let mut out = [(0i64, TimeTickWeight::Second, 0.0_f64); super::MAX_TIME_TICKS];
+        let c4 = select_time_ticks(
+            40..120,
+            bars_500ms.len(),
+            spacing_m4,
+            max_label_width,
+            |i| bars_500ms.get(i).copied(),
+            |i| Some(i as f64 * spacing_m4),
+            0,
+            &mut out,
+        );
+        let ticks_m4 = &out[..c4];
+        assert!(ticks_m4.len() >= 10);
+        assert_selected_ticks_do_not_overlap(ticks_m4, max_label_width);
+        for pair in ticks_m4.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, 2_000);
+        }
+
+        // Screenshot 2 repro: 500ms bars at M = 12 must select exact 10_000ms spacing.
+        let spacing_m12 = max_label_width / 11.5; // ceil = 12
+        let c12 = select_time_ticks(
+            60..280,
+            bars_500ms.len(),
+            spacing_m12,
+            max_label_width,
+            |i| bars_500ms.get(i).copied(),
+            |i| Some(i as f64 * spacing_m12),
+            0,
+            &mut out,
+        );
+        let ticks_m12 = &out[..c12];
+        assert!(ticks_m12.len() >= 8);
+        assert_selected_ticks_do_not_overlap(ticks_m12, max_label_width);
+        for pair in ticks_m12.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, 10_000);
+        }
+
+        // Sweep across sub-second, second, minute, and hour bar steps and zoom factors.
+        let sweep_cases: &[(i64, &[i64])] = &[
+            (100, &[2, 3, 4, 5, 7, 10, 12, 20]),
+            (500, &[2, 3, 4, 5, 6, 10, 12, 20, 30]),
+            (1_000, &[2, 3, 4, 5, 6, 10, 12, 15, 20, 30]),
+            (60_000, &[2, 3, 4, 5, 6, 10, 12, 15, 20, 30]),
+            (3_600_000, &[2, 3, 4, 6, 8, 12]),
+        ];
+        for &(step, ms) in sweep_cases {
+            let count_bars = (360usize).max((86_400_000_i64 / step).min(4_000) as usize);
+            let ts: Vec<i64> = (0..count_bars).map(|i| start + i as i64 * step).collect();
+            let w = max_tick_label_width(11.5, false, Some(step));
+            for &m in ms {
+                let spacing = w / (m as f64 - 0.1);
+                assert_eq!((w / spacing).ceil() as i64, m);
+                let vis_len = (20 * m as usize).min(ts.len().saturating_sub(20)).max(20);
+                let vis_start = 10;
+                let vis_end = (vis_start + vis_len).min(ts.len() - 10);
+                if vis_end <= vis_start {
+                    continue;
+                }
+                let mut first = [(0i64, TimeTickWeight::Second, 0.0_f64); super::MAX_TIME_TICKS];
+                let mut second = [(0i64, TimeTickWeight::Second, 0.0_f64); super::MAX_TIME_TICKS];
+                let n1 = select_time_ticks(
+                    vis_start..vis_end,
+                    ts.len(),
+                    spacing,
+                    w,
+                    |i| ts.get(i).copied(),
+                    |i| Some(i as f64 * spacing),
+                    0,
+                    &mut first,
+                );
+                let n2 = select_time_ticks(
+                    (vis_start + 1)..(vis_end + 1),
+                    ts.len(),
+                    spacing,
+                    w,
+                    |i| ts.get(i).copied(),
+                    |i| Some(i as f64 * spacing),
+                    0,
+                    &mut second,
+                );
+                let s1 = &first[..n1];
+                let s2 = &second[..n2];
+                assert_selected_ticks_do_not_overlap(s1, w);
+                assert_selected_ticks_do_not_overlap(s2, w);
+
+                // For uniform intraday spans (no calendar day crossings in selection),
+                // every adjacent tick delta must be identical.
+                let has_day_cross = s1.iter().any(|&(_, wt, _)| wt >= TimeTickWeight::Day);
+                if !has_day_cross && s1.len() >= 2 {
+                    let expected = super::choose_intraday_period(Some(step), m).unwrap();
+                    let min_d = s1.windows(2).map(|p| p[1].0 - p[0].0).min().unwrap();
+                    let max_d = s1.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap();
+                    assert_eq!(
+                        (min_d, max_d),
+                        (expected, expected),
+                        "uneven spacing for step={step}, M={m}: ticks={s1:?}"
+                    );
+                }
+
+                // 1-bar pan must preserve tick phase across the interior overlap.
+                if vis_end - vis_start > 4 * m as usize {
+                    let margin = 2 * m as usize * step as usize;
+                    let lo_ts = ts[vis_start + 1] + margin as i64;
+                    let hi_ts = ts[vis_end - 1] - margin as i64;
+                    if lo_ts < hi_ts {
+                        let o1: Vec<(i64, TimeTickWeight)> = s1
+                            .iter()
+                            .filter(|&&(t, _, _)| (lo_ts..=hi_ts).contains(&t))
+                            .map(|&(t, wt, _)| (t, wt))
+                            .collect();
+                        let o2: Vec<(i64, TimeTickWeight)> = s2
+                            .iter()
+                            .filter(|&&(t, _, _)| (lo_ts..=hi_ts).contains(&t))
+                            .map(|&(t, wt, _)| (t, wt))
+                            .collect();
+                        if !o1.is_empty() && !o2.is_empty() {
+                            assert_eq!(o1, o2, "pan phase shifted for step={step}, M={m}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_subdivision_balances_months_and_trading_days_without_left_packing() {
+        // Year -> Month with daily calendar bars across 2025..=2027 at M = 150 (~5 months):
+        // must choose Jul (roughly 6m/6m) instead of left-packing Jun (5m/7m).
+        let y2025 = (super::days_from_civil(2025, 1, 1) * super::MS_PER_DAY) as i64;
+        let daily: Vec<i64> = (0..1095).map(|d| y2025 + d * 86_400_000).collect();
+        let w = max_tick_label_width(11.5, false, Some(86_400_000));
+        let spacing_5m = w / 149.5; // M = 150
+        let mut out = [(0i64, TimeTickWeight::Second, 0.0_f64); super::MAX_TIME_TICKS];
+        let count_y = select_time_ticks(
+            0..daily.len(),
+            daily.len(),
+            spacing_5m,
+            w,
+            |i| daily.get(i).copied(),
+            |i| Some(i as f64 * spacing_5m),
+            0,
+            &mut out,
+        );
+        let year_month_ticks: Vec<(i64, u32, TimeTickWeight)> = out[..count_y]
+            .iter()
+            .map(|&(ts, wt, _)| {
+                let (y, m, ..) = civil_time_parts(ts, 0);
+                (y, m, wt)
+            })
+            .collect();
+        assert!(
+            year_month_ticks.contains(&(2026, 7, TimeTickWeight::Month)),
+            "expected balanced Jul tick between 2026 and 2027, got {year_month_ticks:?}"
+        );
+        assert!(
+            !year_month_ticks.contains(&(2026, 6, TimeTickWeight::Month)),
+            "must not left-pack Jun between 2026 and 2027, got {year_month_ticks:?}"
+        );
+
+        // Month -> Day with 21 trading days per month across 3 months (63 bars).
+        let mut trading_days = Vec::with_capacity(63);
+        for (year, month) in [(2026, 1), (2026, 2), (2026, 3)] {
+            let month_start = (super::days_from_civil(year, month, 1) * super::MS_PER_DAY) as i64;
+            for d in 0..21_i64 {
+                trading_days.push(month_start + d * 86_400_000);
+            }
+        }
+        // At M = 6 on a 21-bar month interior, balanced placement picks indices 21+7=28 and 21+14=35 (gaps 7, 7, 7).
+        let spacing_m6 = w / 5.5;
+        let c6 = select_time_ticks(
+            0..trading_days.len(),
+            trading_days.len(),
+            spacing_m6,
+            w,
+            |i| trading_days.get(i).copied(),
+            |i| Some(i as f64 * spacing_m6),
+            0,
+            &mut out,
+        );
+        let feb_m6: Vec<usize> = out[..c6]
+            .iter()
+            .map(|&(ts, _, _)| trading_days.binary_search(&ts).unwrap())
+            .filter(|&idx| (21..=42).contains(&idx))
+            .collect();
+        assert_eq!(feb_m6, vec![21, 28, 35, 42]);
+
+        // At M = 8 on a 21-bar month interior, balanced placement picks 10/11 split (index 31 or 32), not left-packed 29.
+        let spacing_m8 = w / 7.5;
+        let c8 = select_time_ticks(
+            0..trading_days.len(),
+            trading_days.len(),
+            spacing_m8,
+            w,
+            |i| trading_days.get(i).copied(),
+            |i| Some(i as f64 * spacing_m8),
+            0,
+            &mut out,
+        );
+        let feb_m8: Vec<usize> = out[..c8]
+            .iter()
+            .map(|&(ts, _, _)| trading_days.binary_search(&ts).unwrap())
+            .filter(|&idx| (21..=42).contains(&idx))
+            .collect();
+        assert_eq!(feb_m8.len(), 3);
+        let g1 = feb_m8[1] - feb_m8[0];
+        let g2 = feb_m8[2] - feb_m8[1];
+        assert!(
+            g1.abs_diff(g2) <= 1,
+            "expected balanced ~10/11 split in 21-day month at M=8, got {feb_m8:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_frequency_bars_fill_dense_segment_without_blank_axis() {
+        let start = 1_767_225_600_000_i64 + 9 * 3_600_000; // 2026-01-01 09:00 UTC
+        let mut ts = Vec::with_capacity(360);
+        for i in 0..120_i64 {
+            ts.push(start + i * 1_000);
+        }
+        let minute_start = start + 120_000;
+        for i in 0..240_i64 {
+            ts.push(minute_start + i * 60_000);
+        }
+        let w = max_tick_label_width(11.5, false, Some(1_000));
+        let spacing = w / 19.5; // M = 20
+        let mut out = [(0i64, TimeTickWeight::Second, 0.0_f64); super::MAX_TIME_TICKS];
+        let count = select_time_ticks(
+            0..ts.len(),
+            ts.len(),
+            spacing,
+            w,
+            |i| ts.get(i).copied(),
+            |i| Some(i as f64 * spacing),
+            0,
+            &mut out,
+        );
+        let ticks = &out[..count];
+        assert_selected_ticks_do_not_overlap(ticks, w);
+        assert!(
+            ticks.iter().any(|&(t, _, _)| t < minute_start),
+            "expected fallback ticks inside the 1s segment, got {ticks:?}"
+        );
+        assert!(
+            ticks.iter().any(|&(t, _, _)| t >= minute_start),
+            "expected ticks inside the 1m segment, got {ticks:?}"
+        );
     }
 }
