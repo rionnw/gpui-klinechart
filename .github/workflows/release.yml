@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev pkg-config
+      - name: Verify tag matches workspace version
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              sys.exit(f"expected tag starting with 'v', got {tag!r}")
+          expected = tag[1:]
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          if version != expected:
+              sys.exit(f"tag {tag} does not match Cargo.toml workspace.package.version={version}")
+          print(f"verified tag {tag} == workspace version {version}")
+          PY
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --all-targets --all-features
+      - name: Zero-UI Indicators
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo test -p gpui-klinechart-indicators --no-default-features
+          cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
+          cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
+      - name: Overlay Feature Matrix
+        shell: bash
+        run: |
+          cargo test -p gpui-klinechart-overlays --no-default-features
+          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+            cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
+          done
+      - name: Doc tests
+        run: cargo test --workspace --doc --all-features
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
+      - name: Boundaries
+        run: python3 scripts/check-boundaries.py
+      - name: Publish dry-run
+        run: cargo publish --workspace --dry-run
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev pkg-config
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish workspace to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace --locked
+      - name: Extract changelog notes
+        id: notes
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          if match and match.group(1).strip():
+              with open("release-notes.md", "w", encoding="utf-8") as out:
+                  out.write(match.group(1).strip() + "\n")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
+                  gh.write("has_notes=true\n")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
+                  gh.write("has_notes=false\n")
+          PY
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
