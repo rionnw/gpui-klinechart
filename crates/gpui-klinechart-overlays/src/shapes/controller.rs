@@ -232,7 +232,9 @@ impl DragMode {
 /// Handles 1-click, 2-click, 3-click, and multi-click (`Polyline`) drawing
 /// creation across all [`DrawingTool`] variants, selection toggling, anchor
 /// handle dragging (with `Shift` horizontal/vertical constraint on line-like
-/// tools, pairing cleanly with `KLineChart`'s `Cmd`/`Ctrl` temporary magnet),
+/// tools, pairing cleanly with `KLineChart`'s platform secondary-key temporary
+/// magnet: `Cmd` on macOS, `Ctrl` on Windows/Linux — avoiding the macOS
+/// `Ctrl+Click` context-menu conflict),
 /// whole-shape translation dragging, `locked` enforcement,
 /// `stay_in_drawing_mode`, bounded undo/redo history (`Cmd+Z`/`Ctrl+Z`,
 /// `Cmd+Shift+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`), optional OHLC magnet snapping, and

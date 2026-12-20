@@ -12,8 +12,8 @@ use crate::style::MainSeriesStyle;
 use super::ChartRuntime;
 
 /// Computes the `temporary_magnet` target state for `mouse_up_out`, or `None`
-/// when no drag is active on this chart so sibling charts never clobber
-/// `Cmd`/`Ctrl` magnet state.
+/// when no drag is active on this chart so sibling charts never clobber the
+/// platform secondary-key magnet state (`Cmd` on macOS, `Ctrl` on Windows/Linux).
 pub(crate) fn mouse_up_out_temporary_magnet(active_drag: bool) -> Option<bool> {
     active_drag.then_some(false)
 }

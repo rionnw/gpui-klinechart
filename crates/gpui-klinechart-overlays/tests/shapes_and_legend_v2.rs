@@ -1407,19 +1407,29 @@ mod shapes_v2_tests {
                 )
             };
 
-            // 1. Cmd/Ctrl temporary magnet snaps BOTH anchors of TrendLine to exact OHLC
-            //    without forcing horizontal/vertical axis lock.
+            // 1. Platform secondary modifier (Cmd on macOS, Ctrl on Windows/Linux)
+            //    engages temporary magnet snapping for BOTH anchors of TrendLine
+            //    without forcing horizontal/vertical axis lock. The non-secondary
+            //    modifier must NOT engage temporary magnet.
+            let (non_secondary, secondary) = {
+                let non_sec = if cx.platform_info().is_mac() {
+                    Modifiers::control()
+                } else {
+                    Modifiers::super_key()
+                };
+                (non_sec, Modifiers::secondary_key(cx))
+            };
             helper
                 .borrow_mut()
                 .set_tool(DrawingTool::TrendLine, &mut shapes.borrow_mut());
-            window.change_modifiers(
-                Modifiers {
-                    platform: true,
-                    ..Default::default()
-                },
-                cx,
-            );
             window.pointer_move(p1, None, cx);
+            window.change_modifiers(non_secondary, cx);
+            window.render_frame(cx);
+            assert!(!chart.read(cx).temporary_magnet_active());
+
+            window.change_modifiers(secondary, cx);
+            window.pointer_move(p1, None, cx);
+            assert!(chart.read(cx).temporary_magnet_active());
             window.pointer_down(p1, MouseButton::Left, cx);
             window.pointer_up(p1, MouseButton::Left, cx);
             window.pointer_move(p2, None, cx);

@@ -44,8 +44,10 @@ impl CrosshairMode {
     }
 
     /// Resolves the effective mode while the temporary magnet modifier
-    /// (`Cmd`/`Ctrl`) is held (temporarily engages strong
-    /// [`CrosshairMode::Magnet`] unless [`CrosshairMode::Hidden`]).
+    /// (platform secondary key: `Cmd` on macOS, `Ctrl` on Windows/Linux) is
+    /// held (temporarily engages strong [`CrosshairMode::Magnet`] unless
+    /// [`CrosshairMode::Hidden`]). Avoids macOS `Ctrl+Click` context-menu
+    /// conflict.
     #[must_use]
     pub const fn resolve_with_temporary_magnet(self, held: bool) -> Self {
         if held && !matches!(self, Self::Hidden) {

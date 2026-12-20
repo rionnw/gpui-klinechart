@@ -23,7 +23,9 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, BarStore};
-use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart::{
+    ChartStyle, Color, CrosshairMode, KLineChart, PaneId, PointerAction, PointerEventKind,
+};
 use gpui_klinechart_overlays::{
     DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
     ShapesInteractionHelper, ShapesPrimitive,
@@ -31,6 +33,11 @@ use gpui_klinechart_overlays::{
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
 const BAR_STEP_MS: i64 = 300_000;
+const MAGNET_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
 
 struct DrawingToolsView {
     chart: Entity<KLineChart>,
@@ -98,7 +105,7 @@ impl DrawingToolsView {
                             .to_owned()
                     } else {
                         format!(
-                            "Placing {:?}: click next anchor (Cmd/Ctrl magnet, Shift line lock, Esc cancels)",
+                            "Placing {:?}: click next anchor ({MAGNET_KEY} magnet, Shift line lock, Esc cancels)",
                             h.tool()
                         )
                     };
@@ -194,7 +201,7 @@ impl DrawingToolsView {
                 "Polyline: click vertices, double-click or Enter commits, Esc cancels".to_owned()
             }
             other => {
-                format!("{other:?} tool active (Cmd/Ctrl magnet, Shift line lock, Esc cancels)")
+                format!("{other:?} tool active ({MAGNET_KEY} magnet, Shift line lock, Esc cancels)")
             }
         };
         self.invalidate(cx);
@@ -207,6 +214,14 @@ impl DrawingToolsView {
             h.set_magnet_enabled(next);
             next
         };
+        self.chart.update(cx, |chart, cx| {
+            let mode = if next {
+                CrosshairMode::Magnet
+            } else {
+                CrosshairMode::Normal
+            };
+            chart.set_crosshair_mode(mode, cx);
+        });
         *self.status.borrow_mut() = format!("OHLC Magnet: {}", if next { "ON" } else { "OFF" });
         cx.notify();
     }

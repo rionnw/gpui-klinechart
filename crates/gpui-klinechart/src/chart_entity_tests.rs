@@ -1936,26 +1936,35 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
         let during_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
         assert!((during_shift - bar.close).abs() > 1e-4);
 
-        for mods in [
-            Modifiers {
-                platform: true,
-                ..Default::default()
-            },
-            Modifiers {
-                control: true,
-                ..Default::default()
-            },
-        ] {
-            window.change_modifiers(mods, cx);
-            window.render_frame(cx);
-            assert!(chart.read(cx).temporary_magnet_active());
-            assert_eq!(
-                chart.read(cx).effective_crosshair_mode(),
-                CrosshairMode::Magnet
-            );
-            let during_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
-            assert!((during_magnet - bar.close).abs() < 1e-9);
-        }
+        // Non-secondary modifier (Ctrl on macOS, Cmd on Windows/Linux) must NOT
+        // engage temporary magnet snapping to avoid misleading macOS Ctrl+Click
+        // users whose clicks AppKit/GPUI converts into right-click ContextMenu.
+        let non_secondary = if cx.platform_info().is_mac() {
+            Modifiers::control()
+        } else {
+            Modifiers::super_key()
+        };
+        let secondary = Modifiers::secondary_key(cx);
+
+        window.change_modifiers(non_secondary, cx);
+        window.render_frame(cx);
+        assert!(!chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Normal
+        );
+        let during_non_secondary = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_non_secondary - bar.close).abs() > 1e-4);
+
+        window.change_modifiers(secondary, cx);
+        window.render_frame(cx);
+        assert!(chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Magnet
+        );
+        let during_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_magnet - bar.close).abs() < 1e-9);
 
         window.change_modifiers(Modifiers::default(), cx);
         window.render_frame(cx);

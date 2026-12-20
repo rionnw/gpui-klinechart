@@ -327,8 +327,14 @@ impl Render for ScalesAndStyleView {
                     .unwrap_or_else(|| "—".to_owned()),
             )
         } else {
-            "Move cursor over chart for time_to_x / value_to_y / pane_at_y (hold Cmd/Ctrl for Magnet)"
-                .to_owned()
+            let magnet_key = if cx.platform_info().is_mac() {
+                "Cmd"
+            } else {
+                "Ctrl"
+            };
+            format!(
+                "Move cursor over chart for time_to_x / value_to_y / pane_at_y (hold {magnet_key} for Magnet)"
+            )
         };
 
         let btn = |id: &'static str, label: String, active: bool| {
