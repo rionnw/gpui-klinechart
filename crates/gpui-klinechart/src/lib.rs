@@ -10,14 +10,13 @@
 //!
 //! - K-line chart widget backed by the pure core model
 //! - Public `ChartStyle` / `ChartStyleOverrides` and built-in dark/light themes
-//! - Extension contracts for custom series, primitives, and studies
-//! - Optional `analytics` feature for payoff / vol curve / equity charts
+//! - Multi-pane `ValueSeries`, theme-bound `SeriesAppearance`, and extensible `Primitive` overlays
 //!
 //! # Invariants
 //!
-//! - Only `gpui-klinechart-core` and `gpui-kit` (without the `component`
-//!   feature) may be normal dependencies; never `gpui-component` or other UI
-//!   component libraries.
+//! - Normal dependencies are limited to `gpui-klinechart-core`, `gpui-kit`
+//!   (without the `component` feature), and `thiserror`; never `gpui-component`
+//!   or other UI component libraries.
 //! - Visual styling is injected explicitly through public style types; the
 //!   library never reads host application theme globals.
 //!
@@ -33,6 +32,38 @@
 // use model types without adding a separate dependency. This re-export does not
 // pull in any GPUI or UI component crate.
 pub use gpui_klinechart_core as core;
+
+pub mod callbacks;
+mod chart;
+mod error;
+mod interaction;
+mod layout;
+pub mod options;
+pub mod pane;
+pub mod primitive;
+pub mod render;
+mod runtime;
+pub mod style;
+
+pub use callbacks::{
+    ChartHitRegion, ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction,
+    PointerCallback, PointerEventKind, PointerInterceptCallback, ViewportCallback,
+};
+pub use chart::KLineChart;
+pub use error::ChartError;
+pub use options::{ChartOptions, CrosshairMode};
+pub use pane::{PaneAxis, PaneId, SeriesId};
+pub use primitive::{
+    Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer, PrimitivePaintContext,
+    PrimitiveScope, RenderPalette,
+};
+pub use render::{ChartFrame, PrimitiveFrame, SeriesFrame, paint_chart, paint_chart_frame};
+pub use style::{
+    AreaStyle, BarColorOverride, BaselineStyle, ChartStyle, ChartStyleOverrides, Color,
+    HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern, LineStyle,
+    LineStyleOverrides, LineType, MainSeriesAppearance, MainSeriesStyle, PointShape,
+    SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, ValueFormat, ValueFormatter,
+};
 
 /// Returns the crate version compiled into this build.
 ///

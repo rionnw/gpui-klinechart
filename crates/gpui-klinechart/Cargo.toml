@@ -5,14 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "Standalone cross-platform GPUI K-line chart component library"
 repository.workspace = true
+readme.workspace = true
+keywords = ["gpui", "kline", "candlestick", "chart", "finance"]
+categories = ["gui", "visualization", "finance"]
 
 [lints]
 workspace = true
 
-[features]
-default = []
-# Optional analytics modules (payoff / vol curve / equity).
-analytics = []
-
 [dependencies]
+gpui-kit.workspace = true
 gpui-klinechart-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

@@ -1,0 +1,191 @@
+//! Public chart interaction options and viewport/crosshair callbacks.
+
+use gpui_klinechart_core::ChartModelError;
+
+use crate::error::ChartError;
+
+pub(crate) const DEFAULT_BAR_SPACING: f64 = 6.0;
+
+pub(crate) const DEFAULT_RIGHT_OFFSET: f64 = 5.0;
+pub(crate) const MIN_BAR_SPACING: f64 = 0.005;
+
+pub(crate) fn validate_padding(padding_fraction: f64) -> Result<(), ChartModelError> {
+    if !padding_fraction.is_finite() || padding_fraction < 0.0 {
+        return Err(ChartModelError::InvalidPadding {
+            value: padding_fraction,
+        });
+    }
+    Ok(())
+}
+
+/// Crosshair visibility and vertical snapping policy matching Lightweight
+/// Charts `CrosshairMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum CrosshairMode {
+    /// Free vertical crosshair line; horizontal snaps to the nearest bar center.
+    #[default]
+    Normal,
+    /// Strong magnet: always snaps vertically to the nearest OHLC/series value
+    /// on the hovered bar.
+    Magnet,
+    /// Weak magnet: snaps vertically when within 28 logical pixels of a value.
+    MagnetWeak,
+    /// Hides the crosshair and suppresses crosshair callbacks.
+    Hidden,
+}
+
+impl CrosshairMode {
+    /// Returns `true` when vertical magnet snapping is active.
+    #[must_use]
+    pub const fn is_magnet(self) -> bool {
+        matches!(self, Self::Magnet | Self::MagnetWeak)
+    }
+
+    /// Resolves the effective mode while `Shift` is held (temporarily engages
+    /// strong [`CrosshairMode::Magnet`] unless [`CrosshairMode::Hidden`]).
+    #[must_use]
+    pub const fn resolve_with_shift(self, shift_held: bool) -> Self {
+        if shift_held && !matches!(self, Self::Hidden) {
+            Self::Magnet
+        } else {
+            self
+        }
+    }
+}
+
+/// Public interaction and behavior thresholds for [`crate::KLineChart`].
+///
+/// Time-scale defaults and clamping switches align with
+/// Lightweight Charts v5.3.0 semantics. Layout constants and styling remain
+/// owned by the renderer/style contract; this groups tunable interaction and
+/// viewport rules without reading host globals.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChartOptions {
+    /// Value-axis padding fraction used by the initial automatic fit.
+    pub default_value_padding: f64,
+    /// Bar spacing restored by double-clicking the time axis (default `6.0`).
+    pub default_bar_spacing: f64,
+    /// Right offset in bar slots restored on reset/fit/realtime (default `5.0`).
+    pub default_right_offset: f64,
+    /// Smallest bar spacing allowed by zoom/drag clamping (default `0.005`).
+    pub min_bar_spacing: f64,
+    /// Largest bar spacing allowed by zoom/drag clamping; `0.0` uses dynamic
+    /// `plot_width * 0.5` (default `0.0`).
+    pub max_bar_spacing: f64,
+    /// Locks the left scroll edge to the oldest bar (no leading blank space).
+    pub fix_left_edge: bool,
+    /// Locks the right scroll edge to the newest bar (`max_right_offset = 0`).
+    pub fix_right_edge: bool,
+    /// Keeps the visible time range constant when the chart width changes.
+    pub lock_visible_time_range_on_resize: bool,
+    /// Keeps the rightmost bar pinned while zooming instead of anchoring the
+    /// cursor position.
+    pub right_bar_stays_on_scroll: bool,
+    /// Shifts the visible range forward when a new bar arrives while the latest
+    /// bar is visible; when `false` or scrolled into history, keeps the
+    /// currently viewed bars pinned.
+    pub shift_visible_range_on_new_bar: bool,
+    /// Enables high-density LOD conflation and sets the minimum bar-spacing
+    /// floor (`1e-4` when enabled, `0.1` when disabled).
+    pub enable_conflation: bool,
+    /// Wheel/trackpad pixel delta per zoom step on the time axis.
+    pub time_axis_wheel_step_px: f64,
+    /// Fractional bar-spacing change per wheel zoom step.
+    pub time_zoom_step_fraction: f64,
+    /// Horizontal drag pixels that produce one e-fold time-axis stretch.
+    pub time_drag_scale_px: f64,
+    /// Value-axis zoom exponent per wheel pixel.
+    pub value_wheel_zoom_per_pixel: f64,
+    /// Maximum wheel delta magnitude applied per value-axis zoom event.
+    pub value_wheel_max_pixels: f64,
+    /// Base crosshair visibility and magnet snapping mode (default
+    /// [`CrosshairMode::Normal`]).
+    pub crosshair_mode: CrosshairMode,
+}
+
+impl Default for ChartOptions {
+    fn default() -> Self {
+        Self {
+            default_value_padding: 0.07,
+            default_bar_spacing: DEFAULT_BAR_SPACING,
+            default_right_offset: DEFAULT_RIGHT_OFFSET,
+            min_bar_spacing: MIN_BAR_SPACING,
+            max_bar_spacing: 0.0,
+            fix_left_edge: false,
+            fix_right_edge: false,
+            lock_visible_time_range_on_resize: false,
+            right_bar_stays_on_scroll: false,
+            shift_visible_range_on_new_bar: true,
+            enable_conflation: true,
+            time_axis_wheel_step_px: 38.0,
+            time_zoom_step_fraction: 0.1,
+            time_drag_scale_px: 220.0,
+            value_wheel_zoom_per_pixel: 0.0045,
+            value_wheel_max_pixels: 120.0,
+            crosshair_mode: CrosshairMode::Normal,
+        }
+    }
+}
+
+impl ChartOptions {
+    /// Validates finite, non-negative or strictly positive thresholds.
+    pub(crate) fn validate(&self) -> Result<(), ChartError> {
+        if !self.default_right_offset.is_finite() {
+            return Err(ChartError::InvalidOption {
+                field: "default_right_offset",
+                value: self.default_right_offset,
+            });
+        }
+        for (field, value) in [
+            ("default_value_padding", self.default_value_padding),
+            ("max_bar_spacing", self.max_bar_spacing),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ChartError::InvalidOption { field, value });
+            }
+        }
+        for (field, value) in [
+            ("default_bar_spacing", self.default_bar_spacing),
+            ("min_bar_spacing", self.min_bar_spacing),
+            ("time_axis_wheel_step_px", self.time_axis_wheel_step_px),
+            ("time_zoom_step_fraction", self.time_zoom_step_fraction),
+            ("time_drag_scale_px", self.time_drag_scale_px),
+            (
+                "value_wheel_zoom_per_pixel",
+                self.value_wheel_zoom_per_pixel,
+            ),
+            ("value_wheel_max_pixels", self.value_wheel_max_pixels),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(ChartError::InvalidOption { field, value });
+            }
+        }
+        if self.default_bar_spacing < self.min_bar_spacing {
+            return Err(ChartError::InvalidOption {
+                field: "default_bar_spacing",
+                value: self.default_bar_spacing,
+            });
+        }
+        if self.max_bar_spacing > 0.0 && self.max_bar_spacing < self.min_bar_spacing {
+            return Err(ChartError::InvalidOption {
+                field: "max_bar_spacing",
+                value: self.max_bar_spacing,
+            });
+        }
+        if self.max_bar_spacing > 0.0 && self.default_bar_spacing > self.max_bar_spacing {
+            return Err(ChartError::InvalidOption {
+                field: "default_bar_spacing",
+                value: self.default_bar_spacing,
+            });
+        }
+        if self.time_zoom_step_fraction >= 1.0 {
+            return Err(ChartError::InvalidOption {
+                field: "time_zoom_step_fraction",
+                value: self.time_zoom_step_fraction,
+            });
+        }
+        Ok(())
+    }
+}
