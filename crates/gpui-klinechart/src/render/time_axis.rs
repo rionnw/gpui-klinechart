@@ -1632,7 +1632,7 @@ mod tests {
             format_weighted_time_label(timestamp, TimeTickWeight::Hour1, &style),
             "00:00"
         );
-        style.time_formatter = Some(std::rc::Rc::new(|value| format!("custom:{value}")));
+        style.time_formatter = Some(std::sync::Arc::new(|value| format!("custom:{value}")));
         assert_eq!(
             format_weighted_time_label(timestamp, TimeTickWeight::Year, &style),
             format!("custom:{timestamp}")
@@ -1692,7 +1692,7 @@ mod tests {
         );
         assert_eq!(civil_time_parts(timestamp, 0), (2026, 1, 1, 13, 5, 9, 427));
         let mut style = ChartStyle::dark();
-        style.time_formatter = Some(std::rc::Rc::new(|value| format!("F{value}")));
+        style.time_formatter = Some(std::sync::Arc::new(|value| format!("F{value}")));
         assert_eq!(
             format_time_label(timestamp, &style),
             format!("F{timestamp}")

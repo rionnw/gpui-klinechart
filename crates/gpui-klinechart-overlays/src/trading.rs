@@ -33,6 +33,7 @@ const DEFAULT_EXEC_SIZE: f32 = 9.0;
 /// Trade direction used for semantic default coloring (`Buy` -> `up_candle`,
 /// `Sell` -> `down_candle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TradeSide {
     /// Buy / long direction.
     Buy,
@@ -42,6 +43,7 @@ pub enum TradeSide {
 
 /// Horizontal working order line with inline card and optional cancel button.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderLine {
     /// Unique non-empty host order identifier (may contain `:` characters).
     pub id: String,
@@ -71,6 +73,7 @@ impl OrderLine {
 
 /// Horizontal open position entry line with PnL card and optional reverse/close buttons.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PositionLine {
     /// Unique non-empty host position identifier (may contain `:` characters).
     pub id: String,
@@ -100,6 +103,7 @@ impl PositionLine {
 
 /// Historical fill/execution arrow marker anchored at `(timestamp, price)`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExecutionMark {
     /// Unique non-empty host execution identifier (may contain `:` characters).
     pub id: String,

@@ -14,6 +14,7 @@ use thiserror::Error;
 
 /// How values are transformed before linear coordinate mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum ValueScaleMode {
     /// Value is mapped linearly.

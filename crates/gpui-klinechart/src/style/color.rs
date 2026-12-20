@@ -2,6 +2,7 @@
 
 /// RGBA color in 8-bit channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Color {
     r: u8,
     g: u8,

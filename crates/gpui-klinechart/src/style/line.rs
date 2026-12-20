@@ -4,6 +4,7 @@ use super::{Color, StyleError, check_positive};
 
 /// Line segment interpolation mode for line and area series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum LineType {
     /// Connects consecutive points with straight diagonal segments (default).
@@ -15,6 +16,7 @@ pub enum LineType {
 
 /// Dash/stroke pattern for a line.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum LinePattern {
     /// Continuous stroke.
@@ -31,6 +33,7 @@ pub enum LinePattern {
 
 /// Shape used when a [`LineStyle`] displays data-point markers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum PointShape {
     /// Circular marker.
@@ -48,6 +51,8 @@ pub enum PointShape {
 /// The same structure can be used standalone or as the default line style
 /// inside [`crate::style::ChartStyle`]. Color alpha lives in [`Color`] itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct LineStyle {
     /// Stroke/marker base color.
@@ -127,6 +132,8 @@ impl LineStyle {
 /// `None` keeps the base field; `Some(value)` replaces it. Use
 /// [`LineStyleOverrides::try_apply`] to merge and validate.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct LineStyleOverrides {
     /// Optional replacement stroke/marker color.
@@ -147,10 +154,75 @@ pub struct LineStyleOverrides {
     ///
     /// `None` keeps the base field; `Some(None)` clears the custom marker
     /// color so it falls back to the line color; `Some(Some(color))` sets it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub point_color: Option<Option<Color>>,
 }
 
 impl LineStyleOverrides {
+    /// Sets [`Self::color`] and returns `self`.
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::width`] and returns `self`.
+    #[must_use]
+    pub const fn with_width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// Sets [`Self::pattern`] and returns `self`.
+    #[must_use]
+    pub const fn with_pattern(mut self, pattern: LinePattern) -> Self {
+        self.pattern = Some(pattern);
+        self
+    }
+
+    /// Sets [`Self::line_type`] and returns `self`.
+    #[must_use]
+    pub const fn with_line_type(mut self, line_type: LineType) -> Self {
+        self.line_type = Some(line_type);
+        self
+    }
+
+    /// Sets [`Self::show_points`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_points(mut self, show: bool) -> Self {
+        self.show_points = Some(show);
+        self
+    }
+
+    /// Sets [`Self::point_radius`] and returns `self`.
+    #[must_use]
+    pub const fn with_point_radius(mut self, radius: f32) -> Self {
+        self.point_radius = Some(radius);
+        self
+    }
+
+    /// Sets [`Self::point_shape`] and returns `self`.
+    #[must_use]
+    pub const fn with_point_shape(mut self, shape: PointShape) -> Self {
+        self.point_shape = Some(shape);
+        self
+    }
+
+    /// Sets [`Self::point_color`] (`Some(c)` sets a custom marker color; `None`
+    /// clears it back to the line color) and returns `self`.
+    #[must_use]
+    pub const fn with_point_color(mut self, color: Option<Color>) -> Self {
+        self.point_color = Some(color);
+        self
+    }
+
     /// Applies these overrides to `base` and validates the result.
     ///
     /// # Errors

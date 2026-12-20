@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueScaleMode, civil_time_parts};
@@ -523,8 +524,8 @@ fn build_style(
     style.show_crosshair_horizontal = show_crosshair_labels;
     style.show_crosshair_vertical = show_crosshair_labels;
     if custom_formatters {
-        let value_fmt: ValueFormatter = Rc::new(|v| format!("${v:.2}"));
-        let time_fmt: TimeFormatter = Rc::new(|ts| {
+        let value_fmt: ValueFormatter = Arc::new(|v| format!("${v:.2}"));
+        let time_fmt: TimeFormatter = Arc::new(|ts| {
             let (_, m, d, hh, mm, _, _) = civil_time_parts(ts, 0);
             format!("{m:02}/{d:02} {hh:02}:{mm:02}")
         });

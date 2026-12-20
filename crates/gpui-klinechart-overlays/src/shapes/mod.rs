@@ -39,6 +39,7 @@ pub(super) const TIME_AXIS_TAG_GAP: f64 = 2.0;
 /// Domain-anchored coordinate `(timestamp, price)` that survives panning,
 /// zooming, resizing, and history prepends with zero drift.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeAnchor {
     /// Bar/timeline timestamp.
     pub timestamp: i64,
@@ -60,6 +61,7 @@ impl ShapeAnchor {
 
 /// Visual style shared across drawing shape kinds.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeStyle {
     /// Optional explicit stroke color; `None` falls back to `ctx.palette().text`.
     pub color: Option<Color>,
@@ -83,6 +85,34 @@ impl Default for ShapeStyle {
 }
 
 impl ShapeStyle {
+    /// Sets [`Self::color`] and returns `self`.
+    #[must_use]
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::width`] and returns `self`.
+    #[must_use]
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Sets [`Self::pattern`] and returns `self`.
+    #[must_use]
+    pub fn with_pattern(mut self, pattern: LinePattern) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    /// Sets [`Self::label`] and returns `self`.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
     pub(super) fn validate(&self) -> Result<(), OverlayError> {
         validate_positive("shape.width", self.width)?;
         validate_line_pattern(self.pattern)?;
@@ -92,6 +122,7 @@ impl ShapeStyle {
 
 /// Geometry variant for a drawing shape in [`ShapesPrimitive`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ShapeKind {
     /// Straight trend segment with optional left/right infinite ray extensions.
     TrendLine {
@@ -488,6 +519,7 @@ impl ShapeKind {
 
 /// Complete shape record stored in [`ShapesPrimitive`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeEntity {
     /// Geometry definition.
     pub kind: ShapeKind,
@@ -512,6 +544,34 @@ impl ShapeEntity {
             visible: true,
             include_in_autoscale: false,
         }
+    }
+
+    /// Sets [`Self::style`] and returns `self`.
+    #[must_use]
+    pub fn with_style(mut self, style: ShapeStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Sets [`Self::locked`] and returns `self`.
+    #[must_use]
+    pub fn with_locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
+        self
+    }
+
+    /// Sets [`Self::visible`] and returns `self`.
+    #[must_use]
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Sets [`Self::include_in_autoscale`] and returns `self`.
+    #[must_use]
+    pub fn with_include_in_autoscale(mut self, include: bool) -> Self {
+        self.include_in_autoscale = include;
+        self
     }
 
     pub(super) fn validate(&self) -> Result<(), OverlayError> {

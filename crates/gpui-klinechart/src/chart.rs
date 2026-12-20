@@ -15,7 +15,7 @@ use crate::callbacks::{
     ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction, PointerCallback,
     PointerEventKind, PointerInterceptCallback, ViewportCallback,
 };
-pub(crate) use crate::error::ChartError;
+use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
 use crate::options::{ChartOptions, CrosshairMode};
 use crate::pane::{PaneId, SeriesId};
@@ -52,6 +52,7 @@ pub struct KLineChart {
     batch_flush_listeners: bool,
 }
 
+/// Construction, options & batching.
 impl KLineChart {
     /// Creates an empty chart with the default dark style and default options.
     #[must_use]
@@ -115,51 +116,18 @@ impl KLineChart {
         f(&state.options)
     }
 
-    /// Configured base crosshair mode (before temporary `Shift`-magnet).
-    #[must_use]
-    pub fn crosshair_mode(&self) -> CrosshairMode {
-        self.state.borrow().crosshair_mode()
-    }
-
-    /// Effective crosshair mode after applying temporary `Shift`-magnet.
-    #[must_use]
-    pub fn effective_crosshair_mode(&self) -> CrosshairMode {
-        self.state.borrow().effective_crosshair_mode()
-    }
-
-    /// Whether temporary `Shift`-magnet snapping is currently engaged.
-    #[must_use]
-    pub fn shift_magnet_active(&self) -> bool {
-        self.state.borrow().shift_magnet_active()
-    }
-
-    /// Updates the base crosshair mode, notifies crosshair listeners, and
-    /// repaints when changed.
-    pub fn set_crosshair_mode(&mut self, mode: CrosshairMode, cx: &mut Context<Self>) {
-        let changed = self.state.borrow_mut().set_crosshair_mode(mode);
-        if changed {
-            self.notify_after_change(cx);
-        }
-    }
-
-    /// Timestamp currently driving the synchronized external crosshair overlay,
-    /// or `None` when cleared.
-    #[must_use]
-    pub fn external_crosshair(&self) -> Option<i64> {
-        self.state.borrow().external_crosshair()
-    }
-
-    /// Sets or clears the synchronized external crosshair timestamp for linked
-    /// multi-chart views.
+    /// Replaces interaction thresholds after validation and repaints.
     ///
-    /// When no local cursor is active inside this chart, the renderer draws a
-    /// vertical guide line and time badge at the containing bar (unless
-    /// [`CrosshairMode::Hidden`]). Never invokes `on_crosshair_change` so
-    /// linked charts cannot trigger feedback loops.
-    pub fn set_external_crosshair(&mut self, timestamp: Option<i64>, cx: &mut Context<Self>) {
-        if self.state.borrow_mut().set_external_crosshair(timestamp) {
-            self.mark_dirty(cx, false);
-        }
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidOption`] without mutating state when an
+    /// option is invalid.
+    pub fn try_set_options(
+        &mut self,
+        options: ChartOptions,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_set_options(options))
     }
 
     /// Returns the focus handle tracked by this chart's root element, creating
@@ -168,95 +136,6 @@ impl KLineChart {
         self.focus_handle
             .get_or_insert_with(|| cx.focus_handle())
             .clone()
-    }
-
-    /// Installs or clears the horizontal viewport change callback.
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. The callback runs after pointer/wheel
-    /// panning, zooming, layout fits, and programmatic view mutations that
-    /// change `(bar_spacing, right_offset)`.
-    pub fn set_on_viewport_change(&mut self, callback: Option<ViewportCallback>) {
-        self.last_viewport = callback
-            .as_ref()
-            .map(|_| self.state.borrow().viewport_snapshot());
-        self.on_viewport_change = callback;
-    }
-
-    /// Installs or clears the crosshair change callback.
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. The callback receives `None` when the
-    /// cursor leaves the plot area.
-    pub fn set_on_crosshair_change(&mut self, callback: Option<CrosshairCallback>) {
-        self.last_crosshair = callback
-            .as_ref()
-            .map(|_| self.state.borrow().crosshair_snapshot());
-        self.on_crosshair_change = callback;
-    }
-
-    /// Installs or clears the primary pointer/scroll interceptor invoked before
-    /// built-in chart pan/zoom/scale and observer callbacks.
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. Returning [`PointerAction::Consume`] on
-    /// `Down` enters external pointer capture until the matching `Up` /
-    /// `mouse_up_out` event; returning [`PointerAction::Consume`] or
-    /// [`PointerAction::PropagateAndRepaint`] immediately triggers auto-scale
-    /// refit and `cx.notify()` in the same frame.
-    pub fn set_on_pointer_event(&mut self, callback: Option<PointerInterceptCallback>) {
-        self.on_pointer_event = callback;
-    }
-
-    /// Installs or clears the read-only observer invoked on unconsumed
-    /// left-button `Click` / `DoubleClick` events.
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener.
-    pub fn set_on_click(&mut self, callback: Option<PointerCallback>) {
-        self.on_click = callback;
-    }
-
-    /// Installs or clears the read-only observer invoked on unconsumed
-    /// right-button `ContextMenu` events.
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener.
-    pub fn set_on_context_menu(&mut self, callback: Option<PointerCallback>) {
-        self.on_context_menu = callback;
-    }
-
-    /// Installs or clears the keyboard callback invoked when this chart holds
-    /// focus and receives a [`gpui_kit::KeyDownEvent`].
-    ///
-    /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. The chart implements no built-in
-    /// keyboard shortcuts; returning `true` stops propagation, refreshes
-    /// auto-scaled panes, and repaints in the same frame.
-    pub fn set_on_key_down(&mut self, callback: Option<KeyCallback>) {
-        self.on_key_down = callback;
-    }
-
-    fn flush_listeners(&mut self) {
-        if self.on_viewport_change.is_none() && self.on_crosshair_change.is_none() {
-            return;
-        }
-        let (viewport, crosshair) = {
-            let state = self.state.borrow();
-            (state.viewport_snapshot(), state.crosshair_snapshot())
-        };
-        if self.on_viewport_change.is_some() && self.last_viewport != Some(viewport) {
-            self.last_viewport = Some(viewport);
-            if let Some(callback) = self.on_viewport_change.clone() {
-                callback(viewport.0, viewport.1);
-            }
-        }
-        if self.on_crosshair_change.is_some() && self.last_crosshair != Some(crosshair.clone()) {
-            self.last_crosshair = Some(crosshair.clone());
-            if let Some(callback) = self.on_crosshair_change.clone() {
-                callback(crosshair);
-            }
-        }
     }
 
     /// Groups multiple chart mutations into a single listener-flush and repaint
@@ -309,98 +188,38 @@ impl KLineChart {
         self.mark_dirty(cx, true);
     }
 
-    /// Replaces interaction thresholds after validation and repaints.
+    fn flush_listeners(&mut self) {
+        if self.on_viewport_change.is_none() && self.on_crosshair_change.is_none() {
+            return;
+        }
+        let (viewport, crosshair) = {
+            let state = self.state.borrow();
+            (state.viewport_snapshot(), state.crosshair_snapshot())
+        };
+        if self.on_viewport_change.is_some() && self.last_viewport != Some(viewport) {
+            self.last_viewport = Some(viewport);
+            if let Some(callback) = self.on_viewport_change.clone() {
+                callback(viewport.0, viewport.1);
+            }
+        }
+        if self.on_crosshair_change.is_some() && self.last_crosshair != Some(crosshair.clone()) {
+            self.last_crosshair = Some(crosshair.clone());
+            if let Some(callback) = self.on_crosshair_change.clone() {
+                callback(crosshair);
+            }
+        }
+    }
+}
+
+/// Data, bars & main series.
+impl KLineChart {
+    /// Provides scoped read-only access to the primary [`BarStore`].
     ///
-    /// # Errors
-    ///
-    /// Returns [`ChartError::InvalidOption`] without mutating state when an
-    /// option is invalid.
-    pub fn try_set_options(
-        &mut self,
-        options: ChartOptions,
-        cx: &mut Context<Self>,
-    ) -> Result<(), ChartError> {
-        self.mutate_result(cx, |runtime| runtime.try_set_options(options))
-    }
-
-    /// Revision incremented whenever the effective style changes.
-    #[must_use]
-    pub fn style_revision(&self) -> u64 {
-        self.state.borrow().style_revision
-    }
-
-    /// Copy of the current chart style.
-    #[must_use]
-    pub fn style(&self) -> ChartStyle {
-        self.state.borrow().style.clone()
-    }
-
-    /// Provides scoped read-only access to the current [`ChartStyle`] without
-    /// cloning.
-    pub fn with_style<R>(&self, f: impl FnOnce(&ChartStyle) -> R) -> R {
+    /// The internal runtime borrow is released before this method returns, so
+    /// callers can safely perform follow-up mutations on `&mut self`.
+    pub fn with_bar_store<R>(&self, f: impl FnOnce(&BarStore) -> R) -> R {
         let state = self.state.borrow();
-        f(&state.style)
-    }
-
-    /// Number of mounted external scalar series.
-    #[must_use]
-    pub fn series_count(&self) -> usize {
-        self.state.borrow().series_count()
-    }
-
-    /// Stable identifiers of all mounted external series in registration order.
-    #[must_use]
-    pub fn series_ids(&self) -> Vec<SeriesId> {
-        self.state.borrow().series_ids()
-    }
-
-    /// Returns the pane hosting external series `id`, or `None` when absent.
-    #[must_use]
-    pub fn series_pane(&self, id: SeriesId) -> Option<PaneId> {
-        self.state.borrow().series_pane(id)
-    }
-
-    /// Returns the resolved [`SeriesStyle`] of external series `id`, or `None`
-    /// when absent.
-    #[must_use]
-    pub fn series_style(&self, id: SeriesId) -> Option<SeriesStyle> {
-        self.state.borrow().series_style(id)
-    }
-
-    /// Number of mounted custom chart primitives.
-    #[must_use]
-    pub fn primitive_count(&self) -> usize {
-        self.state.borrow().primitive_count()
-    }
-
-    /// Switches the vertical scale mode of `pane` while preserving raw bounds.
-    ///
-    /// If automatic scaling is enabled and the pane has visible data, the range
-    /// is refitted in the requested mode; on error the previous mode and range
-    /// are preserved atomically.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChartError::PaneNotFound`],
-    /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
-    pub fn try_set_pane_scale_mode(
-        &mut self,
-        pane: &PaneId,
-        mode: ValueScaleMode,
-        cx: &mut Context<Self>,
-    ) -> Result<(), ChartError> {
-        self.mutate_result(cx, |runtime| runtime.try_set_pane_scale_mode(pane, mode))
-    }
-
-    /// Normalized time ranges currently applied to the view, or `None` when
-    /// the chart shows all stored bars.
-    #[must_use]
-    pub fn view_time_ranges(&self) -> Option<Vec<(i64, i64)>> {
-        self.state
-            .borrow()
-            .model
-            .view_time_ranges()
-            .map(<[(i64, i64)]>::to_vec)
+        f(state.model.store())
     }
 
     /// Number of source bars stored before view filtering.
@@ -647,6 +466,17 @@ impl KLineChart {
         self.state.borrow().model.view_last_bar()
     }
 
+    /// Normalized time ranges currently applied to the view, or `None` when
+    /// the chart shows all stored bars.
+    #[must_use]
+    pub fn view_time_ranges(&self) -> Option<Vec<(i64, i64)>> {
+        self.state
+            .borrow()
+            .model
+            .view_time_ranges()
+            .map(<[(i64, i64)]>::to_vec)
+    }
+
     /// Filters the displayed bars to the union of half-open `[start, end)`
     /// timestamp ranges without modifying the stored source bars.
     ///
@@ -747,7 +577,10 @@ impl KLineChart {
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_prepend_bars(bars))
     }
+}
 
+/// Viewport, time scale & coordinate queries.
+impl KLineChart {
     /// Fits all visible bars into the time axis, re-enables automatic fitting
     /// for all panes, and repaints.
     pub fn fit_content(&mut self, cx: &mut Context<Self>) {
@@ -793,49 +626,6 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<bool, ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_zoom_by(factor, anchor_window_x))
-    }
-
-    /// Projects a timestamp onto horizontal window coordinates using the active
-    /// view timeline (exact match, interior interpolation, or edge extrapolation).
-    #[must_use]
-    pub fn time_to_x(&self, timestamp: i64) -> Option<f64> {
-        self.state.borrow().time_to_x(timestamp)
-    }
-
-    /// Projects a continuous logical bar index onto horizontal window coordinates.
-    #[must_use]
-    pub fn logical_to_x(&self, logical_index: f64) -> Option<f64> {
-        self.state.borrow().logical_to_x(logical_index)
-    }
-
-    /// Converts a window-space horizontal coordinate to a continuous logical bar index.
-    #[must_use]
-    pub fn x_to_logical(&self, window_x: f64) -> Option<f64> {
-        self.state.borrow().x_to_logical(window_x)
-    }
-
-    /// Converts a window-space horizontal coordinate to an interpolated timestamp.
-    #[must_use]
-    pub fn x_to_time(&self, window_x: f64) -> Option<i64> {
-        self.state.borrow().x_to_time(window_x)
-    }
-
-    /// Projects a raw value onto vertical window coordinates in `pane`'s scale.
-    #[must_use]
-    pub fn value_to_y(&self, pane: &PaneId, value: f64) -> Option<f64> {
-        self.state.borrow().value_to_y(pane, value)
-    }
-
-    /// Converts a window-space vertical coordinate into a raw value in `pane`'s scale.
-    #[must_use]
-    pub fn y_to_value(&self, pane: &PaneId, window_y: f64) -> Option<f64> {
-        self.state.borrow().y_to_value(pane, window_y)
-    }
-
-    /// Returns the pane occupying window vertical coordinate `window_y`.
-    #[must_use]
-    pub fn pane_at_y(&self, window_y: f64) -> Option<PaneId> {
-        self.state.borrow().pane_at_window_y(window_y)
     }
 
     /// Sets the time-axis right offset in bar slots (clamped to the dynamic
@@ -924,6 +714,102 @@ impl KLineChart {
         changed
     }
 
+    /// Projects a timestamp onto horizontal window coordinates using the active
+    /// view timeline (exact match, interior interpolation, or edge extrapolation).
+    #[must_use]
+    pub fn time_to_x(&self, timestamp: i64) -> Option<f64> {
+        self.state.borrow().time_to_x(timestamp)
+    }
+
+    /// Projects a continuous logical bar index onto horizontal window coordinates.
+    #[must_use]
+    pub fn logical_to_x(&self, logical_index: f64) -> Option<f64> {
+        self.state.borrow().logical_to_x(logical_index)
+    }
+
+    /// Converts a window-space horizontal coordinate to a continuous logical bar index.
+    #[must_use]
+    pub fn x_to_logical(&self, window_x: f64) -> Option<f64> {
+        self.state.borrow().x_to_logical(window_x)
+    }
+
+    /// Converts a window-space horizontal coordinate to an interpolated timestamp.
+    #[must_use]
+    pub fn x_to_time(&self, window_x: f64) -> Option<i64> {
+        self.state.borrow().x_to_time(window_x)
+    }
+
+    /// Projects a raw value onto vertical window coordinates in `pane`'s scale.
+    #[must_use]
+    pub fn value_to_y(&self, pane: &PaneId, value: f64) -> Option<f64> {
+        self.state.borrow().value_to_y(pane, value)
+    }
+
+    /// Converts a window-space vertical coordinate into a raw value in `pane`'s scale.
+    #[must_use]
+    pub fn y_to_value(&self, pane: &PaneId, window_y: f64) -> Option<f64> {
+        self.state.borrow().y_to_value(pane, window_y)
+    }
+
+    /// Returns the pane occupying window vertical coordinate `window_y`.
+    #[must_use]
+    pub fn pane_at_y(&self, window_y: f64) -> Option<PaneId> {
+        self.state.borrow().pane_at_window_y(window_y)
+    }
+}
+
+/// Panes & vertical scales.
+impl KLineChart {
+    /// Total number of panes currently present (including [`PaneId::Main`]).
+    #[must_use]
+    pub fn pane_count(&self) -> usize {
+        self.state.borrow().pane_count()
+    }
+
+    /// Stable identifiers of all panes in visual top-to-bottom order.
+    #[must_use]
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        self.state.borrow().pane_ids()
+    }
+
+    /// Window plot bounds for every pane in visual top-to-bottom order, or
+    /// `None` before layout.
+    #[must_use]
+    pub fn pane_rects(&self) -> Option<Vec<(PaneId, Bounds<Pixels>)>> {
+        self.state.borrow().pane_rects_window()
+    }
+
+    /// Current visible vertical range `(min, max)` for `pane`.
+    #[must_use]
+    pub fn pane_scale_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
+        self.state.borrow().pane_scale_range(pane)
+    }
+
+    /// Current vertical scale mode for `pane`, or `None` when absent.
+    #[must_use]
+    pub fn pane_scale_mode(&self, pane: &PaneId) -> Option<ValueScaleMode> {
+        self.state.borrow().pane_scale_mode(pane)
+    }
+
+    /// Switches the vertical scale mode of `pane` while preserving raw bounds.
+    ///
+    /// If automatic scaling is enabled and the pane has visible data, the range
+    /// is refitted in the requested mode; on error the previous mode and range
+    /// are preserved atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::PaneNotFound`],
+    /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
+    pub fn try_set_pane_scale_mode(
+        &mut self,
+        pane: &PaneId,
+        mode: ValueScaleMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_set_pane_scale_mode(pane, mode))
+    }
+
     /// Whether automatic vertical scaling is currently active on `pane`, or
     /// `None` when `pane` does not exist.
     #[must_use]
@@ -931,10 +817,19 @@ impl KLineChart {
         self.state.borrow().is_pane_auto_scale_enabled(pane)
     }
 
-    /// Current vertical scale mode for `pane`, or `None` when absent.
-    #[must_use]
-    pub fn pane_scale_mode(&self, pane: &PaneId) -> Option<ValueScaleMode> {
-        self.state.borrow().pane_scale_mode(pane)
+    /// Enables or disables automatic scaling on `pane`; enabling immediately
+    /// refits enabled auto panes to the active visible range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::PaneNotFound`] when `pane` is not registered.
+    pub fn try_set_pane_auto_scale(
+        &mut self,
+        pane: &PaneId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_set_pane_auto_scale(pane, enabled))
     }
 
     /// Fits all auto-scaled panes to the visible view bars and repaints.
@@ -1062,25 +957,28 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_inverted(pane, inverted))
     }
 
-    /// Provides scoped read-only access to the primary [`BarStore`].
-    ///
-    /// The internal runtime borrow is released before this method returns, so
-    /// callers can safely perform follow-up mutations on `&mut self`.
-    pub fn with_bar_store<R>(&self, f: impl FnOnce(&BarStore) -> R) -> R {
-        let state = self.state.borrow();
-        f(state.model.store())
-    }
-
-    /// Whether a mounted external series with `id` currently exists.
-    #[must_use]
-    pub fn has_series(&self, id: SeriesId) -> bool {
-        self.state.borrow().has_series(id)
-    }
-
     /// Whether `pane` currently has an explicit [`ValueFormat`] configured.
     #[must_use]
     pub fn has_pane_value_format(&self, pane: &PaneId) -> bool {
         self.state.borrow().has_pane_value_format(pane)
+    }
+
+    /// Sets or clears the explicit [`ValueFormat`] (`min_move` and axis label
+    /// formatting) for `pane` and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`] for an empty named pane id or
+    /// [`ChartError::Style`] when `format` has an invalid `min_move`.
+    pub fn try_set_pane_value_format(
+        &mut self,
+        pane: &PaneId,
+        format: Option<ValueFormat>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_value_format(pane, format)
+        })
     }
 
     /// Ensures `pane` exists and pins it so it persists even with zero mounted
@@ -1135,21 +1033,6 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_range(pane, min, max))
     }
 
-    /// Enables or disables automatic scaling on `pane`; enabling immediately
-    /// refits enabled auto panes to the active visible range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChartError::PaneNotFound`] when `pane` is not registered.
-    pub fn try_set_pane_auto_scale(
-        &mut self,
-        pane: &PaneId,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<(), ChartError> {
-        self.mutate_result(cx, |runtime| runtime.try_set_pane_auto_scale(pane, enabled))
-    }
-
     /// Updates the relative height weight of `pane`.
     ///
     /// # Errors
@@ -1177,6 +1060,53 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_remove_pane(pane))
+    }
+}
+
+/// Overlay series & primitives.
+impl KLineChart {
+    /// Number of mounted external scalar series.
+    #[must_use]
+    pub fn series_count(&self) -> usize {
+        self.state.borrow().series_count()
+    }
+
+    /// Stable identifiers of all mounted external series in registration order.
+    #[must_use]
+    pub fn series_ids(&self) -> Vec<SeriesId> {
+        self.state.borrow().series_ids()
+    }
+
+    /// Whether a mounted external series with `id` currently exists.
+    #[must_use]
+    pub fn has_series(&self, id: SeriesId) -> bool {
+        self.state.borrow().has_series(id)
+    }
+
+    /// Returns the pane hosting external series `id`, or `None` when absent.
+    #[must_use]
+    pub fn series_pane(&self, id: SeriesId) -> Option<PaneId> {
+        self.state.borrow().series_pane(id)
+    }
+
+    /// Returns the resolved [`SeriesStyle`] of external series `id`, or `None`
+    /// when absent.
+    #[must_use]
+    pub fn series_style(&self, id: SeriesId) -> Option<SeriesStyle> {
+        self.state.borrow().series_style(id)
+    }
+
+    /// Returns the optional display title configured on mounted series `id`.
+    #[must_use]
+    pub fn series_title(&self, id: SeriesId) -> Option<String> {
+        self.state.borrow().series_title(id).map(str::to_owned)
+    }
+
+    /// Returns whether external series `id` is currently visible, or `None` if
+    /// unregistered.
+    #[must_use]
+    pub fn is_series_visible(&self, id: SeriesId) -> Option<bool> {
+        self.state.borrow().is_series_visible(id)
     }
 
     /// Mounts an external timestamped [`ValueSeries`] onto `pane` with explicit
@@ -1323,12 +1253,6 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_series_style(id, appearance))
     }
 
-    /// Returns the optional display title configured on mounted series `id`.
-    #[must_use]
-    pub fn series_title(&self, id: SeriesId) -> Option<String> {
-        self.state.borrow().series_title(id).map(str::to_owned)
-    }
-
     /// Sets or clears the optional display title for mounted series `id`
     /// (empty/whitespace-only titles normalize to `None`) and repaints only
     /// when the title changed.
@@ -1364,44 +1288,6 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_series_pane(id, pane))
     }
 
-    /// Sets or clears the explicit [`ValueFormat`] (`min_move` and axis label
-    /// formatting) for `pane` and repaints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChartError::InvalidPaneId`] for an empty named pane id or
-    /// [`ChartError::Style`] when `format` has an invalid `min_move`.
-    pub fn try_set_pane_value_format(
-        &mut self,
-        pane: &PaneId,
-        format: Option<ValueFormat>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), ChartError> {
-        self.mutate_result(cx, |runtime| {
-            runtime.try_set_pane_value_format(pane, format)
-        })
-    }
-
-    /// Removes a mounted external series by stable [`SeriesId`] and repaints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChartError::SeriesNotFound`] when `id` is not registered.
-    pub fn try_remove_series(
-        &mut self,
-        id: SeriesId,
-        cx: &mut Context<Self>,
-    ) -> Result<(), ChartError> {
-        self.mutate_result(cx, |runtime| runtime.try_remove_series(id))
-    }
-
-    /// Returns whether external series `id` is currently visible, or `None` if
-    /// unregistered.
-    #[must_use]
-    pub fn is_series_visible(&self, id: SeriesId) -> Option<bool> {
-        self.state.borrow().is_series_visible(id)
-    }
-
     /// Shows or hides external series `id` on canvas, legends, magnet snapping,
     /// and autoscale without removing it or losing its style slot.
     ///
@@ -1417,11 +1303,43 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_series_visible(id, visible))
     }
 
+    /// Removes a mounted external series by stable [`SeriesId`] and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::SeriesNotFound`] when `id` is not registered.
+    pub fn try_remove_series(
+        &mut self,
+        id: SeriesId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_remove_series(id))
+    }
+
     /// Removes every mounted external series and repaints.
     pub fn clear_series(&mut self, cx: &mut Context<Self>) {
         if self.state.borrow_mut().clear_series() {
             self.notify_after_change(cx);
         }
+    }
+
+    /// Number of mounted custom chart primitives.
+    #[must_use]
+    pub fn primitive_count(&self) -> usize {
+        self.state.borrow().primitive_count()
+    }
+
+    /// Stable identifiers of all mounted primitives in registration order.
+    #[must_use]
+    pub fn primitive_ids(&self) -> Vec<PrimitiveId> {
+        self.state.borrow().primitive_ids()
+    }
+
+    /// Returns whether primitive `id` is currently visible, or `None` if
+    /// unregistered.
+    #[must_use]
+    pub fn is_primitive_visible(&self, id: PrimitiveId) -> Option<bool> {
+        self.state.borrow().is_primitive_visible(id)
     }
 
     /// Mounts a [`Primitive`] using its [`Primitive::scope`], refits auto
@@ -1450,13 +1368,6 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_remove_primitive(id))
-    }
-
-    /// Returns whether primitive `id` is currently visible, or `None` if
-    /// unregistered.
-    #[must_use]
-    pub fn is_primitive_visible(&self, id: PrimitiveId) -> Option<bool> {
-        self.state.borrow().is_primitive_visible(id)
     }
 
     /// Shows or hides primitive `id` across painting, autoscale, and
@@ -1491,36 +1402,27 @@ impl KLineChart {
         self.notify_after_change(cx);
         changed
     }
+}
 
-    /// Stable identifiers of all mounted primitives in registration order.
+/// Styling, crosshair & event callbacks.
+impl KLineChart {
+    /// Revision incremented whenever the effective style changes.
     #[must_use]
-    pub fn primitive_ids(&self) -> Vec<PrimitiveId> {
-        self.state.borrow().primitive_ids()
+    pub fn style_revision(&self) -> u64 {
+        self.state.borrow().style_revision
     }
 
-    /// Total number of panes currently present (including [`PaneId::Main`]).
+    /// Copy of the current chart style.
     #[must_use]
-    pub fn pane_count(&self) -> usize {
-        self.state.borrow().pane_count()
+    pub fn style(&self) -> ChartStyle {
+        self.state.borrow().style.clone()
     }
 
-    /// Stable identifiers of all panes in visual top-to-bottom order.
-    #[must_use]
-    pub fn pane_ids(&self) -> Vec<PaneId> {
-        self.state.borrow().pane_ids()
-    }
-
-    /// Window plot bounds for every pane in visual top-to-bottom order, or
-    /// `None` before layout.
-    #[must_use]
-    pub fn pane_rects(&self) -> Option<Vec<(PaneId, Bounds<Pixels>)>> {
-        self.state.borrow().pane_rects_window()
-    }
-
-    /// Current visible vertical range `(min, max)` for `pane`.
-    #[must_use]
-    pub fn pane_scale_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
-        self.state.borrow().pane_scale_range(pane)
+    /// Provides scoped read-only access to the current [`ChartStyle`] without
+    /// cloning.
+    pub fn with_style<R>(&self, f: impl FnOnce(&ChartStyle) -> R) -> R {
+        let state = self.state.borrow();
+        f(&state.style)
     }
 
     /// Replaces the complete chart style, validates it, invalidates style
@@ -1551,6 +1453,120 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_apply_style_overrides(overrides))
+    }
+
+    /// Configured base crosshair mode (before temporary `Shift`-magnet).
+    #[must_use]
+    pub fn crosshair_mode(&self) -> CrosshairMode {
+        self.state.borrow().crosshair_mode()
+    }
+
+    /// Effective crosshair mode after applying temporary `Shift`-magnet.
+    #[must_use]
+    pub fn effective_crosshair_mode(&self) -> CrosshairMode {
+        self.state.borrow().effective_crosshair_mode()
+    }
+
+    /// Whether temporary `Shift`-magnet snapping is currently engaged.
+    #[must_use]
+    pub fn shift_magnet_active(&self) -> bool {
+        self.state.borrow().shift_magnet_active()
+    }
+
+    /// Updates the base crosshair mode, notifies crosshair listeners, and
+    /// repaints when changed.
+    pub fn set_crosshair_mode(&mut self, mode: CrosshairMode, cx: &mut Context<Self>) {
+        let changed = self.state.borrow_mut().set_crosshair_mode(mode);
+        if changed {
+            self.notify_after_change(cx);
+        }
+    }
+
+    /// Timestamp currently driving the synchronized external crosshair overlay,
+    /// or `None` when cleared.
+    #[must_use]
+    pub fn external_crosshair(&self) -> Option<i64> {
+        self.state.borrow().external_crosshair()
+    }
+
+    /// Sets or clears the synchronized external crosshair timestamp for linked
+    /// multi-chart views.
+    ///
+    /// When no local cursor is active inside this chart, the renderer draws a
+    /// vertical guide line and time badge at the containing bar (unless
+    /// [`CrosshairMode::Hidden`]). Never invokes `on_crosshair_change` so
+    /// linked charts cannot trigger feedback loops.
+    pub fn set_external_crosshair(&mut self, timestamp: Option<i64>, cx: &mut Context<Self>) {
+        if self.state.borrow_mut().set_external_crosshair(timestamp) {
+            self.mark_dirty(cx, false);
+        }
+    }
+
+    /// Installs or clears the horizontal viewport change callback.
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener. The callback runs after pointer/wheel
+    /// panning, zooming, layout fits, and programmatic view mutations that
+    /// change `(bar_spacing, right_offset)`.
+    pub fn set_on_viewport_change(&mut self, callback: Option<ViewportCallback>) {
+        self.last_viewport = callback
+            .as_ref()
+            .map(|_| self.state.borrow().viewport_snapshot());
+        self.on_viewport_change = callback;
+    }
+
+    /// Installs or clears the crosshair change callback.
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener. The callback receives `None` when the
+    /// cursor leaves the plot area.
+    pub fn set_on_crosshair_change(&mut self, callback: Option<CrosshairCallback>) {
+        self.last_crosshair = callback
+            .as_ref()
+            .map(|_| self.state.borrow().crosshair_snapshot());
+        self.on_crosshair_change = callback;
+    }
+
+    /// Installs or clears the primary pointer/scroll interceptor invoked before
+    /// built-in chart pan/zoom/scale and observer callbacks.
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener. Returning [`PointerAction::Consume`] on
+    /// `Down` enters external pointer capture until the matching `Up` /
+    /// `mouse_up_out` event; returning [`PointerAction::Consume`] or
+    /// [`PointerAction::PropagateAndRepaint`] immediately triggers auto-scale
+    /// refit and `cx.notify()` in the same frame.
+    pub fn set_on_pointer_event(&mut self, callback: Option<PointerInterceptCallback>) {
+        self.on_pointer_event = callback;
+    }
+
+    /// Installs or clears the read-only observer invoked on unconsumed
+    /// left-button `Click` / `DoubleClick` events.
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener.
+    pub fn set_on_click(&mut self, callback: Option<PointerCallback>) {
+        self.on_click = callback;
+    }
+
+    /// Installs or clears the read-only observer invoked on unconsumed
+    /// right-button `ContextMenu` events.
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener.
+    pub fn set_on_context_menu(&mut self, callback: Option<PointerCallback>) {
+        self.on_context_menu = callback;
+    }
+
+    /// Installs or clears the keyboard callback invoked when this chart holds
+    /// focus and receives a [`gpui_kit::KeyDownEvent`].
+    ///
+    /// This is a single-slot setter: installing a new callback overwrites any
+    /// previously registered listener. The chart implements no built-in
+    /// keyboard shortcuts; returning `true` stops propagation, refreshes
+    /// auto-scaled panes, and repaints in the same frame.
+    pub fn set_on_key_down(&mut self, callback: Option<KeyCallback>) {
+        self.on_key_down = callback;
     }
 
     fn dispatch_pointer_intercept(&self, event: &ChartPointerEvent) -> PointerAction {

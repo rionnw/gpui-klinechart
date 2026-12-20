@@ -30,6 +30,7 @@ const SWATCH_GAP: f64 = 5.0;
 
 /// Row arrangement for series items inside [`LegendPrimitive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LegendLayout {
     /// Flows items horizontally and wraps onto additional rows when constrained.
     #[default]

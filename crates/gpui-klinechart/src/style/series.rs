@@ -1,7 +1,7 @@
 //! Unified scalar series styles and explicit axis price formats.
 
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_klinechart_core::ValueConstraint;
 
@@ -13,6 +13,8 @@ use super::{
 /// Visual style for an area series (stroke line plus top-to-bottom vertical
 /// gradient fill down to the pane bottom).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct AreaStyle {
     /// Stroke and optional point-marker style for the upper curve.
@@ -73,6 +75,8 @@ impl Default for AreaStyle {
 /// Visual style for a baseline series that splits stroke and gradient fills
 /// above vs below [`BaselineStyle::base_value`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct BaselineStyle {
     /// Horizontal reference value separating upper and lower regions.
@@ -164,6 +168,8 @@ impl Default for BaselineStyle {
 /// Each field independently overrides the corresponding theme color when
 /// `Some`; `None` retains the chart style's default up/down color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct BarColorOverride {
     /// Override color for candle body (or OHLC bar stroke).
@@ -219,6 +225,7 @@ impl BarColorOverride {
 /// Resolved drawing style for a scalar series (external
 /// [`gpui_klinechart_core::ValueSeries`], main scalar display, or indicator plot).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SeriesStyle {
     /// Connected line plot.
@@ -310,6 +317,7 @@ fn histogram_value_color(value: Option<f64>, baseline: f64, style: &HistogramSty
 /// `Bar::close` (when backed by OHLC bars) or pure [`gpui_klinechart_core::ValueSeries`]
 /// values.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum MainSeriesStyle {
     /// Standard Japanese candlesticks (requires OHLC bars).
@@ -343,6 +351,7 @@ impl MainSeriesStyle {
 /// [`crate::KLineChart::try_apply_style_overrides`], keeping mounted series
 /// synchronized with dark/light theme changes without callbacks or re-entrancy.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SeriesAppearance {
     /// Fixed explicit style that does not change when [`ChartStyle`] changes.
@@ -440,6 +449,7 @@ impl SeriesAppearance {
 /// Mirrors [`MainSeriesStyle`] while allowing [`MainSeriesAppearance::Scalar`]
 /// to bind to [`ChartStyle`] via [`SeriesAppearance`].
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum MainSeriesAppearance {
     /// Standard Japanese candlesticks (requires OHLC bars).
@@ -486,9 +496,9 @@ impl MainSeriesAppearance {
 /// Explicit axis formatting and minimum tick increment for a pane, aligned with
 /// Vertical-axis unit and tick-step formatting policy.
 ///
-/// Like [`ValueFormatter`], `Custom` holds an `Rc` callback so `ValueFormat` is
-/// `Clone` (comparing custom formatters by `Rc::ptr_eq`) and intentionally
-/// neither `Send` nor `Sync`.
+/// Like [`ValueFormatter`], `Custom` holds an `Arc` callback so `ValueFormat`
+/// is `Clone + Send + Sync` and compares custom formatters by pointer identity
+/// (`Arc::ptr_eq`).
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum ValueFormat {
@@ -615,7 +625,7 @@ impl PartialEq for ValueFormat {
                     min_move: m2,
                     formatter: f2,
                 },
-            ) => m1 == m2 && Rc::ptr_eq(f1, f2),
+            ) => m1 == m2 && Arc::ptr_eq(f1, f2),
             _ => false,
         }
     }

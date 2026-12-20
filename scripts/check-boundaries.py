@@ -2,16 +2,20 @@
 """Dependency and source boundary checks for the gpui-klinechart workspace.
 
 Rules enforced here:
-- `gpui-klinechart-core`: only `thiserror` is allowed as a normal/build dependency.
+- `gpui-klinechart-core`: only `thiserror` is required as a normal/build
+  dependency; optional `serde` is permitted only behind the default-off `serde`
+  feature (zero `serde` and zero GPUI in the resolved default-feature graph).
 - `gpui-klinechart`: only `gpui-klinechart-core`, `gpui-kit`, and `thiserror`
-  are allowed as normal/build dependencies.
+  are required as normal/build dependencies; optional `serde` is permitted only
+  behind the default-off `serde` feature.
 - `gpui-klinechart-indicators`: default normal/build dependencies are limited to
-  `gpui-klinechart-core` and `thiserror` (zero GPUI dependency in the resolved
-  default-feature graph); optional dependencies (`chart` feature) may add
-  `gpui-klinechart` and `gpui-kit`.
-- `gpui-klinechart-overlays`: normal/build dependencies are limited to
+  `gpui-klinechart-core` and `thiserror` (zero GPUI and zero `serde` in the
+  resolved default-feature graph); optional dependencies (`chart` feature) may
+  add `gpui-klinechart` and `gpui-kit`.
+- `gpui-klinechart-overlays`: required normal/build dependencies are limited to
   `gpui-klinechart`, `gpui-kit`, and `thiserror` (must NOT depend directly on
-  `gpui-klinechart-core`; access core types via `gpui_klinechart::core`).
+  `gpui-klinechart-core`; access core types via `gpui_klinechart::core`);
+  optional `serde` is permitted only behind the default-off `serde` feature.
 - `gpui-kit` must keep `default-features = false` and must not enable the
   forbidden `component` feature in any workspace package or dependency section.
 - No source references to forbidden UI component libraries (`gpui_component`).
@@ -28,7 +32,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 ALLOWED_CORE_DEPS = {"thiserror"}
+ALLOWED_CORE_OPTIONAL_DEPS = {"serde"}
 ALLOWED_MAIN_DEPS = {"gpui-klinechart-core", "gpui-kit", "thiserror"}
+ALLOWED_MAIN_OPTIONAL_DEPS = {"serde"}
 ALLOWED_INDICATORS_DEFAULT_DEPS = {"gpui-klinechart-core", "thiserror"}
 ALLOWED_INDICATORS_ALL_DEPS = {
     "gpui-klinechart-core",
@@ -37,6 +43,7 @@ ALLOWED_INDICATORS_ALL_DEPS = {
     "thiserror",
 }
 ALLOWED_OVERLAYS_DEPS = {"gpui-klinechart", "gpui-kit", "thiserror"}
+ALLOWED_OVERLAYS_OPTIONAL_DEPS = {"serde"}
 FORBIDDEN_IMPORTS = re.compile(r"\bgpui_component\b")
 
 
@@ -63,9 +70,18 @@ def check_gpui_kit_rules(pkg: dict, errors: list[str]) -> None:
             )
 
 
-def check_no_transitive_gpui(pkg_name: str, errors: list[str]) -> None:
-    """Resolve `pkg_name` with its own default features (normal + build deps only)
-    and verify zero UI/GPUI crates appear transitively."""
+WORKSPACE_CRATES = {
+    "gpui-klinechart-core",
+    "gpui-klinechart",
+    "gpui-klinechart-indicators",
+    "gpui-klinechart-overlays",
+}
+TREE_LINE_RE = re.compile(r"^(\d+)(\S+)\s+(?:.*?\s)?\[([^\]]*)\](?:\s+\(\*\))?$")
+
+
+def cargo_tree_entries(pkg_name: str) -> list[tuple[int, str, set[str]]]:
+    """Run `cargo tree` once for `pkg_name` (default features, normal + build
+    deps only) and return `(depth, crate_name, enabled_features)` rows."""
     out = subprocess.check_output(
         [
             "cargo",
@@ -75,28 +91,144 @@ def check_no_transitive_gpui(pkg_name: str, errors: list[str]) -> None:
             "-e",
             "normal,build",
             "--prefix",
-            "none",
+            "depth",
             "--format",
-            "{p}",
+            "{p} [{f}]",
         ],
         cwd=ROOT,
         text=True,
     )
-    forbidden = []
+    entries: list[tuple[int, str, set[str]]] = []
     for line in out.splitlines():
-        crate_name = line.strip().split(" ", 1)[0]
-        if not crate_name or crate_name in {pkg_name, "gpui-klinechart-core"}:
+        stripped = line.strip()
+        if not stripped:
             continue
-        if crate_name == "gpui" or crate_name.startswith("gpui-"):
-            forbidden.append(crate_name)
-    if forbidden:
+        match = TREE_LINE_RE.match(stripped)
+        if match is None:
+            continue
+        depth = int(match.group(1))
+        crate_name = match.group(2)
+        raw_feats = match.group(3).strip()
+        feats = {f.strip() for f in raw_feats.split(",") if f.strip()} if raw_feats else set()
+        entries.append((depth, crate_name, feats))
+    return entries
+
+
+def check_tree_boundaries(
+    pkg_name: str,
+    entries: list[tuple[int, str, set[str]]],
+    forbid_transitive_gpui: bool,
+    forbid_transitive_serde: bool,
+    errors: list[str],
+) -> None:
+    """Validate resolved default-feature dependency graph parsed once."""
+    if forbid_transitive_gpui:
+        forbidden_gpui = sorted(
+            {
+                crate_name
+                for _, crate_name, _ in entries
+                if crate_name not in {pkg_name, "gpui-klinechart-core"}
+                and (crate_name == "gpui" or crate_name.startswith("gpui-"))
+            }
+        )
+        if forbidden_gpui:
+            errors.append(
+                f"{pkg_name} default features transitively pull UI crates: {forbidden_gpui}"
+            )
+    if forbid_transitive_serde:
+        found_serde = sorted(
+            {
+                crate_name
+                for _, crate_name, _ in entries
+                if crate_name == "serde" or crate_name.startswith("serde_")
+            }
+        )
+        if found_serde:
+            errors.append(
+                f"{pkg_name} default features transitively pull serde crates: {found_serde}"
+            )
+    else:
+        direct_serde = sorted(
+            {
+                crate_name
+                for depth, crate_name, _ in entries
+                if depth == 1
+                and (crate_name == "serde" or crate_name.startswith("serde_"))
+            }
+        )
+        if direct_serde:
+            errors.append(
+                f"{pkg_name} default features directly depend on serde crates: {direct_serde}"
+            )
+    ws_with_serde = sorted(
+        {
+            crate_name
+            for _, crate_name, feats in entries
+            if crate_name in WORKSPACE_CRATES and "serde" in feats
+        }
+    )
+    if ws_with_serde:
         errors.append(
-            f"{pkg_name} default features transitively pull UI crates: {sorted(set(forbidden))}"
+            f"{pkg_name} default features enable 'serde' on workspace crates: {ws_with_serde}"
         )
 
 
-def strip_line_comments(text: str) -> str:
-    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+def check_no_default_serde_feature(pkg: dict, errors: list[str]) -> None:
+    """Verify `serde` is not enabled directly or transitively by `default`."""
+    name = pkg["name"]
+    features = pkg.get("features", {})
+    stack = list(features.get("default", []))
+    seen: set[str] = set()
+    while stack:
+        feat = stack.pop()
+        if feat in seen:
+            continue
+        seen.add(feat)
+        if feat in ("serde", "dep:serde") or feat.endswith("/serde"):
+            errors.append(
+                f"{name} default features must not enable serde (found '{feat}')"
+            )
+            return
+        if feat in features:
+            stack.extend(features[feat])
+
+
+def check_pkg_deps(
+    pkg: dict,
+    allowed_required: set[str],
+    allowed_optional: set[str],
+    errors: list[str],
+) -> None:
+    name = pkg["name"]
+    required_extra = sorted(
+        {
+            dep["name"]
+            for dep in pkg["dependencies"]
+            if dep.get("kind") in (None, "build") and not dep.get("optional", False)
+        }
+        - allowed_required
+    )
+    if required_extra:
+        errors.append(
+            f"{name} has non-optional dependencies outside "
+            f"{sorted(allowed_required)}: {required_extra}"
+        )
+    allowed_all = allowed_required | allowed_optional
+    all_extra = sorted(
+        {
+            dep["name"]
+            for dep in pkg["dependencies"]
+            if dep.get("kind") in (None, "build")
+        }
+        - allowed_all
+    )
+    if all_extra:
+        errors.append(
+            f"{name} has dependencies outside the allowlist "
+            f"{sorted(allowed_all)}: {all_extra}"
+        )
+    check_no_default_serde_feature(pkg, errors)
+    check_gpui_kit_rules(pkg, errors)
 
 
 def check_internal_layer_boundaries(errors: list[str]) -> None:
@@ -111,7 +243,7 @@ def check_internal_layer_boundaries(errors: list[str]) -> None:
         "primitive.rs",
     }
     layer2_files = {"interaction.rs"}
-    layer4_files = {"chart.rs", "chart_entity_tests.rs", "lib.rs"}
+    layer4_files = {"chart.rs", "chart_entity_tests.rs", "lib.rs", "prelude.rs"}
 
     for path in sorted(src_root.rglob("*.rs")):
         rel = path.relative_to(src_root).as_posix()
@@ -132,7 +264,7 @@ def check_internal_layer_boundaries(errors: list[str]) -> None:
             )
             continue
 
-        code = strip_line_comments(path.read_text(encoding="utf-8"))
+        code = strip_rust_comments_and_literals(path.read_text(encoding="utf-8"))
         for match in sorted(set(forbidden.findall(code))):
             errors.append(
                 f"{layer} violation in crates/gpui-klinechart/src/{rel}: "
@@ -324,105 +456,53 @@ def main() -> int:
     if core is None:
         errors.append("missing package gpui-klinechart-core")
     else:
-        normal_or_build = sorted(
-            {
-                dep["name"]
-                for dep in core["dependencies"]
-                if dep.get("kind") in (None, "build")
-            }
-            - ALLOWED_CORE_DEPS
-        )
-        if normal_or_build:
-            errors.append(
-                "gpui-klinechart-core has dependencies outside the allowlist "
-                f"{sorted(ALLOWED_CORE_DEPS)}: {normal_or_build}"
-            )
-        check_gpui_kit_rules(core, errors)
+        check_pkg_deps(core, ALLOWED_CORE_DEPS, ALLOWED_CORE_OPTIONAL_DEPS, errors)
 
     main_pkg = packages.get("gpui-klinechart")
     if main_pkg is None:
         errors.append("missing package gpui-klinechart")
     else:
-        normal_or_build = sorted(
-            {
-                dep["name"]
-                for dep in main_pkg["dependencies"]
-                if dep.get("kind") in (None, "build")
-            }
-            - ALLOWED_MAIN_DEPS
-        )
-        if normal_or_build:
-            errors.append(
-                "gpui-klinechart has dependencies outside the allowlist "
-                f"{sorted(ALLOWED_MAIN_DEPS)}: {normal_or_build}"
-            )
-        check_gpui_kit_rules(main_pkg, errors)
+        check_pkg_deps(main_pkg, ALLOWED_MAIN_DEPS, ALLOWED_MAIN_OPTIONAL_DEPS, errors)
 
     indicators = packages.get("gpui-klinechart-indicators")
     if indicators is None:
         errors.append("missing package gpui-klinechart-indicators")
     else:
-        required_deps = sorted(
-            {
-                dep["name"]
-                for dep in indicators["dependencies"]
-                if dep.get("kind") in (None, "build") and not dep.get("optional", False)
-            }
-            - ALLOWED_INDICATORS_DEFAULT_DEPS
+        check_pkg_deps(
+            indicators,
+            ALLOWED_INDICATORS_DEFAULT_DEPS,
+            ALLOWED_INDICATORS_ALL_DEPS - ALLOWED_INDICATORS_DEFAULT_DEPS,
+            errors,
         )
-        if required_deps:
-            errors.append(
-                "gpui-klinechart-indicators has non-optional dependencies outside "
-                f"{sorted(ALLOWED_INDICATORS_DEFAULT_DEPS)}: {required_deps}"
-            )
-        all_deps = sorted(
-            {
-                dep["name"]
-                for dep in indicators["dependencies"]
-                if dep.get("kind") in (None, "build")
-            }
-            - ALLOWED_INDICATORS_ALL_DEPS
-        )
-        if all_deps:
-            errors.append(
-                "gpui-klinechart-indicators has dependencies outside "
-                f"{sorted(ALLOWED_INDICATORS_ALL_DEPS)}: {all_deps}"
-            )
         default_features = indicators.get("features", {}).get("default", [])
         if default_features:
             errors.append(
                 "gpui-klinechart-indicators default feature list must remain empty: "
                 f"{default_features}"
             )
-        check_gpui_kit_rules(indicators, errors)
 
     overlays = packages.get("gpui-klinechart-overlays")
     if overlays is None:
         errors.append("missing package gpui-klinechart-overlays")
     else:
-        normal_or_build = sorted(
-            {
-                dep["name"]
-                for dep in overlays["dependencies"]
-                if dep.get("kind") in (None, "build")
-            }
-            - ALLOWED_OVERLAYS_DEPS
+        check_pkg_deps(
+            overlays, ALLOWED_OVERLAYS_DEPS, ALLOWED_OVERLAYS_OPTIONAL_DEPS, errors
         )
-        if normal_or_build:
-            errors.append(
-                "gpui-klinechart-overlays has dependencies outside the allowlist "
-                f"{sorted(ALLOWED_OVERLAYS_DEPS)}: {normal_or_build}"
-            )
-        check_gpui_kit_rules(overlays, errors)
 
-    check_no_transitive_gpui("gpui-klinechart-core", errors)
-    check_no_transitive_gpui("gpui-klinechart-indicators", errors)
+    for pkg_name, forbid_gpui, forbid_serde in [
+        ("gpui-klinechart-core", True, True),
+        ("gpui-klinechart-indicators", True, True),
+        ("gpui-klinechart", False, False),
+        ("gpui-klinechart-overlays", False, False),
+    ]:
+        entries = cargo_tree_entries(pkg_name)
+        check_tree_boundaries(pkg_name, entries, forbid_gpui, forbid_serde, errors)
     check_internal_layer_boundaries(errors)
     check_refcell_scrutinee_borrows(errors)
 
     for path in sorted((ROOT / "crates").rglob("*.rs")):
-        text = path.read_text(encoding="utf-8")
-        if FORBIDDEN_IMPORTS.search(text):
+        code = strip_rust_comments_and_literals(path.read_text(encoding="utf-8"))
+        if FORBIDDEN_IMPORTS.search(code):
             errors.append(f"forbidden import in {path.relative_to(ROOT)}")
 
     if errors:

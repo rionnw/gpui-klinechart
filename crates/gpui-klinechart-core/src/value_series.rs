@@ -14,6 +14,7 @@ use crate::bar_store::LastUpdate;
 /// Constraint on the allowed numeric values and vertical axis lower bound of a
 /// scalar series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum ValueConstraint {
     /// Any finite value is allowed (positive, negative, or zero; for example

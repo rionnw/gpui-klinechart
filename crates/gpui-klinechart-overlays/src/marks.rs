@@ -33,6 +33,7 @@ const TOOLTIP_EDGE_PAD: f64 = 4.0;
 
 /// Vertical anchor for a [`BarMark`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarkPosition {
     /// Offset above the bar's high price (or scalar value).
     AboveBar,
@@ -46,6 +47,7 @@ pub enum MarkPosition {
 
 /// Geometric shape painted for a [`BarMark`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarkShape {
     /// Solid circle.
     Circle,
@@ -61,6 +63,7 @@ pub enum MarkShape {
 
 /// Marker anchored to a bar timestamp inside a pane's plot area.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BarMark {
     /// Non-empty unique identifier within this [`MarksPrimitive`].
     pub id: String,
@@ -83,6 +86,7 @@ pub struct BarMark {
 /// Circular event badge painted along the bottom strip inside the target
 /// pane's plot area (matching Lightweight Charts).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimescaleMark {
     /// Non-empty unique identifier within this [`MarksPrimitive`].
     pub id: String,

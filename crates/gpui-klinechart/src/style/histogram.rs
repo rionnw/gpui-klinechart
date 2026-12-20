@@ -5,6 +5,7 @@ use super::{Color, StyleError};
 /// How a histogram chooses each column's color when no per-point color override
 /// is provided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum HistogramColorMode {
     /// Colors bars by value relative to [`HistogramStyle::baseline`]
@@ -21,6 +22,8 @@ pub enum HistogramColorMode {
 /// Resolved drawing style for a histogram plot (vertical columns around a
 /// baseline).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct HistogramStyle {
     /// Bar color when value is above [`HistogramStyle::baseline`] (or bullish
@@ -78,6 +81,8 @@ impl HistogramStyle {
 
 /// Partial overrides for a [`HistogramStyle`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct HistogramStyleOverrides {
     /// Optional replacement positive bar color.
@@ -95,6 +100,48 @@ pub struct HistogramStyleOverrides {
 }
 
 impl HistogramStyleOverrides {
+    /// Sets [`Self::positive_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_positive_color(mut self, color: Color) -> Self {
+        self.positive_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::negative_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_negative_color(mut self, color: Color) -> Self {
+        self.negative_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::neutral_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_neutral_color(mut self, color: Color) -> Self {
+        self.neutral_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::baseline`] and returns `self`.
+    #[must_use]
+    pub const fn with_baseline(mut self, baseline: f64) -> Self {
+        self.baseline = Some(baseline);
+        self
+    }
+
+    /// Sets [`Self::width_ratio`] and returns `self`.
+    #[must_use]
+    pub const fn with_width_ratio(mut self, ratio: f32) -> Self {
+        self.width_ratio = Some(ratio);
+        self
+    }
+
+    /// Sets [`Self::color_mode`] and returns `self`.
+    #[must_use]
+    pub const fn with_color_mode(mut self, mode: HistogramColorMode) -> Self {
+        self.color_mode = Some(mode);
+        self
+    }
+
     /// Applies these overrides to `base` and validates the merged result.
     ///
     /// # Errors

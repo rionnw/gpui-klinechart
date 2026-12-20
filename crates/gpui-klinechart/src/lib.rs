@@ -15,8 +15,9 @@
 //! # Invariants
 //!
 //! - Normal dependencies are limited to `gpui-klinechart-core`, `gpui-kit`
-//!   (without the `component` feature), and `thiserror`; never `gpui-component`
-//!   or other UI component libraries.
+//!   (without the `component` feature), and `thiserror`, plus optional
+//!   default-off `serde` support; never `gpui-component` or other UI component
+//!   libraries.
 //! - Visual styling is injected explicitly through public style types; the
 //!   library never reads host application theme globals.
 //!
@@ -40,6 +41,7 @@ mod interaction;
 mod layout;
 pub mod options;
 pub mod pane;
+pub mod prelude;
 pub mod primitive;
 pub mod render;
 mod runtime;
@@ -64,33 +66,3 @@ pub use style::{
     LineStyleOverrides, LineType, MainSeriesAppearance, MainSeriesStyle, PointShape,
     SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, ValueFormat, ValueFormatter,
 };
-
-/// Returns the crate version compiled into this build.
-///
-/// The value is captured from `CARGO_PKG_VERSION` at compile time, so it always
-/// matches the package version in `Cargo.toml`.
-///
-/// # Examples
-///
-/// ```
-/// use gpui_klinechart::crate_version;
-///
-/// assert!(!crate_version().is_empty());
-/// ```
-#[must_use]
-pub fn crate_version() -> &'static str {
-    // Resolved by Cargo at compile time; no runtime lookup or allocation.
-    env!("CARGO_PKG_VERSION")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::crate_version;
-
-    // Smoke test for the scaffold: `crate_version` must expose the non-empty
-    // package version so downstream diagnostics can report it.
-    #[test]
-    fn version_is_not_empty() {
-        assert!(!crate_version().is_empty());
-    }
-}

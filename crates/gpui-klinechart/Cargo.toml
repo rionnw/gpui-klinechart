@@ -12,10 +12,16 @@ categories = ["gui", "visualization", "finance"]
 [lints]
 workspace = true
 
+[features]
+default = []
+serde = ["dep:serde", "gpui-klinechart-core/serde"]
+
 [dependencies]
 gpui-kit.workspace = true
 gpui-klinechart-core.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true

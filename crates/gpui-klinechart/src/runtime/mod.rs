@@ -11,7 +11,7 @@ mod viewport;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{Bounds, Pixels, Point};
@@ -254,7 +254,7 @@ impl ChartRuntime {
                     min_move,
                     formatter,
                 }) => {
-                    let addr = Rc::as_ptr(formatter) as *const () as usize;
+                    let addr = Arc::as_ptr(formatter) as *const () as usize;
                     (4u8, min_move.to_bits(), addr).hash(&mut hasher);
                 }
             }

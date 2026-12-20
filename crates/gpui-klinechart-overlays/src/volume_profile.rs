@@ -24,6 +24,7 @@ const DEFAULT_POC_COLOR: Color = Color::rgb(0xf5, 0x9e, 0x0b);
 
 /// Horizontal edge to which volume profile bars are anchored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum VolumeProfilePlacement {
     /// Bars anchor to the right edge of the span and grow leftward.
@@ -35,6 +36,7 @@ pub enum VolumeProfilePlacement {
 
 /// Time interval scope used to aggregate bars into volume-by-price bins.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum VolumeProfileScope {
     /// Compute dynamically over the currently visible view bars (VPVR).
@@ -53,6 +55,8 @@ pub enum VolumeProfileScope {
 
 /// Visual and calculation parameters for [`VolumeProfilePrimitive`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct VolumeProfileStyle {
     /// Number of equal-price-width histogram rows (`1..=512`).
@@ -113,6 +117,90 @@ impl Default for VolumeProfileStyle {
 }
 
 impl VolumeProfileStyle {
+    /// Sets [`Self::row_count`] and returns `self`.
+    #[must_use]
+    pub const fn with_row_count(mut self, count: usize) -> Self {
+        self.row_count = count;
+        self
+    }
+
+    /// Sets [`Self::width_ratio`] and returns `self`.
+    #[must_use]
+    pub const fn with_width_ratio(mut self, ratio: f32) -> Self {
+        self.width_ratio = ratio;
+        self
+    }
+
+    /// Sets [`Self::value_area_percent`] and returns `self`.
+    #[must_use]
+    pub const fn with_value_area_percent(mut self, percent: f32) -> Self {
+        self.value_area_percent = percent;
+        self
+    }
+
+    /// Sets [`Self::show_up_down_split`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_up_down_split(mut self, show: bool) -> Self {
+        self.show_up_down_split = show;
+        self
+    }
+
+    /// Sets [`Self::show_poc_line`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_poc_line(mut self, show: bool) -> Self {
+        self.show_poc_line = show;
+        self
+    }
+
+    /// Sets [`Self::show_value_area`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_value_area(mut self, show: bool) -> Self {
+        self.show_value_area = show;
+        self
+    }
+
+    /// Sets [`Self::show_value_area_lines`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_value_area_lines(mut self, show: bool) -> Self {
+        self.show_value_area_lines = show;
+        self
+    }
+
+    /// Sets [`Self::show_poc_axis_tag`] and returns `self`.
+    #[must_use]
+    pub const fn with_show_poc_axis_tag(mut self, show: bool) -> Self {
+        self.show_poc_axis_tag = show;
+        self
+    }
+
+    /// Sets [`Self::up_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_up_color(mut self, color: Color) -> Self {
+        self.up_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_down_color(mut self, color: Color) -> Self {
+        self.down_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::poc_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_poc_color(mut self, color: Color) -> Self {
+        self.poc_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::row_gap`] and returns `self`.
+    #[must_use]
+    pub const fn with_row_gap(mut self, gap: f32) -> Self {
+        self.row_gap = gap;
+        self
+    }
+
     fn validate(&self) -> Result<(), OverlayError> {
         validate_count(
             "volume_profile.row_count",
@@ -139,6 +227,7 @@ impl VolumeProfileStyle {
 
 /// One aggregated price bucket in a [`VolumeProfileSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct VolumeProfileBin {
     /// Inclusive lower price edge of the bucket.
@@ -167,6 +256,7 @@ impl VolumeProfileBin {
 
 /// Computed volume profile distribution, Point of Control, and Value Area.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct VolumeProfileSnapshot {
     /// Lowest bar low included in the profile.

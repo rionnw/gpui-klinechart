@@ -17,6 +17,7 @@ use thiserror::Error;
 /// to highest priority so renderers can prefer major boundaries when labels
 /// compete for horizontal space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TimeTickWeight {
     /// Millisecond boundary within the same 10 ms bucket.

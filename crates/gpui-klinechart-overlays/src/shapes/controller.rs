@@ -10,6 +10,7 @@ use super::{ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle, ShapesPri
 
 /// Interactive drawing tool mode managed by [`ShapesInteractionHelper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DrawingTool {
     /// Select, drag handles/bodies, or click empty space to deselect.

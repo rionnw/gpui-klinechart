@@ -21,15 +21,18 @@ trading = []
 extremes = []
 band-fill = []
 volume-profile = []
+serde = ["dep:serde", "gpui-klinechart/serde"]
 
 [dependencies]
 gpui-klinechart.workspace = true
 gpui-kit.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
 gpui-klinechart-indicators = { workspace = true, features = ["chart"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 
 [[example]]
 name = "full_kline"

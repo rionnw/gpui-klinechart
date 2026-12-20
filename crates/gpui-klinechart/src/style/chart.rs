@@ -1,7 +1,7 @@
 //! Chart-level style presets, overrides, and label formatter callbacks.
 
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{
     AreaStyle, BaselineStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides,
@@ -9,30 +9,30 @@ use super::{
 };
 
 /// Shared time-label formatter callback; may capture host state such as a
-/// timezone offset or locale. Callbacks are `Rc`-shared: `ChartStyle` is
-/// `Clone` and compares formatters by pointer identity (`Rc::ptr_eq`), but is
-/// intentionally neither `Send` nor `Sync`.
-pub type TimeFormatter = Rc<dyn Fn(i64) -> String>;
+/// timezone offset or locale. Callbacks are `Arc`-shared and `Send + Sync`, so
+/// `ChartStyle` is `Clone + Send + Sync` and compares formatters by pointer
+/// identity (`Arc::ptr_eq`).
+pub type TimeFormatter = Arc<dyn Fn(i64) -> String + Send + Sync>;
 /// Shared value-label formatter callback; may capture host state such as
-/// tick precision or unit suffixes. Like `TimeFormatter`, this is `Rc`-shared
-/// and not `Send`/`Sync`.
-pub type ValueFormatter = Rc<dyn Fn(f64) -> String>;
+/// tick precision or unit suffixes. Like [`TimeFormatter`], this is
+/// `Arc`-shared and `Send + Sync`.
+pub type ValueFormatter = Arc<dyn Fn(f64) -> String + Send + Sync>;
 
-fn formatter_eq<T: ?Sized>(left: &Option<Rc<T>>, right: &Option<Rc<T>>) -> bool {
+fn formatter_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
     match (left, right) {
         (None, None) => true,
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
         _ => false,
     }
 }
 
 fn optional_formatter_eq<T: ?Sized>(
-    left: &Option<Option<Rc<T>>>,
-    right: &Option<Option<Rc<T>>>,
+    left: &Option<Option<Arc<T>>>,
+    right: &Option<Option<Arc<T>>>,
 ) -> bool {
     match (left, right) {
         (None, None) | (Some(None), Some(None)) => true,
-        (Some(Some(left)), Some(Some(right))) => Rc::ptr_eq(left, right),
+        (Some(Some(left)), Some(Some(right))) => Arc::ptr_eq(left, right),
         _ => false,
     }
 }
@@ -42,9 +42,11 @@ fn optional_formatter_eq<T: ?Sized>(
 /// Fields are explicit data; painting code reads only this style rather than
 /// host globals. Use [`ChartStyle::dark`] / [`ChartStyle::light`] for presets
 /// and [`ChartStyle::try_with_overrides`] to customize a subset of fields.
-/// Formatter callbacks use `Rc<dyn Fn>`, so `ChartStyle` is `Clone` but not
-/// `Send` or `Sync`; equality compares callbacks by `Rc::ptr_eq`.
+/// Formatter callbacks use `Arc<dyn Fn + Send + Sync>`, so `ChartStyle` is
+/// `Clone + Send + Sync`; equality compares callbacks by `Arc::ptr_eq`.
 #[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct ChartStyle {
     /// Whole view background.
@@ -120,7 +122,8 @@ pub struct ChartStyle {
     pub font_family: String,
     /// Optional custom time label formatter; default labels Unix millisecond
     /// timestamps (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.mmm`, or weight-based labels
-    /// on the time axis).
+    /// on the time axis). Skipped during `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub time_formatter: Option<TimeFormatter>,
     /// Fixed offset in seconds added to timestamps when deriving built-in
     /// time-axis boundary weights and labels; custom
@@ -128,7 +131,9 @@ pub struct ChartStyle {
     pub time_zone_offset_seconds: i64,
     /// Optional custom value-axis/crosshair formatter applied to all panes
     /// unless overridden by [`crate::PaneAxis::value_format`]; `None` uses
-    /// built-in mode-aware formatting.
+    /// built-in mode-aware formatting. Skipped during `serde`
+    /// serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub value_formatter: Option<ValueFormatter>,
     /// Minimum vertical spacing between adjacent value-axis tick labels as a
     /// multiple of [`ChartStyle::label_font_size`] (default `3.0`, matching
@@ -514,7 +519,11 @@ impl ChartStyle {
 ///
 /// `None` means "keep the base value"; `Some(value)` replaces that field.
 /// Overrides are validated after merging via [`ChartStyleOverrides::try_apply`].
+/// Formatter callbacks use `Arc<dyn Fn + Send + Sync>`, so
+/// `ChartStyleOverrides` is `Clone + Send + Sync`.
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct ChartStyleOverrides {
     /// Optional replacement whole-view background.
@@ -536,18 +545,58 @@ pub struct ChartStyleOverrides {
     /// Optional replacement for hollow bullish candle rendering.
     pub hollow_up_candles: Option<bool>,
     /// Optional override for bullish wick color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub up_wick: Option<Option<Color>>,
     /// Optional override for bearish wick color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub down_wick: Option<Option<Color>>,
     /// Optional override for bullish border color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub up_border: Option<Option<Color>>,
     /// Optional override for bearish border color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub down_border: Option<Option<Color>>,
     /// Optional replacement for horizontal grid visibility.
     pub show_horizontal_grid: Option<bool>,
     /// Optional replacement for vertical grid visibility.
     pub show_vertical_grid: Option<bool>,
     /// Optional override for crosshair line color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
     pub crosshair_color: Option<Option<Color>>,
     /// Optional replacement crosshair stroke pattern.
     pub crosshair_pattern: Option<LinePattern>,
@@ -575,13 +624,17 @@ pub struct ChartStyleOverrides {
     pub label_font_size: Option<f32>,
     /// Optional replacement small/time-label font size.
     pub small_font_size: Option<f32>,
-    /// Optional replacement font family; some variant.
+    /// Optional replacement font family name.
     pub font_family: Option<String>,
     /// Optional override for the time formatter; `Some(None)` clears it.
+    /// Skipped during `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub time_formatter: Option<Option<TimeFormatter>>,
     /// Optional replacement fixed time-zone offset in seconds.
     pub time_zone_offset_seconds: Option<i64>,
     /// Optional override for the value formatter; `Some(None)` clears it.
+    /// Skipped during `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub value_formatter: Option<Option<ValueFormatter>>,
     /// Optional replacement value-axis tick density multiplier.
     pub tick_mark_density: Option<f32>,
@@ -689,6 +742,143 @@ impl PartialEq for ChartStyleOverrides {
 }
 
 impl ChartStyleOverrides {
+    /// Sets [`Self::background`] and returns `self`.
+    #[must_use]
+    pub fn with_background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    /// Sets [`Self::panel_background`] and returns `self`.
+    #[must_use]
+    pub fn with_panel_background(mut self, color: Color) -> Self {
+        self.panel_background = Some(color);
+        self
+    }
+
+    /// Sets [`Self::grid_line`] and returns `self`.
+    #[must_use]
+    pub fn with_grid_line(mut self, color: Color) -> Self {
+        self.grid_line = Some(color);
+        self
+    }
+
+    /// Sets [`Self::border`] and returns `self`.
+    #[must_use]
+    pub fn with_border(mut self, color: Color) -> Self {
+        self.border = Some(color);
+        self
+    }
+
+    /// Sets [`Self::text`] and returns `self`.
+    #[must_use]
+    pub fn with_text(mut self, color: Color) -> Self {
+        self.text = Some(color);
+        self
+    }
+
+    /// Sets [`Self::muted_text`] and returns `self`.
+    #[must_use]
+    pub fn with_muted_text(mut self, color: Color) -> Self {
+        self.muted_text = Some(color);
+        self
+    }
+
+    /// Sets [`Self::up_candle`] and returns `self`.
+    #[must_use]
+    pub fn with_up_candle(mut self, color: Color) -> Self {
+        self.up_candle = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_candle`] and returns `self`.
+    #[must_use]
+    pub fn with_down_candle(mut self, color: Color) -> Self {
+        self.down_candle = Some(color);
+        self
+    }
+
+    /// Sets [`Self::hollow_up_candles`] and returns `self`.
+    #[must_use]
+    pub fn with_hollow_up_candles(mut self, hollow: bool) -> Self {
+        self.hollow_up_candles = Some(hollow);
+        self
+    }
+
+    /// Sets both [`Self::show_horizontal_grid`] and
+    /// [`Self::show_vertical_grid`] and returns `self`.
+    #[must_use]
+    pub fn with_show_grid(mut self, show: bool) -> Self {
+        self.show_horizontal_grid = Some(show);
+        self.show_vertical_grid = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_value_axis`] and returns `self`.
+    #[must_use]
+    pub fn with_show_value_axis(mut self, show: bool) -> Self {
+        self.show_value_axis = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_time_axis`] and returns `self`.
+    #[must_use]
+    pub fn with_show_time_axis(mut self, show: bool) -> Self {
+        self.show_time_axis = Some(show);
+        self
+    }
+
+    /// Sets [`Self::crosshair_pattern`] and returns `self`.
+    #[must_use]
+    pub fn with_crosshair_pattern(mut self, pattern: LinePattern) -> Self {
+        self.crosshair_pattern = Some(pattern);
+        self
+    }
+
+    /// Sets [`Self::time_zone_offset_seconds`] and returns `self`.
+    #[must_use]
+    pub fn with_time_zone_offset_seconds(mut self, offset_seconds: i64) -> Self {
+        self.time_zone_offset_seconds = Some(offset_seconds);
+        self
+    }
+
+    /// Sets [`Self::time_formatter`] (`Some(f)` installs a formatter; `None`
+    /// clears it back to default formatting) and returns `self`.
+    #[must_use]
+    pub fn with_time_formatter(mut self, formatter: Option<TimeFormatter>) -> Self {
+        self.time_formatter = Some(formatter);
+        self
+    }
+
+    /// Sets [`Self::value_formatter`] (`Some(f)` installs a formatter; `None`
+    /// clears it back to default formatting) and returns `self`.
+    #[must_use]
+    pub fn with_value_formatter(mut self, formatter: Option<ValueFormatter>) -> Self {
+        self.value_formatter = Some(formatter);
+        self
+    }
+
+    /// Sets [`Self::font_family`] and returns `self`.
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = Some(font_family.into());
+        self
+    }
+
+    /// Sets [`Self::label_font_size`] and returns `self`.
+    #[must_use]
+    pub fn with_label_font_size(mut self, size: f32) -> Self {
+        self.label_font_size = Some(size);
+        self
+    }
+
+    /// Sets [`Self::value_min_move`] and returns `self`.
+    #[must_use]
+    pub fn with_value_min_move(mut self, min_move: f64) -> Self {
+        self.value_min_move = Some(min_move);
+        self
+    }
+
     /// Applies these overrides to `base` and validates the merged style.
     ///
     /// # Errors

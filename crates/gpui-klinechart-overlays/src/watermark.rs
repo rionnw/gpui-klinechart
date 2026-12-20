@@ -9,6 +9,7 @@ use crate::error::{OverlayError, validate_pane, validate_positive};
 
 /// A single styled line rendered by [`WatermarkPrimitive`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WatermarkLine {
     /// Text content of the line.
     pub text: String,
@@ -36,6 +37,7 @@ impl WatermarkLine {
 
 /// Alignment anchor for [`WatermarkPrimitive`] inside the main pane plot area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WatermarkAnchor {
     /// Centered horizontally and vertically.
     #[default]

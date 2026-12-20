@@ -12,6 +12,9 @@
 //! - `extremes`: `ExtremesPrimitive`
 //! - `band-fill`: `BandFillPrimitive` & `BandFillSpec`
 //! - `volume-profile`: `VolumeProfilePrimitive`, `VolumeProfileStyle`, & `VolumeProfileSnapshot`
+//!
+//! An optional default-off `serde` feature enables serialization for overlay
+//! data and style structs (enabling `gpui-klinechart/serde`).
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
@@ -3698,5 +3701,276 @@ mod volume_profile_entity_tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod builders_and_serde_tests {
+    #[cfg(any(feature = "price-line", feature = "shapes", feature = "volume-profile"))]
+    use gpui_klinechart::Color;
+    #[cfg(any(feature = "price-line", feature = "shapes"))]
+    use gpui_klinechart::LinePattern;
+
+    #[test]
+    #[cfg(all(feature = "price-line", feature = "shapes", feature = "volume-profile"))]
+    fn overlay_builders_set_fields() {
+        use crate::{
+            PriceLineSpec, ShapeAnchor, ShapeEntity, ShapeKind, ShapeStyle, VolumeProfileStyle,
+        };
+
+        let c = Color::from_rgb_hex(0x22c55e);
+        let dashed = LinePattern::Dashed {
+            dash: 3.0,
+            gap: 2.0,
+        };
+        let line = PriceLineSpec::new(105.0)
+            .with_color(c)
+            .with_width(2.0)
+            .with_pattern(dashed)
+            .with_label("Target")
+            .with_show_axis_label(false)
+            .with_include_in_autoscale(true)
+            .with_visible(false);
+        assert_eq!(line.color, Some(c));
+        assert_eq!(line.width, 2.0);
+        assert_eq!(line.pattern, dashed);
+        assert_eq!(line.label.as_deref(), Some("Target"));
+        assert!(!line.show_axis_label);
+        assert!(line.include_in_autoscale);
+        assert!(!line.visible);
+
+        let style = ShapeStyle::default()
+            .with_color(c)
+            .with_width(2.5)
+            .with_pattern(dashed)
+            .with_label("Support");
+        let entity = ShapeEntity::new(ShapeKind::HorizontalRay {
+            anchor: ShapeAnchor::new(100, 50.0),
+        })
+        .with_style(style.clone())
+        .with_locked(true)
+        .with_visible(false)
+        .with_include_in_autoscale(true);
+        assert_eq!(entity.style, style);
+        assert!(entity.locked);
+        assert!(!entity.visible);
+        assert!(entity.include_in_autoscale);
+
+        let vp = VolumeProfileStyle::default()
+            .with_row_count(32)
+            .with_width_ratio(0.45)
+            .with_value_area_percent(68.0)
+            .with_show_up_down_split(false)
+            .with_show_poc_line(false)
+            .with_show_value_area(false)
+            .with_show_value_area_lines(false)
+            .with_show_poc_axis_tag(true)
+            .with_up_color(c)
+            .with_down_color(Color::from_rgb_hex(0xef4444))
+            .with_poc_color(Color::from_rgb_hex(0xf59e0b))
+            .with_row_gap(2.0);
+        assert_eq!(vp.row_count, 32);
+        assert_eq!(vp.width_ratio, 0.45);
+        assert_eq!(vp.value_area_percent, 68.0);
+        assert!(!vp.show_up_down_split);
+        assert!(!vp.show_poc_line);
+        assert!(!vp.show_value_area);
+        assert!(!vp.show_value_area_lines);
+        assert!(vp.show_poc_axis_tag);
+        assert_eq!(vp.up_color, Some(c));
+        assert_eq!(vp.down_color, Some(Color::from_rgb_hex(0xef4444)));
+        assert_eq!(vp.poc_color, Some(Color::from_rgb_hex(0xf59e0b)));
+        assert_eq!(vp.row_gap, 2.0);
+    }
+
+    #[cfg(all(
+        feature = "serde",
+        feature = "background",
+        feature = "watermark",
+        feature = "legend",
+        feature = "price-line",
+        feature = "marks",
+        feature = "shapes",
+        feature = "trading",
+        feature = "volume-profile"
+    ))]
+    #[test]
+    fn overlay_types_round_trip_json() {
+        use crate::{
+            BackgroundBand, BarMark, DrawingTool, ExecutionMark, LegendLayout, MarkPosition,
+            MarkShape, OrderLine, PositionLine, PriceLineSpec, ShapeAnchor, ShapeEntity, ShapeKind,
+            ShapeStyle, TimescaleMark, TradeSide, VolumeProfileBin, VolumeProfilePlacement,
+            VolumeProfileScope, VolumeProfileSnapshot, VolumeProfileStyle, WatermarkAnchor,
+            WatermarkLine,
+        };
+
+        let c = Color::from_rgb_hex(0x38bdf8);
+
+        let band = BackgroundBand::new(10, 20, c);
+        assert_eq!(
+            serde_json::from_str::<BackgroundBand>(&serde_json::to_string(&band).unwrap()).unwrap(),
+            band
+        );
+
+        let wm = WatermarkLine::new("BTCUSDT", 24.0);
+        assert_eq!(
+            serde_json::from_str::<WatermarkLine>(&serde_json::to_string(&wm).unwrap()).unwrap(),
+            wm
+        );
+        assert_eq!(
+            serde_json::from_str::<WatermarkAnchor>(
+                &serde_json::to_string(&WatermarkAnchor::BottomRight).unwrap()
+            )
+            .unwrap(),
+            WatermarkAnchor::BottomRight
+        );
+
+        assert_eq!(
+            serde_json::from_str::<LegendLayout>(
+                &serde_json::to_string(&LegendLayout::Stacked).unwrap()
+            )
+            .unwrap(),
+            LegendLayout::Stacked
+        );
+
+        let price_line = PriceLineSpec::new(42.5).with_color(c).with_label("Entry");
+        assert_eq!(
+            serde_json::from_str::<PriceLineSpec>(&serde_json::to_string(&price_line).unwrap())
+                .unwrap(),
+            price_line
+        );
+
+        let bar_mark = BarMark {
+            id: "m1".to_owned(),
+            timestamp: 1_000,
+            position: MarkPosition::AtPrice(101.25),
+            shape: MarkShape::Diamond,
+            color: Some(c),
+            size: 8.0,
+            text: Some("B".to_owned()),
+            tooltip: Some("Buy".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<BarMark>(&serde_json::to_string(&bar_mark).unwrap()).unwrap(),
+            bar_mark
+        );
+        let ts_mark = TimescaleMark {
+            id: "t1".to_owned(),
+            timestamp: 2_000,
+            label: "E".to_owned(),
+            color: None,
+            tooltip: None,
+            priority: 5,
+        };
+        assert_eq!(
+            serde_json::from_str::<TimescaleMark>(&serde_json::to_string(&ts_mark).unwrap())
+                .unwrap(),
+            ts_mark
+        );
+
+        let shape = ShapeEntity::new(ShapeKind::fib_retracement(
+            ShapeAnchor::new(10, 100.0),
+            ShapeAnchor::new(20, 120.0),
+        ))
+        .with_style(ShapeStyle::default().with_color(c).with_label("Fib"));
+        assert_eq!(
+            serde_json::from_str::<ShapeEntity>(&serde_json::to_string(&shape).unwrap()).unwrap(),
+            shape
+        );
+        assert_eq!(
+            serde_json::from_str::<DrawingTool>(
+                &serde_json::to_string(&DrawingTool::ExtendedLine).unwrap()
+            )
+            .unwrap(),
+            DrawingTool::ExtendedLine
+        );
+
+        let order = OrderLine {
+            id: "o1".to_owned(),
+            side: TradeSide::Buy,
+            price: 99.5,
+            quantity_text: "1.0".to_owned(),
+            label: "LMT".to_owned(),
+            color: Some(c),
+            draggable: true,
+            cancellable: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<OrderLine>(&serde_json::to_string(&order).unwrap()).unwrap(),
+            order
+        );
+        let pos = PositionLine {
+            id: "p1".to_owned(),
+            side: TradeSide::Sell,
+            entry_price: 105.0,
+            quantity_text: "2.0".to_owned(),
+            pnl_text: "+10.0".to_owned(),
+            color: None,
+            closable: true,
+            reversible: false,
+        };
+        assert_eq!(
+            serde_json::from_str::<PositionLine>(&serde_json::to_string(&pos).unwrap()).unwrap(),
+            pos
+        );
+        let exec = ExecutionMark {
+            id: "e1".to_owned(),
+            timestamp: 3_000,
+            side: TradeSide::Buy,
+            price: 100.0,
+            quantity_text: "0.5".to_owned(),
+            color: None,
+        };
+        assert_eq!(
+            serde_json::from_str::<ExecutionMark>(&serde_json::to_string(&exec).unwrap()).unwrap(),
+            exec
+        );
+
+        assert_eq!(
+            serde_json::from_str::<VolumeProfilePlacement>(
+                &serde_json::to_string(&VolumeProfilePlacement::Left).unwrap()
+            )
+            .unwrap(),
+            VolumeProfilePlacement::Left
+        );
+        let scope = VolumeProfileScope::Sessions(vec![(0, 100), (200, 300)]);
+        assert_eq!(
+            serde_json::from_str::<VolumeProfileScope>(&serde_json::to_string(&scope).unwrap())
+                .unwrap(),
+            scope
+        );
+        let vp_style = VolumeProfileStyle::default().with_row_count(16);
+        assert_eq!(
+            serde_json::from_str::<VolumeProfileStyle>(&serde_json::to_string(&vp_style).unwrap())
+                .unwrap(),
+            vp_style
+        );
+        assert_eq!(
+            serde_json::from_str::<VolumeProfileStyle>("{}").unwrap(),
+            VolumeProfileStyle::default()
+        );
+        let snap = crate::compute_volume_profile(
+            &{
+                let mut s = gpui_klinechart::core::BarStore::new();
+                s.try_append(
+                    gpui_klinechart::core::Bar::new(100, 10.0, 12.0, 9.0, 11.0, 50.0).unwrap(),
+                )
+                .unwrap();
+                s
+            },
+            0..1,
+            4,
+            70.0,
+        )
+        .unwrap();
+        let snap_round: VolumeProfileSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(snap_round, snap);
+        let bin: VolumeProfileBin = snap.bins[0];
+        assert_eq!(
+            serde_json::from_str::<VolumeProfileBin>(&serde_json::to_string(&bin).unwrap())
+                .unwrap(),
+            bin
+        );
     }
 }

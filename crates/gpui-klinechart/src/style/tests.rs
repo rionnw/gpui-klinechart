@@ -40,8 +40,8 @@ fn presets_are_valid_and_distinct() {
 #[test]
 fn font_family_and_formatter_overrides_validate_and_clear() {
     let offset = 3_600_i64;
-    let time_fmt = std::rc::Rc::new(move |value: i64| format!("T{}", value + offset));
-    let value_fmt = std::rc::Rc::new(|value: f64| format!("V{value}"));
+    let time_fmt = std::sync::Arc::new(move |value: i64| format!("T{}", value + offset));
+    let value_fmt = std::sync::Arc::new(|value: f64| format!("V{value}"));
     let style = ChartStyle::dark()
         .try_with_overrides(&ChartStyleOverrides {
             font_family: Some("Inter".to_owned()),
@@ -453,7 +453,7 @@ fn histogram_color_mode_series_style_and_value_format_validate_and_format() {
     assert_eq!(pct.format_value(-0.0001, 0.1), "0.0%");
     assert_eq!(pct.format_value(12.34, 0.1), "12.3%");
 
-    let custom_cb: super::ValueFormatter = std::rc::Rc::new(|v| format!("${v:.1}"));
+    let custom_cb: super::ValueFormatter = std::sync::Arc::new(|v| format!("${v:.1}"));
     let custom = ValueFormat::Custom {
         min_move: 0.05,
         formatter: custom_cb.clone(),
@@ -777,4 +777,247 @@ fn bar_color_override_and_line_type_defaults() {
     assert_eq!(custom.body, Some(c));
     assert_eq!(custom.wick, Some(c2));
     assert_eq!(custom.border, Some(c3));
+}
+
+#[test]
+fn style_and_options_types_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<ChartStyle>();
+    assert_send_sync::<ChartStyleOverrides>();
+    assert_send_sync::<super::ValueFormat>();
+    assert_send_sync::<crate::PaneAxis>();
+    assert_send_sync::<crate::ChartOptions>();
+}
+
+#[test]
+fn chainable_override_and_option_builders_set_fields() {
+    use crate::{ChartOptions, CrosshairMode};
+
+    let options = ChartOptions::default()
+        .with_default_value_padding(0.15)
+        .with_default_bar_spacing(10.0)
+        .with_default_right_offset(3.0)
+        .with_min_bar_spacing(0.5)
+        .with_max_bar_spacing(40.0)
+        .with_fix_left_edge(true)
+        .with_fix_right_edge(true)
+        .with_lock_visible_time_range_on_resize(true)
+        .with_right_bar_stays_on_scroll(true)
+        .with_shift_visible_range_on_new_bar(false)
+        .with_enable_conflation(false)
+        .with_crosshair_mode(CrosshairMode::Magnet);
+    assert_eq!(options.default_value_padding, 0.15);
+    assert_eq!(options.default_bar_spacing, 10.0);
+    assert_eq!(options.default_right_offset, 3.0);
+    assert_eq!(options.min_bar_spacing, 0.5);
+    assert_eq!(options.max_bar_spacing, 40.0);
+    assert!(options.fix_left_edge);
+    assert!(options.fix_right_edge);
+    assert!(options.lock_visible_time_range_on_resize);
+    assert!(options.right_bar_stays_on_scroll);
+    assert!(!options.shift_visible_range_on_new_bar);
+    assert!(!options.enable_conflation);
+    assert_eq!(options.crosshair_mode, CrosshairMode::Magnet);
+
+    let line_ov = LineStyleOverrides::default()
+        .with_color(Color::from_rgb_hex(0x112233))
+        .with_width(2.5)
+        .with_pattern(LinePattern::Dashed {
+            dash: 4.0,
+            gap: 2.0,
+        })
+        .with_line_type(super::LineType::Step)
+        .with_show_points(true)
+        .with_point_radius(3.5)
+        .with_point_shape(PointShape::Square)
+        .with_point_color(Some(Color::from_rgb_hex(0x445566)));
+    assert_eq!(
+        line_ov.point_color,
+        Some(Some(Color::from_rgb_hex(0x445566)))
+    );
+    let line_cleared = line_ov.with_point_color(None);
+    assert_eq!(line_cleared.point_color, Some(None));
+    assert!(line_ov.try_apply(&LineStyle::default()).is_ok());
+
+    let hist_ov = HistogramStyleOverrides::default()
+        .with_positive_color(Color::from_rgb_hex(0x00ff00))
+        .with_negative_color(Color::from_rgb_hex(0xff0000))
+        .with_neutral_color(Color::from_rgb_hex(0x888888))
+        .with_baseline(1.0)
+        .with_width_ratio(0.5)
+        .with_color_mode(super::HistogramColorMode::ByBarDirection);
+    assert_eq!(hist_ov.baseline, Some(1.0));
+    assert!(hist_ov.try_apply(&HistogramStyle::default()).is_ok());
+
+    let time_fmt: super::TimeFormatter = std::sync::Arc::new(|ts| format!("{ts}"));
+    let val_fmt: super::ValueFormatter = std::sync::Arc::new(|v| format!("{v}"));
+    let chart_ov = ChartStyleOverrides::default()
+        .with_background(Color::from_rgb_hex(0x010203))
+        .with_panel_background(Color::from_rgb_hex(0x040506))
+        .with_grid_line(Color::from_rgb_hex(0x070809))
+        .with_border(Color::from_rgb_hex(0x0a0b0c))
+        .with_text(Color::from_rgb_hex(0xd0d1d2))
+        .with_muted_text(Color::from_rgb_hex(0x808182))
+        .with_up_candle(Color::from_rgb_hex(0x00aa55))
+        .with_down_candle(Color::from_rgb_hex(0xaa0055))
+        .with_hollow_up_candles(true)
+        .with_show_grid(false)
+        .with_show_value_axis(false)
+        .with_show_time_axis(false)
+        .with_crosshair_pattern(LinePattern::Dashed {
+            dash: 3.0,
+            gap: 3.0,
+        })
+        .with_time_zone_offset_seconds(3_600)
+        .with_time_formatter(Some(time_fmt))
+        .with_value_formatter(Some(val_fmt))
+        .with_font_family("JetBrains Mono")
+        .with_label_font_size(13.0)
+        .with_value_min_move(0.001);
+    let applied = ChartStyle::dark().try_with_overrides(&chart_ov).unwrap();
+    assert_eq!(applied.background, Color::from_rgb_hex(0x010203));
+    assert!(!applied.show_horizontal_grid);
+    assert!(!applied.show_vertical_grid);
+    assert!(!applied.show_value_axis);
+    assert!(!applied.show_time_axis);
+    assert_eq!(applied.font_family, "JetBrains Mono");
+    assert_eq!(applied.label_font_size, 13.0);
+    assert_eq!(applied.value_min_move, 0.001);
+    assert!(applied.time_formatter.is_some());
+    assert!(applied.value_formatter.is_some());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_round_trips_style_options_and_skips_formatters() {
+    use crate::{ChartOptions, CrosshairMode, PaneId};
+
+    let mut style = ChartStyle::light();
+    style.time_formatter = Some(std::sync::Arc::new(|ts| format!("T{ts}")));
+    style.value_formatter = Some(std::sync::Arc::new(|v| format!("V{v}")));
+    let style_json = serde_json::to_string(&style).unwrap();
+    assert!(!style_json.contains("time_formatter"));
+    assert!(!style_json.contains("value_formatter"));
+    let decoded_style: ChartStyle = serde_json::from_str(&style_json).unwrap();
+    assert!(decoded_style.time_formatter.is_none());
+    assert!(decoded_style.value_formatter.is_none());
+    assert_eq!(decoded_style.background, style.background);
+    assert_eq!(decoded_style.up_candle, style.up_candle);
+
+    let ov = ChartStyleOverrides::default()
+        .with_background(Color::from_rgb_hex(0x102030))
+        .with_time_formatter(Some(std::sync::Arc::new(|ts| format!("{ts}"))))
+        .with_value_formatter(Some(std::sync::Arc::new(|v| format!("{v}"))));
+    let ov_json = serde_json::to_string(&ov).unwrap();
+    assert!(!ov_json.contains("time_formatter"));
+    assert!(!ov_json.contains("value_formatter"));
+    let decoded_ov: ChartStyleOverrides = serde_json::from_str(&ov_json).unwrap();
+    assert_eq!(decoded_ov.background, Some(Color::from_rgb_hex(0x102030)));
+    assert!(decoded_ov.time_formatter.is_none());
+    assert!(decoded_ov.value_formatter.is_none());
+
+    // Partial JSON fills defaults from ChartStyle::dark().
+    let partial: ChartStyle = serde_json::from_str(r#"{"hollow_up_candles":true}"#).unwrap();
+    assert!(partial.hollow_up_candles);
+    assert_eq!(partial.background, ChartStyle::dark().background);
+
+    let opts = ChartOptions::default().with_crosshair_mode(CrosshairMode::MagnetWeak);
+    let opts_json = serde_json::to_string(&opts).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChartOptions>(&opts_json).unwrap(),
+        opts
+    );
+
+    for pane in [PaneId::Main, PaneId::named("rsi")] {
+        let pane_json = serde_json::to_string(&pane).unwrap();
+        assert_eq!(serde_json::from_str::<PaneId>(&pane_json).unwrap(), pane);
+    }
+    assert!(serde_json::from_str::<PaneId>(r#"{"Named":""}"#).is_err());
+    assert!(serde_json::from_str::<PaneId>(r#"{"Named":"   "}"#).is_err());
+
+    // Double-option fields preserve all 3 states: None (absent), Some(None) (null), Some(Some(c)).
+    let c = Color::from_rgb_hex(0xabcdef);
+    let chart_tri = ChartStyleOverrides {
+        up_wick: None,
+        down_wick: Some(None),
+        up_border: Some(Some(c)),
+        down_border: Some(None),
+        crosshair_color: Some(Some(c)),
+        ..Default::default()
+    };
+    let chart_tri_json = serde_json::to_string(&chart_tri).unwrap();
+    assert!(!chart_tri_json.contains("\"up_wick\""));
+    assert!(chart_tri_json.contains("\"down_wick\":null"));
+    let chart_tri_decoded: ChartStyleOverrides = serde_json::from_str(&chart_tri_json).unwrap();
+    assert_eq!(chart_tri_decoded.up_wick, None);
+    assert_eq!(chart_tri_decoded.down_wick, Some(None));
+    assert_eq!(chart_tri_decoded.up_border, Some(Some(c)));
+    assert_eq!(chart_tri_decoded.down_border, Some(None));
+    assert_eq!(chart_tri_decoded.crosshair_color, Some(Some(c)));
+
+    for point_color in [None, Some(None), Some(Some(c))] {
+        let line_ov = LineStyleOverrides {
+            point_color,
+            ..Default::default()
+        };
+        let line_ov_json = serde_json::to_string(&line_ov).unwrap();
+        assert_eq!(
+            line_ov_json.contains("\"point_color\""),
+            point_color.is_some()
+        );
+        let decoded: LineStyleOverrides = serde_json::from_str(&line_ov_json).unwrap();
+        assert_eq!(decoded.point_color, point_color);
+    }
+
+    // Empty JSON objects deserialize to Default::default() for #[non_exhaustive] structs.
+    assert_eq!(
+        serde_json::from_str::<ChartOptions>("{}").unwrap(),
+        ChartOptions::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<LineStyle>("{}").unwrap(),
+        LineStyle::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<LineStyleOverrides>("{}").unwrap(),
+        LineStyleOverrides::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<HistogramStyle>("{}").unwrap(),
+        HistogramStyle::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<HistogramStyleOverrides>("{}").unwrap(),
+        HistogramStyleOverrides::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<super::AreaStyle>("{}").unwrap(),
+        super::AreaStyle::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<super::BaselineStyle>("{}").unwrap(),
+        super::BaselineStyle::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<super::BarColorOverride>("{}").unwrap(),
+        super::BarColorOverride::default()
+    );
+
+    let appearance = super::MainSeriesAppearance::Scalar(super::SeriesAppearance::ThemeLine {
+        palette_slot: 2,
+        overrides: LineStyleOverrides::default().with_width(2.0),
+    });
+    let app_json = serde_json::to_string(&appearance).unwrap();
+    assert_eq!(
+        serde_json::from_str::<super::MainSeriesAppearance>(&app_json).unwrap(),
+        appearance
+    );
+
+    let bar_ov = super::BarColorOverride::solid(Color::from_rgb_hex(0xffaa00));
+    let bar_ov_json = serde_json::to_string(&bar_ov).unwrap();
+    assert_eq!(
+        serde_json::from_str::<super::BarColorOverride>(&bar_ov_json).unwrap(),
+        bar_ov
+    );
 }

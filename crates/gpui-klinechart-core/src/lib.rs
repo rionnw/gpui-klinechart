@@ -11,8 +11,8 @@
 //! # Invariants
 //!
 //! - No `gpui-kit`, `gpui`, or UI framework dependency (enforced by
-//!   `scripts/check-boundaries.py`); `thiserror` is the only allowed third-party
-//!   dependency.
+//!   `scripts/check-boundaries.py`); `thiserror` is the only required
+//!   third-party dependency, with optional default-off `serde` support.
 //! - Timestamps across the workspace are Unix milliseconds (`i64`).
 //! - No network, storage, runtime, broker, or product-specific dependency.
 //! - No known panics on malformed or untrusted input; fallible public APIs
@@ -49,32 +49,71 @@ pub use value_series::{
     ValueConstraint, ValueSeries, ValueSeriesError, align_timestamps_to_base, fitted_value_range,
 };
 
-/// Returns the crate version compiled into this build.
-///
-/// The value is captured from `CARGO_PKG_VERSION` at compile time, so it always
-/// matches the package version in `Cargo.toml`.
-///
-/// # Examples
-///
-/// ```
-/// use gpui_klinechart_core::crate_version;
-///
-/// assert!(!crate_version().is_empty());
-/// ```
-#[must_use]
-pub fn crate_version() -> &'static str {
-    // Resolved by Cargo at compile time; no runtime lookup or allocation.
-    env!("CARGO_PKG_VERSION")
-}
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use super::{Bar, TimeTickWeight, ValueConstraint, ValueScaleMode};
 
-#[cfg(test)]
-mod tests {
-    use super::crate_version;
-
-    // Smoke test for the scaffold: `crate_version` must expose the non-empty
-    // package version so downstream diagnostics can report it.
     #[test]
-    fn version_is_not_empty() {
-        assert!(!crate_version().is_empty());
+    fn core_types_round_trip_json() {
+        let bar = Bar::new(1_767_225_600_000, 100.0, 105.5, 99.0, 104.25, 250.0).unwrap();
+        let json = serde_json::to_string(&bar).unwrap();
+        let decoded: Bar = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, bar);
+
+        for mode in [
+            ValueScaleMode::Linear,
+            ValueScaleMode::Logarithmic,
+            ValueScaleMode::Percentage,
+            ValueScaleMode::IndexedTo100,
+        ] {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<ValueScaleMode>(&s).unwrap(), mode);
+        }
+
+        for constraint in [ValueConstraint::Any, ValueConstraint::NonNegative] {
+            let s = serde_json::to_string(&constraint).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ValueConstraint>(&s).unwrap(),
+                constraint
+            );
+        }
+
+        for weight in [
+            TimeTickWeight::Millisecond1,
+            TimeTickWeight::Second,
+            TimeTickWeight::Minute1,
+            TimeTickWeight::Hour1,
+            TimeTickWeight::Day,
+            TimeTickWeight::Month,
+            TimeTickWeight::Year,
+        ] {
+            let s = serde_json::to_string(&weight).unwrap();
+            assert_eq!(serde_json::from_str::<TimeTickWeight>(&s).unwrap(), weight);
+        }
+    }
+
+    #[test]
+    fn bar_deserialize_rejects_invalid_ohlcv() {
+        // high < low
+        assert!(
+            serde_json::from_str::<Bar>(
+                r#"{"timestamp":1,"open":10.0,"high":8.0,"low":9.0,"close":9.5,"volume":1.0}"#
+            )
+            .is_err()
+        );
+        // negative volume
+        assert!(
+            serde_json::from_str::<Bar>(
+                r#"{"timestamp":1,"open":10.0,"high":12.0,"low":9.0,"close":11.0,"volume":-1.0}"#
+            )
+            .is_err()
+        );
+        // open outside [low, high]
+        assert!(
+            serde_json::from_str::<Bar>(
+                r#"{"timestamp":1,"open":13.0,"high":12.0,"low":9.0,"close":11.0,"volume":1.0}"#
+            )
+            .is_err()
+        );
     }
 }

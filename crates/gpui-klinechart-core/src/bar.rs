@@ -9,6 +9,8 @@ use thiserror::Error;
 /// (with sub-second, second, minute, hour, day, month, and year tick weights),
 /// and hosts needing custom formatting can supply `ChartStyle::time_formatter`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "BarSerde"))]
 pub struct Bar {
     /// Unix millisecond timestamp for this bar; ordering is defined by [`BarStore`](crate::BarStore).
     pub timestamp: i64,
@@ -102,6 +104,33 @@ impl Bar {
             return Err(BarError::InvalidRange);
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct BarSerde {
+    timestamp: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<BarSerde> for Bar {
+    type Error = BarError;
+
+    fn try_from(raw: BarSerde) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.timestamp,
+            raw.open,
+            raw.high,
+            raw.low,
+            raw.close,
+            raw.volume,
+        )
     }
 }
 

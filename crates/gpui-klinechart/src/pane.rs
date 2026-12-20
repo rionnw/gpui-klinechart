@@ -89,6 +89,44 @@ impl fmt::Display for PaneId {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for PaneId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Main => serializer.serialize_unit_variant("PaneId", 0, "Main"),
+            Self::Named(id) => {
+                serializer.serialize_newtype_variant("PaneId", 1, "Named", id.as_ref())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PaneId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        enum PaneIdRepr {
+            Main,
+            Named(String),
+        }
+        match PaneIdRepr::deserialize(deserializer)? {
+            PaneIdRepr::Main => Ok(Self::Main),
+            PaneIdRepr::Named(id) => {
+                if id.trim().is_empty() {
+                    return Err(serde::de::Error::custom("subpane id must not be blank"));
+                }
+                Ok(Self::named(id))
+            }
+        }
+    }
+}
+
 /// Homogeneous vertical-axis and layout state for one chart pane.
 ///
 /// Both the primary pane and every named pane share this single type inside

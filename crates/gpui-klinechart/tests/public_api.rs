@@ -1,6 +1,6 @@
 //! External-consumer smoke tests for the public crate surface.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_klinechart::{
     AreaStyle, BaselineStyle, ChartError, ChartFrame, ChartOptions, ChartStyle, Color,
@@ -77,7 +77,7 @@ fn public_chart_options_and_style_surface_work() {
 
     let offset = 28_800_000_i64;
     let formatter: gpui_klinechart::TimeFormatter =
-        Rc::new(move |timestamp| format!("T{}", timestamp + offset));
+        Arc::new(move |timestamp| format!("T{}", timestamp + offset));
     let mut fmt_override = gpui_klinechart::ChartStyleOverrides::default();
     fmt_override.time_formatter = Some(Some(formatter));
     let formatted = ChartStyle::dark()
@@ -364,4 +364,47 @@ fn public_histogram_surface_works() {
             p.collect_value_axis_tags(ctx, &mut tags);
         }
     }
+}
+
+#[test]
+fn prelude_exports_expected_core_and_chart_types() {
+    use gpui_klinechart::prelude::*;
+
+    fn assert_exists<T>() {}
+    fn assert_primitive(_: Option<&dyn Primitive>) {}
+
+    assert_exists::<Bar>();
+    assert_exists::<BarStore>();
+    assert_exists::<ChartModel>();
+    assert_exists::<ValueConstraint>();
+    assert_exists::<ValueScaleMode>();
+    assert_exists::<ValueSeries>();
+    assert_exists::<BarColorOverride>();
+    assert_exists::<ChartError>();
+    assert_exists::<ChartOptions>();
+    assert_exists::<ChartStyle>();
+    assert_exists::<ChartStyleOverrides>();
+    assert_exists::<Color>();
+    assert_exists::<CrosshairMode>();
+    assert_exists::<HistogramStyle>();
+    assert_exists::<HistogramStyleOverrides>();
+    assert_exists::<KLineChart>();
+    assert_exists::<LinePattern>();
+    assert_exists::<LineStyle>();
+    assert_exists::<LineStyleOverrides>();
+    assert_exists::<LineType>();
+    assert_exists::<MainSeriesAppearance>();
+    assert_exists::<MainSeriesStyle>();
+    assert_exists::<PaneId>();
+    assert_exists::<PointerAction>();
+    assert_exists::<PointerEventKind>();
+    assert_exists::<PrimitiveId>();
+    assert_exists::<PrimitiveLayer>();
+    assert_exists::<PrimitiveScope>();
+    assert_exists::<SeriesAppearance>();
+    assert_exists::<SeriesId>();
+    assert_exists::<SeriesStyle>();
+    assert_exists::<ValueFormat>();
+    assert_primitive(None);
+    let _ = ChartStyle::dark();
 }

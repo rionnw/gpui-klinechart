@@ -12,5 +12,13 @@ categories = ["finance", "data-structures"]
 [lints]
 workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

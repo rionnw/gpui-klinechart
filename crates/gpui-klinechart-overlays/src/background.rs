@@ -10,6 +10,7 @@ use crate::error::OverlayError;
 /// A generic half-open timestamp interval `[start, end)` shaded behind the
 /// chart grid across all panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BackgroundBand {
     /// Inclusive start timestamp.
     pub start: i64,

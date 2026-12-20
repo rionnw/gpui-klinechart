@@ -21,6 +21,7 @@ pub(crate) fn validate_padding(padding_fraction: f64) -> Result<(), ChartModelEr
 /// Crosshair visibility and vertical snapping policy matching Lightweight
 /// Charts `CrosshairMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum CrosshairMode {
     /// Free vertical crosshair line; horizontal snaps to the nearest bar center.
@@ -61,6 +62,8 @@ impl CrosshairMode {
 /// owned by the renderer/style contract; this groups tunable interaction and
 /// viewport rules without reading host globals.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct ChartOptions {
     /// Value-axis padding fraction used by the initial automatic fit.
@@ -130,6 +133,90 @@ impl Default for ChartOptions {
 }
 
 impl ChartOptions {
+    /// Sets [`Self::default_value_padding`] and returns `self`.
+    #[must_use]
+    pub const fn with_default_value_padding(mut self, value: f64) -> Self {
+        self.default_value_padding = value;
+        self
+    }
+
+    /// Sets [`Self::default_bar_spacing`] and returns `self`.
+    #[must_use]
+    pub const fn with_default_bar_spacing(mut self, value: f64) -> Self {
+        self.default_bar_spacing = value;
+        self
+    }
+
+    /// Sets [`Self::default_right_offset`] and returns `self`.
+    #[must_use]
+    pub const fn with_default_right_offset(mut self, value: f64) -> Self {
+        self.default_right_offset = value;
+        self
+    }
+
+    /// Sets [`Self::min_bar_spacing`] and returns `self`.
+    #[must_use]
+    pub const fn with_min_bar_spacing(mut self, value: f64) -> Self {
+        self.min_bar_spacing = value;
+        self
+    }
+
+    /// Sets [`Self::max_bar_spacing`] and returns `self`.
+    #[must_use]
+    pub const fn with_max_bar_spacing(mut self, value: f64) -> Self {
+        self.max_bar_spacing = value;
+        self
+    }
+
+    /// Sets [`Self::fix_left_edge`] and returns `self`.
+    #[must_use]
+    pub const fn with_fix_left_edge(mut self, enabled: bool) -> Self {
+        self.fix_left_edge = enabled;
+        self
+    }
+
+    /// Sets [`Self::fix_right_edge`] and returns `self`.
+    #[must_use]
+    pub const fn with_fix_right_edge(mut self, enabled: bool) -> Self {
+        self.fix_right_edge = enabled;
+        self
+    }
+
+    /// Sets [`Self::lock_visible_time_range_on_resize`] and returns `self`.
+    #[must_use]
+    pub const fn with_lock_visible_time_range_on_resize(mut self, enabled: bool) -> Self {
+        self.lock_visible_time_range_on_resize = enabled;
+        self
+    }
+
+    /// Sets [`Self::right_bar_stays_on_scroll`] and returns `self`.
+    #[must_use]
+    pub const fn with_right_bar_stays_on_scroll(mut self, enabled: bool) -> Self {
+        self.right_bar_stays_on_scroll = enabled;
+        self
+    }
+
+    /// Sets [`Self::shift_visible_range_on_new_bar`] and returns `self`.
+    #[must_use]
+    pub const fn with_shift_visible_range_on_new_bar(mut self, enabled: bool) -> Self {
+        self.shift_visible_range_on_new_bar = enabled;
+        self
+    }
+
+    /// Sets [`Self::enable_conflation`] and returns `self`.
+    #[must_use]
+    pub const fn with_enable_conflation(mut self, enabled: bool) -> Self {
+        self.enable_conflation = enabled;
+        self
+    }
+
+    /// Sets [`Self::crosshair_mode`] and returns `self`.
+    #[must_use]
+    pub const fn with_crosshair_mode(mut self, mode: CrosshairMode) -> Self {
+        self.crosshair_mode = mode;
+        self
+    }
+
     /// Validates finite, non-negative or strictly positive thresholds.
     pub(crate) fn validate(&self) -> Result<(), ChartError> {
         if !self.default_right_offset.is_finite() {

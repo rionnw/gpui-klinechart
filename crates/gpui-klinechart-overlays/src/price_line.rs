@@ -22,6 +22,7 @@ const LINE_HIT_TOLERANCE: f64 = 5.0;
 
 /// Visual and behavioral specification for a horizontal price line.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PriceLineSpec {
     /// Horizontal value in the target pane's data space.
     pub price: f64,
@@ -59,6 +60,55 @@ impl PriceLineSpec {
             include_in_autoscale: false,
             visible: true,
         }
+    }
+
+    /// Sets [`Self::color`] and returns `self`.
+    #[must_use]
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::width`] and returns `self`.
+    #[must_use]
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Sets [`Self::pattern`] and returns `self`.
+    #[must_use]
+    pub fn with_pattern(mut self, pattern: LinePattern) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    /// Sets [`Self::label`] and returns `self`.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Sets [`Self::show_axis_label`] and returns `self`.
+    #[must_use]
+    pub fn with_show_axis_label(mut self, show: bool) -> Self {
+        self.show_axis_label = show;
+        self
+    }
+
+    /// Sets [`Self::include_in_autoscale`] and returns `self`.
+    #[must_use]
+    pub fn with_include_in_autoscale(mut self, include: bool) -> Self {
+        self.include_in_autoscale = include;
+        self
+    }
+
+    /// Sets [`Self::visible`] and returns `self`.
+    #[must_use]
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
     }
 
     fn validate(&self) -> Result<(), OverlayError> {

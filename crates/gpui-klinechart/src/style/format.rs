@@ -162,7 +162,7 @@ fn safe_base(base: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use gpui_klinechart_core::{ValueScale, ValueScaleMode};
 
@@ -240,10 +240,10 @@ mod tests {
     #[test]
     fn pane_format_precedence_respects_per_pane_and_transformed_modes() {
         let vol_fmt = ValueFormat::volume();
-        let chart_fmt: ValueFormatter = Rc::new(|v| format!("${v:.2}"));
+        let chart_fmt: ValueFormatter = Arc::new(|v| format!("${v:.2}"));
         let custom_fmt = ValueFormat::Custom {
             min_move: 0.1,
-            formatter: Rc::new(|v| format!("{v:.1}x")),
+            formatter: Arc::new(|v| format!("{v:.1}x")),
         };
 
         // Per-pane ValueFormat overrides chart-level value_formatter in Linear/Log modes.
