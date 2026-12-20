@@ -21,21 +21,40 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `MarksPrimitive`, `ExtremesPrimitive`, `BandFillPrimitive`,
   `VolumeProfilePrimitive`, plus `ShapesPrimitive` / `DrawingTool` /
   `ShapesInteractionHelper` and `TradingPrimitive`).
+- `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
+  walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
+  error semantics), `ValueSeries`, `align_timestamps_to_base`,
+  `fitted_value_range`, `ValueScale`/`ValueProjection` (all 4 modes + base +
+  invert), `TimeScale`/`TimeProjection`, `TimeTickWeight`/`civil_time_parts`,
+  and `ChartModel` view-time filtering.
 - `crates/gpui-klinechart/examples/single_kline.rs`: minimal gpui-kit kernel
   example rendering K-lines, series overlays, and incremental updates.
 - `crates/gpui-klinechart/examples/series_and_subpanes.rs`: `ValueSeries`,
   `MainSeriesAppearance` switching, multi-series/pinned subpanes, and moving a
   series between panes at runtime.
-- `crates/gpui-klinechart/examples/scales_and_custom_primitive.rs`: kernel
-  best-practice showcase for scale modes (`Linear`/`Logarithmic`/`Percentage`/
-  `IndexedTo100`), explicit scale base, axis invert, padding, hollow candles
-  with wick/border overrides, chrome visibility switches, custom
-  value/time formatters, pure scalar main series + prepend, per-point dynamic
-  series coloring, `ChartOptions`, programmatic zoom, host coordinate queries,
-  a custom interactive `Primitive`, and stateless `paint_chart_frame`.
+- `crates/gpui-klinechart/examples/scales_and_chart_style.rs`: scale modes
+  (`Linear`/`Logarithmic`/`Percentage`/`IndexedTo100`), explicit base, invert,
+  padding, hollow candles with wick/border overrides, chrome visibility &
+  `last_price_subtitle` countdown, `CrosshairMode`, custom value/time
+  formatters, `ChartOptions`, programmatic zoom, and host coordinate queries.
+- `crates/gpui-klinechart/examples/scalar_main_and_point_colors.rs`: pure
+  scalar main series (`try_set_main_series` / upsert / prepend),
+  `BarColorOverride`, per-point dynamic series coloring, `LineType::Step`, and
+  `set_main_series_visible`.
+- `crates/gpui-klinechart/examples/custom_primitive.rs`: canonical custom
+  interactive `Primitive` (`PivotZonePrimitive`: `scope`, `layer`,
+  `autoscale_info`/`autoscale_margins`, `paint_plot`, right-axis tag collision
+  avoidance, plot/axis `hit_test`, and theme adaptation).
+- `crates/gpui-klinechart/examples/stateless_frame_preview.rs`: read-only 2×2
+  watchlist thumbnail grid rendered with `ChartFrame` + `paint_chart_frame`
+  (Candlestick, Hollow Candles, Area, Baseline).
 - `crates/gpui-klinechart-indicators/examples/headless_indicators.rs`: zero-UI
   (`--no-default-features`) background-thread example running all 14 built-in
   indicators plus a custom incremental `Indicator` implementation.
+- `crates/gpui-klinechart-indicators/examples/chart_indicators_gallery.rs`:
+  interactive `IndicatorOverlayController` gallery (`--features chart`, zero
+  overlays dep) toggling all 14 built-in indicators with live ticks and theme
+  switching.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
   showcase combining indicators, all 7 overlay primitives, interactive shapes,
   trading lines, and dark/light theme switching.
@@ -48,25 +67,28 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
 - `crates/gpui-klinechart-overlays/examples/history_pagination.rs`: lazy
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
-- `crates/gpui-klinechart-overlays/examples/overlays_playground.rs`: interactive
-  playground exercising the 6 interactive/annotation overlay primitives, an
-  `Atr(14)` subpane via `IndicatorOverlayController`, all 11 `ShapeKind`
-  variants (including `HorizontalRay`, `VerticalLine`, and `TextCallout`),
-  reusable `ShapesInteractionHelper` 1/2/3-click drawing creation (`TrendLine`,
-  `Ray`, `Rect`, `ParallelChannel`, `FibRetracement`, `FibExtension`,
-  `PriceDateRange`), draggable order lines, `on_key_down` shortcuts (`Esc` /
-  `Delete`), and hit-testing callbacks.
-- `crates/gpui-klinechart-overlays/examples/pro_features_showcase.rs`: full
-  showcase of `main_series_visible`, `BarColorOverride`, `LineType::Step`,
-  `last_price_subtitle` countdown, `ExtremesPrimitive`, `BandFillPrimitive`,
-  `MarksPrimitive` sub-toggles/hover tooltips, `HorizontalLine` /
-  `PriceDateRange` ruler + axis tags, `PriceLineSpec.visible`, and
-  `TradingPrimitive` category toggles.
-- `crates/gpui-klinechart-overlays/examples/subsecond_ticks.rs`: end-to-end
-  sub-second (`500ms` / `100ms`) live tick stream with `SuperTrend`,
-  `Ichimoku` + `BandFillPrimitive` cloud, `Donchian`, `Cci`, `Obv`,
-  `VolumeProfilePrimitive` (VPVR / Sessions / Left / Right / POC tag), and
-  reusable `ShapesInteractionHelper` drawing toolbar with `Stay Drawing`.
+- `crates/gpui-klinechart-overlays/examples/drawing_tools.rs`: interactive
+  `ShapesPrimitive` + `ShapesInteractionHelper` workbench pre-seeding all 11
+  `ShapeKind` variants, `DrawingTool` toolbar (including `ExtendedLine`),
+  `Stay Drawing`, axis tags/highlights, `Esc`, and `Delete`.
+- `crates/gpui-klinechart-overlays/examples/trading_orders.rs`: interactive
+  `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
+  Cancel, `Esc` drag restore, executions, category toggles) and
+  `PriceLinePrimitive` (`PriceLineSpec.visible` + right-axis tag collision
+  avoidance).
+- `crates/gpui-klinechart-overlays/examples/annotations_and_bands.rs`:
+  `BackgroundBandsPrimitive`, `WatermarkPrimitive` anchor cycling,
+  `MarksPrimitive` (`BarMark`, `TimescaleMark`, hover tooltips, sub-toggles),
+  `ExtremesPrimitive` (slanted high/low leaders), and `BandFillPrimitive`
+  (`Boll` + `Ichimoku` Kumo cloud fills).
+- `crates/gpui-klinechart-overlays/examples/volume_profile.rs`: dedicated VPVR
+  example (`VolumeProfilePrimitive`: `VisibleRange`/`Range`/`Sessions`,
+  `Left`/`Right`, row count, VA%, POC line + axis tag, `Linear`/`Logarithmic`
+  + invert, live ticks, and `LegendPrimitive`).
+- `crates/gpui-klinechart-overlays/examples/subsecond_ticks.rs`: focused
+  sub-second (`500ms` / `100ms`) live tick stream with `100ms` tail upserts,
+  uniform `HH:MM:SS.mmm` ticks/crosshair labels, live ms countdown subtitle,
+  and `LegendPrimitive`.
 
 Keep documentation minimal and practical; do not add governance/process files
 or long design docs unless explicitly requested.

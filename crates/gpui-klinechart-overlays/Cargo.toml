@@ -48,16 +48,24 @@ name = "history_pagination"
 required-features = ["legend"]
 
 [[example]]
-name = "overlays_playground"
-required-features = ["background", "watermark", "price-line", "marks", "shapes", "trading"]
+name = "drawing_tools"
+required-features = ["shapes"]
 
 [[example]]
-name = "pro_features_showcase"
-required-features = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill"]
+name = "trading_orders"
+required-features = ["trading", "price-line"]
+
+[[example]]
+name = "annotations_and_bands"
+required-features = ["background", "watermark", "marks", "extremes", "band-fill"]
+
+[[example]]
+name = "volume_profile"
+required-features = ["volume-profile", "legend"]
 
 [[example]]
 name = "subsecond_ticks"
-required-features = ["legend", "shapes", "band-fill", "volume-profile"]
+required-features = ["legend"]
 
 [lints]
 workspace = true

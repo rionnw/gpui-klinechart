@@ -22,5 +22,12 @@ thiserror = { workspace = true }
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 
+[[example]]
+name = "headless_indicators"
+
+[[example]]
+name = "chart_indicators_gallery"
+required-features = ["chart"]
+
 [lints]
 workspace = true
