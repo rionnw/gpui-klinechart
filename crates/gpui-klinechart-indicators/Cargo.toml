@@ -1,0 +1,26 @@
+[package]
+name = "gpui-klinechart-indicators"
+description = "Pure incremental technical indicators and optional GPUI chart overlay controller for gpui-klinechart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["indicators", "technical-analysis", "kline", "ohlcv", "finance"]
+categories = ["algorithms", "finance"]
+
+[features]
+default = []
+chart = ["dep:gpui-klinechart", "dep:gpui-kit"]
+
+[dependencies]
+gpui-klinechart = { workspace = true, optional = true }
+gpui-klinechart-core = { workspace = true }
+gpui-kit = { workspace = true, optional = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

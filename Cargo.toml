@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/gpui-klinechart-core",
   "crates/gpui-klinechart",
+  "crates/gpui-klinechart-indicators",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ readme = "README.md"
 
 [workspace.dependencies]
 gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.1.0-alpha.1" }
+gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.1.0-alpha.1" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 thiserror = "2"
 
