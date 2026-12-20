@@ -106,8 +106,11 @@ pub(super) fn paint_crosshair(
         let text_w = f32::from(shaped.width) as f64;
         let badge_w = (text_w + 14.0).max(46.0);
         let badge_h = (time_h - 4.0).clamp(18.0, 22.0);
-        let badge_x =
-            (resolved.x - badge_w * 0.5).clamp(layout.plot_x, layout.plot_right - badge_w);
+        let Some(badge_x) =
+            crosshair_time_badge_x(resolved.x, badge_w, layout.plot_x, layout.plot_right)
+        else {
+            return;
+        };
         let badge_y = ctx.stack_bottom + (time_h - badge_h) * 0.5;
         let mut quad = fill(
             Bounds::new(
@@ -130,5 +133,39 @@ pub(super) fn paint_crosshair(
             window,
             cx,
         );
+    }
+}
+
+/// Computes the clamped left edge of the crosshair time badge, returning `None`
+/// when the plot area is narrower than the badge so `f64::clamp` can never
+/// panic on inverted bounds.
+fn crosshair_time_badge_x(
+    resolved_x: f64,
+    badge_w: f64,
+    plot_x: f64,
+    plot_right: f64,
+) -> Option<f64> {
+    let max_x = plot_right - badge_w;
+    if !resolved_x.is_finite() || !badge_w.is_finite() || max_x < plot_x {
+        return None;
+    }
+    Some((resolved_x - badge_w * 0.5).clamp(plot_x, max_x))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crosshair_time_badge_x;
+
+    #[test]
+    fn time_badge_x_skips_narrow_plot_instead_of_panicking() {
+        assert_eq!(crosshair_time_badge_x(100.0, 60.0, 0.0, 40.0), None);
+        assert_eq!(crosshair_time_badge_x(50.0, 60.0, 10.0, 70.0), Some(10.0));
+        assert_eq!(crosshair_time_badge_x(10.0, 60.0, 10.0, 210.0), Some(10.0));
+        assert_eq!(
+            crosshair_time_badge_x(210.0, 60.0, 10.0, 210.0),
+            Some(150.0)
+        );
+        assert_eq!(crosshair_time_badge_x(110.0, 60.0, 10.0, 210.0), Some(80.0));
+        assert_eq!(crosshair_time_badge_x(f64::NAN, 60.0, 0.0, 200.0), None);
     }
 }

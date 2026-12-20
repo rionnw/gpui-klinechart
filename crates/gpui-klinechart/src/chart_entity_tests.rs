@@ -5325,11 +5325,222 @@ fn scroll_delta_lines_calibration_clamps_high_line_heights() {
     assert_eq!(dx, 0.0);
     assert_eq!(dy, 40.0);
 
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, -2.0)), px(10.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, -32.0);
+
     let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, 100.0)), px(20.0));
     assert_eq!(dx, 0.0);
     assert_eq!(dy, 120.0);
 
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(-100.0, 1.0)), px(f32::NAN));
+    assert_eq!(dx, -120.0);
+    assert_eq!(dy, 18.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(
+        ScrollDelta::Lines(point(f32::NAN, f32::INFINITY)),
+        px(f32::INFINITY),
+    );
+    assert_eq!((dx, dy), (0.0, 0.0));
+
     let (dx, dy) =
         super::scroll_delta_pixels(ScrollDelta::Pixels(point(px(12.5), px(-7.5))), px(48.0));
     assert_eq!((dx, dy), (12.5, -7.5));
+
+    let (dx, dy) = super::scroll_delta_pixels(
+        ScrollDelta::Pixels(point(px(f32::NAN), px(f32::NEG_INFINITY))),
+        px(18.0),
+    );
+    assert_eq!((dx, dy), (0.0, 0.0));
+}
+
+#[gpui_kit::test]
+fn entity_blank_left_axis_gutter_ignores_pointer_and_scroll(cx: &mut TestAppContext) {
+    use crate::ValueScaleId;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    win.update(cx, |_, window, cx| {
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(1_000.0 + i as f64 * 10.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let sub = PaneId::named("sub");
+        let mut sub_series = ValueSeries::new();
+        let sub_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(50.0 + i as f64 * 0.5)))
+            .collect();
+        sub_series.try_replace_all(&sub_pts).unwrap();
+
+        chart.update(cx, |c, cx| {
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series(sub_series, sub.clone(), theme_line(1), cx)
+                .unwrap();
+            c.try_set_bar_spacing(10.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let main_rect = rects.iter().find(|(p, _)| p.is_main()).unwrap().1;
+        let sub_rect = rects.iter().find(|(p, _)| *p == sub).unwrap().1;
+        let left_w = f32::from(main_rect.origin.x) as f64;
+        assert!(left_w > 0.0);
+
+        let gutter_x = left_w * 0.5;
+        let gutter_y =
+            (f32::from(sub_rect.origin.y) + f32::from(sub_rect.size.height) * 0.5) as f64;
+        let before_vp = chart.read(cx).visible_logical_range().unwrap();
+
+        {
+            let mut state = chart.read(cx).state.borrow_mut();
+            assert!(state.point_in_left_axis_strip((gutter_x, gutter_y)));
+            assert_eq!(state.left_axis_pane_at((gutter_x, gutter_y)), None);
+            state.pointer.cursor_local = Some((gutter_x, gutter_y));
+            assert_eq!(state.cursor_style(), CursorStyle::Arrow);
+            assert!(!state.begin_pointer_press((gutter_x, gutter_y), 1, 0.0));
+            assert!(state.pointer.drag.is_none());
+            assert!(!state.begin_pointer_press((gutter_x, gutter_y), 2, 10.0));
+            assert!(!state.scroll_wheel(Some((gutter_x, gutter_y)), 40.0, 40.0));
+            assert!(!state.scroll_wheel(Some((gutter_x, gutter_y)), f64::NAN, 10.0));
+        }
+
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_vp);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_secondary_scale_auto_reset_and_base_api_symmetry(cx: &mut TestAppContext) {
+    use crate::ValueScaleId;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    win.update(cx, |_, window, cx| {
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(100.0 + i as f64 * 2.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(200.0 + i as f64 * 5.0)))
+            .collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+
+        let ovr = ValueScaleId::overlay("ovr");
+        chart.update(cx, |c, cx| {
+            assert_eq!(
+                c.try_set_pane_auto_scale_for(
+                    &PaneId::Main,
+                    &ValueScaleId::overlay("  "),
+                    true,
+                    cx
+                ),
+                Err(ChartError::InvalidScaleId)
+            );
+            assert_eq!(
+                c.try_reset_pane_scale_for(&PaneId::Main, &ValueScaleId::Left, cx),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ValueScaleId::Left,
+                })
+            );
+            assert_eq!(
+                c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, Some(250.0), cx),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ovr.clone(),
+                })
+            );
+
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series_on_scale(PaneId::Main, ovr.clone(), ovr_series, theme_line(1), cx)
+                .unwrap();
+
+            // Lock overlay range, then restore via try_set_pane_auto_scale_for(true).
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr, 0.0, 10_000.0, cx)
+                .unwrap();
+            let locked = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert_eq!((locked.min(), locked.max()), (0.0, 10_000.0));
+            c.try_set_pane_auto_scale_for(&PaneId::Main, &ovr, true, cx)
+                .unwrap();
+            let auto_restored = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert!(auto_restored.max() < 1_000.0);
+
+            // Lock again and restore via try_reset_pane_scale_for.
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr, -500.0, 5_000.0, cx)
+                .unwrap();
+            c.try_reset_pane_scale_for(&PaneId::Main, &ovr, cx).unwrap();
+            let reset = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert!((reset.min() - auto_restored.min()).abs() < 1e-6);
+            assert!((reset.max() - auto_restored.max()).abs() < 1e-6);
+
+            // Explicit base override and clear on both Left and Overlay Percentage scales.
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Percentage,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, Some(150.0), cx)
+                .unwrap();
+            assert_eq!(
+                c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                    .unwrap()
+                    .base(),
+                150.0
+            );
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, None, cx)
+                .unwrap();
+            assert_eq!(
+                c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                    .unwrap()
+                    .base(),
+                100.0
+            );
+
+            c.try_set_pane_scale_mode_for(&PaneId::Main, &ovr, ValueScaleMode::IndexedTo100, cx)
+                .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, Some(300.0), cx)
+                .unwrap();
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ovr).unwrap().base(), 300.0);
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, None, cx)
+                .unwrap();
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ovr).unwrap().base(), 200.0);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
 }

@@ -1242,6 +1242,66 @@ fn new_style_fields_and_keyboard_options_validate_and_clear() {
             value: 0.0
         })
     );
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(
+            dark.try_with_overrides(
+                &ChartStyleOverrides::default().with_pane_separator_thickness(bad)
+            ),
+            Err(StyleError::InvalidPositiveValue {
+                field: "pane_separator_thickness",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dark.try_with_overrides(&ChartStyleOverrides::default().with_crosshair_width(bad)),
+            Err(StyleError::InvalidPositiveValue {
+                field: "crosshair_width",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dark.try_with_overrides(
+                &ChartStyleOverrides::default().with_crosshair_label_corner_radius(bad)
+            ),
+            Err(StyleError::InvalidNonNegativeValue {
+                field: "crosshair_label_corner_radius",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dark.try_with_overrides(
+                &ChartStyleOverrides::default().with_last_price_line_width(bad)
+            ),
+            Err(StyleError::InvalidPositiveValue {
+                field: "last_price_line_width",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dark.try_with_overrides(&ChartStyleOverrides::default().with_grid_line_pattern(
+                LinePattern::Dashed {
+                    dash: bad,
+                    gap: 2.0
+                }
+            )),
+            Err(StyleError::InvalidPositiveValue {
+                field: "grid_line_dash",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dark.try_with_overrides(
+                &ChartStyleOverrides::default().with_last_price_line_pattern(LinePattern::Dashed {
+                    dash: 2.0,
+                    gap: bad
+                })
+            ),
+            Err(StyleError::InvalidPositiveValue {
+                field: "last_price_line_gap",
+                ..
+            })
+        ));
+    }
 
     // ChartOptions keyboard navigation validation.
     let opts = ChartOptions::default();

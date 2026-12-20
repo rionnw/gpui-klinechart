@@ -110,7 +110,9 @@ pub(super) fn paint_styled_line(
             } else {
                 width.max(hairline as f32)
             };
-            let mut builder = PathBuilder::stroke(px(stroke_w)).dash_array(&[px(dash), px(gap)]);
+            let min_seg = hairline.max(0.5) as f32;
+            let mut builder = PathBuilder::stroke(px(stroke_w))
+                .dash_array(&[px(dash.max(min_seg)), px(gap.max(min_seg))]);
             builder.move_to(point(px(start.0 as f32), px(start.1 as f32)));
             builder.line_to(point(px(end.0 as f32), px(end.1 as f32)));
             if let Ok(path) = builder.build() {

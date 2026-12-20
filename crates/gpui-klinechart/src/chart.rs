@@ -955,6 +955,25 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_auto_scale(pane, enabled))
     }
 
+    /// Enables or disables automatic scaling on `scale` of `pane`; enabling
+    /// immediately refits that scale to its active visible range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_auto_scale_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        auto_scale: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_auto_scale_for(pane, scale, auto_scale)
+        })
+    }
+
     /// Fits all auto-scaled panes to the visible view bars and repaints.
     ///
     /// Panes with manual scaling enabled are left unchanged so live ticks do
@@ -1024,6 +1043,23 @@ impl KLineChart {
         })
     }
 
+    /// Re-enables automatic fitting on `scale` of `pane` using that scale's
+    /// active padding fraction, fits it to visible view bars, and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], [`ChartError::ValueScale`], or
+    /// [`ChartError::Model`] when fitting fails.
+    pub fn try_reset_pane_scale_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_reset_pane_scale_for(pane, scale))
+    }
+
     /// Returns the active reference base value used by `Percentage` /
     /// `IndexedTo100` modes on `pane`.
     #[must_use]
@@ -1057,6 +1093,29 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_scale_base(pane, base))
+    }
+
+    /// Sets or clears the explicit reference base used by `Percentage` /
+    /// `IndexedTo100` modes on `scale` of `pane`.
+    ///
+    /// Pass `Some(base)` to lock a fixed reference value, or `None` to revert
+    /// to automatic anchoring on the first visible positive value on `scale`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`] for a
+    /// non-finite or non-positive base.
+    pub fn try_set_pane_scale_base_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        base: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_base_for(pane, scale, base)
+        })
     }
 
     /// Returns `true` when `pane`'s vertical axis is inverted (smaller values
@@ -2328,7 +2387,14 @@ impl KLineChart {
 /// overshoot zoom while leaving trackpad pixel deltas untouched.
 fn scroll_delta_pixels(delta: ScrollDelta, line_height: Pixels) -> (f64, f64) {
     match delta {
-        ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) as f64, f32::from(pixels.y) as f64),
+        ScrollDelta::Pixels(pixels) => {
+            let dx = f32::from(pixels.x) as f64;
+            let dy = f32::from(pixels.y) as f64;
+            (
+                if dx.is_finite() { dx } else { 0.0 },
+                if dy.is_finite() { dy } else { 0.0 },
+            )
+        }
         ScrollDelta::Lines(lines) => {
             let raw_line_h = f32::from(line_height) as f64;
             let line_px = if raw_line_h.is_finite() {

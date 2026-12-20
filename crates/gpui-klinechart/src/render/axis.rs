@@ -589,7 +589,9 @@ pub(super) fn paint_last_price(window: &mut Window, cx: &mut App, ctx: &RenderCo
             let Some(last_bar) = ctx.model.view_last_bar() else {
                 return;
             };
-            let color = if last_bar.close >= last_bar.open {
+            let color = if last_bar.close == last_bar.open {
+                ctx.style.flat_candle.unwrap_or(ctx.style.up_candle)
+            } else if last_bar.close > last_bar.open {
                 ctx.style.up_candle
             } else {
                 ctx.style.down_candle

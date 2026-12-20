@@ -127,6 +127,8 @@ impl ChartRuntime {
             || self.left_axis_pane_at(local).is_some()
         {
             CursorStyle::ResizeUpDown
+        } else if self.point_in_left_axis_strip(local) {
+            CursorStyle::Arrow
         } else if self.point_in_bounds(local) {
             CursorStyle::Crosshair
         } else {
@@ -1024,6 +1026,10 @@ impl ChartRuntime {
                 // Double-clicking a separator keeps pane sizes unchanged.
             } else if let Some(pane) = self.left_axis_pane_at(local) {
                 self.reset_pane_scale_for(pane, &ValueScaleId::Left);
+            } else if self.point_in_left_axis_strip(local) {
+                // Blank gutter beside panes without a Left scale ignores double-click.
+                self.pointer.drag = ActiveDrag::None;
+                return false;
             } else if let Some(pane) = self.axis_pane_at(local) {
                 self.reset_pane_scale(pane);
             } else {
@@ -1068,6 +1074,9 @@ impl ChartRuntime {
                     snapshot,
                 };
             }
+        } else if self.point_in_left_axis_strip(local) {
+            // Blank gutter beside panes without a Left scale must not start a plot pan.
+            return false;
         } else {
             let pane = self.pane_at_y(local.1).unwrap_or(self.main_pane_slot);
             let value_scroll = if self.pane_auto_scale(pane) || self.pane_is_zero_locked(pane) {
@@ -1206,7 +1215,7 @@ impl ChartRuntime {
         let Some(local) = local else {
             return false;
         };
-        if !self.point_in_bounds(local) {
+        if !self.point_in_bounds(local) || !dx.is_finite() || !dy.is_finite() {
             return false;
         }
         self.pointer.cursor_local = Some(local);
@@ -1230,6 +1239,8 @@ impl ChartRuntime {
                     changed = true;
                 }
             }
+        } else if self.point_in_left_axis_strip(local) {
+            return false;
         } else if let Some(pane) = self.axis_pane_at(local) {
             if dy.abs() > 0.1 {
                 let clamped = dy.clamp(
