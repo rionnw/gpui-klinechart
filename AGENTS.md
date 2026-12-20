@@ -56,8 +56,8 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   overlays dep) toggling all 14 built-in indicators with live ticks and theme
   switching.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
-  showcase combining indicators, all 7 overlay primitives, interactive shapes,
-  trading lines, and dark/light theme switching.
+  showcase combining indicators, 7 of the 10 overlay primitives, interactive
+  shapes, trading lines, and dark/light theme switching.
 - `crates/gpui-klinechart-overlays/examples/pane_legend.rs`: interactive
   multi-pane legend demo (`LegendPrimitive` / `LegendLayout`, live updates,
   crosshair tracking, series titles, scale modes, and pane reordering).
@@ -68,9 +68,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
 - `crates/gpui-klinechart-overlays/examples/drawing_tools.rs`: interactive
-  `ShapesPrimitive` + `ShapesInteractionHelper` workbench pre-seeding all 11
-  `ShapeKind` variants, `DrawingTool` toolbar (including `ExtendedLine`),
-  `Stay Drawing`, axis tags/highlights, `Esc`, and `Delete`.
+  `ShapesPrimitive` + `ShapesInteractionHelper` workbench pre-seeding 11 shapes
+  covering all 10 `ShapeKind` variants, `DrawingTool` toolbar (including
+  `ExtendedLine`), `Stay Drawing`, axis tags/highlights, `Esc`, and `Delete`.
 - `crates/gpui-klinechart-overlays/examples/trading_orders.rs`: interactive
   `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
   Cancel, `Esc` drag restore, executions, category toggles) and
@@ -118,17 +118,19 @@ Prefer reusing existing types and adding narrowly scoped data.
 Enforced by `scripts/check-boundaries.py` (both 4-crate Cargo dependency
 allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 
-- `gpui-klinechart-core`: no GPUI/UI dependency. The only allowed normal/build
-  dependency is `thiserror`.
-- `gpui-klinechart`: normal dependencies limited to `gpui-klinechart-core`,
+- `gpui-klinechart-core`: no GPUI/UI dependency. The only required normal/build
+  dependency is `thiserror`; optional default-off `serde` is allowed.
+- `gpui-klinechart`: required normal dependencies limited to `gpui-klinechart-core`,
   `gpui-kit` (never the `component` feature / `gpui-component`), and
-  `thiserror`.
+  `thiserror`; optional default-off `serde` is allowed.
 - `gpui-klinechart-indicators`: default normal/build dependencies limited to
-  `gpui-klinechart-core` and `thiserror` (zero GPUI dependency); optional
+  `gpui-klinechart-core` and `thiserror` (zero GPUI and zero `serde`); optional
   `chart` feature may additionally enable `gpui-klinechart` and `gpui-kit`.
-- `gpui-klinechart-overlays`: normal/build dependencies limited to
+- `gpui-klinechart-overlays`: required normal/build dependencies limited to
   `gpui-klinechart`, `gpui-kit`, and `thiserror` (no direct dependency on
-  `gpui-klinechart-core`; reuses `gpui_klinechart::core`).
+  `gpui-klinechart-core`; reuses `gpui_klinechart::core`); optional default-off
+  `serde` is allowed. Integration tests live under
+  `crates/gpui-klinechart-overlays/tests/`.
 - `gpui-kit` features must stay `default-features = false`; enable only the
   required engine feature (currently `gpui-pre`).
 - Never import `gpui_component`.
@@ -157,8 +159,9 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
   - `gpui-klinechart-indicators`: pure `Send` indicator formulas + optional
     `chart` adapter.
   - `gpui-klinechart-overlays`: official optional `Primitive` plugins built
-    solely on `gpui-klinechart`'s public API (backgrounds, watermarks, price
-    lines, marks, shapes, trading, future legends/profiles).
+    solely on `gpui-klinechart`'s public API (`background`, `watermark`,
+    `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`,
+    `band-fill`, `volume-profile`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
@@ -175,9 +178,9 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
      `candles/line/area/baseline/histogram.rs`, `axis.rs`, `crosshair.rs`,
      `time_axis.rs`, `overlay.rs`, `draw.rs`) — strictly read-only, paints
      already-resolved state without re-implementing interaction/magnet math.
-  4. **Layer 4 — GPUI component shell**: `chart.rs` — thin
+  4. **Layer 4 — GPUI component shell**: `chart.rs` and `prelude.rs` — thin
      `Entity<KLineChart>` wrapper bridging GPUI events, focus/modifiers,
-     `prepaint`/`paint`, and `cx.notify()`.
+     `prepaint`/`paint`, and `cx.notify()`, plus convenience re-exports.
 
 ## Data and update model
 
@@ -257,6 +260,7 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 cargo test --release -p gpui-klinechart-core --lib value_projection_hot_path_performance -- --ignored --nocapture
 cargo test --release -p gpui-klinechart-core --lib time_projection_hot_path_performance -- --ignored --nocapture
 cargo test --release -p gpui-klinechart-indicators --lib indicator_tail_and_rebuild_hot_path_performance -- --ignored --nocapture
+cargo test --release -p gpui-klinechart --lib entity_multi_pane_10k_bars_hover_and_hit_test_performance -- --ignored --nocapture
 ```
 
 ## Verification before finishing
@@ -265,6 +269,13 @@ cargo test --release -p gpui-klinechart-indicators --lib indicator_tail_and_rebu
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features
+cargo test -p gpui-klinechart-indicators --no-default-features
+cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
+RUSTDOCFLAGS="-D warnings" cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
+cargo test -p gpui-klinechart-overlays --no-default-features
+for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+  cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
+done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py

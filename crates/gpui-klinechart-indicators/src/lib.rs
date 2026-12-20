@@ -12,6 +12,7 @@
 //!   for borrow-safe two-phase syncing into `gpui-klinechart`.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod atr;
 mod boll;

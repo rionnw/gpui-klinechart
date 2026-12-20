@@ -26,12 +26,13 @@
 //!
 //! # Stability
 //!
-//! The crate is under active development (`0.1.0-alpha`); public APIs are not
+//! The crate is under active development (`0.2.0`); public APIs are not
 //! stable before `1.0.0`.
 
 // Deny unsafe operations inside `unsafe fn` across the crate; new `unsafe`
 // blocks require review.
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bar;
 mod bar_store;

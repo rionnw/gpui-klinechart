@@ -1,3 +1,5 @@
+//! Entity integration tests for extremes, band-fill, volume-profile, and combined overlays.
+
 #[cfg(all(
     feature = "extremes",
     feature = "band-fill",

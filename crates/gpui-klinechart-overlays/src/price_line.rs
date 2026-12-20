@@ -21,6 +21,22 @@ const PRICE_LINE_HIT_PREFIX: &str = "price_line:";
 const LINE_HIT_TOLERANCE: f64 = 5.0;
 
 /// Visual and behavioral specification for a horizontal price line.
+///
+/// # Examples
+///
+/// ```
+/// use gpui_klinechart::Color;
+/// use gpui_klinechart_overlays::PriceLineSpec;
+///
+/// let spec = PriceLineSpec::new(102.5)
+///     .with_color(Color::from_rgb_hex(0x26a69a))
+///     .with_label("Target")
+///     .with_visible(true);
+///
+/// assert_eq!(spec.price, 102.5);
+/// assert_eq!(spec.label.as_deref(), Some("Target"));
+/// assert!(spec.visible);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PriceLineSpec {

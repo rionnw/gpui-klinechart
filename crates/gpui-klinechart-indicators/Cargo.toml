@@ -3,11 +3,16 @@ name = "gpui-klinechart-indicators"
 description = "Pure incremental technical indicators and optional GPUI chart overlay controller for gpui-klinechart"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
 keywords = ["indicators", "technical-analysis", "kline", "ohlcv", "finance"]
 categories = ["algorithms", "finance"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

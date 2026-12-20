@@ -2,12 +2,17 @@
 name = "gpui-klinechart-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Framework-agnostic K-line engine for gpui-klinechart (zero GPUI dependency)"
 repository.workspace = true
 readme.workspace = true
 keywords = ["kline", "candlestick", "ohlcv", "chart", "finance"]
 categories = ["finance", "data-structures"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

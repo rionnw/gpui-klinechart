@@ -1,3 +1,5 @@
+//! Entity integration tests for background bands, watermark, price-line, and marks overlays.
+
 #[cfg(all(
     feature = "background",
     feature = "watermark",

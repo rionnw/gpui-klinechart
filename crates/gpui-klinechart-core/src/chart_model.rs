@@ -530,19 +530,6 @@ impl ChartModel {
         Ok(())
     }
 
-    /// Atomically replaces stored bars and fits `scale` to the visible range of
-    /// the proposed data.
-    ///
-    /// Validation and range calculation happen before any mutation; bars are
-    /// validated once. `plot_rect` is the main plot `(left, width)` in the same
-    /// coordinate space as [`TimeScale::projection`]; `None` fits all view bars.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChartModelError::BarStorage`] for invalid/unordered bars,
-    /// [`ChartModelError::InvalidPadding`] for invalid padding, or autoscale
-    /// errors from [`ChartModel::try_autoscale_value_scale_range`]. On error
-    /// the existing store, `scale`, time scale, and view cache are preserved.
     fn prepare_replacement_time_scale(
         &self,
         new_view_len: usize,
@@ -578,6 +565,24 @@ impl ChartModel {
         (next_time_scale, visible)
     }
 
+    /// Atomically replaces all stored bars, switches out of pure scalar main
+    /// mode, and fits `scale` to the visible range of the proposed data.
+    ///
+    /// Validation, time-scale preparation, and range calculation happen before
+    /// any mutation; bars are validated once. `plot_rect` is the main plot
+    /// `(left, width)` in the same coordinate space as
+    /// [`TimeScale::projection`]; `None` fits all view bars. When the
+    /// resulting view is empty (for example `bars = &[]`), `*scale` is left
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartModelError::InvalidPadding`] for negative or non-finite
+    /// padding, [`ChartModelError::BarStorage`] if `bars` fails validation or
+    /// ordering, [`ChartModelError::EmptyStore`] when visible bounds are not
+    /// finite, or [`ChartModelError::ValueScale`] when the resulting range is
+    /// rejected by the active scale mode. On error the previous store, main
+    /// series, `scale`, time scale, and view cache are preserved.
     pub fn try_replace_bars_and_autoscale(
         &mut self,
         bars: &[Bar],

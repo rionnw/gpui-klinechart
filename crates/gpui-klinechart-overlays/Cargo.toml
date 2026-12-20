@@ -9,6 +9,10 @@ keywords = ["gpui", "kline", "chart", "overlays", "trading"]
 categories = ["gui", "visualization", "finance"]
 description = "Official Primitive overlays for gpui-klinechart (background bands, watermark, legend, price lines, marks, shapes, trading, extremes, band fill, volume profile)"
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill", "volume-profile"]
 background = []

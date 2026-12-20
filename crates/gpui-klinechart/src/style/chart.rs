@@ -521,6 +521,24 @@ impl ChartStyle {
 /// Overrides are validated after merging via [`ChartStyleOverrides::try_apply`].
 /// Formatter callbacks use `Arc<dyn Fn + Send + Sync>`, so
 /// `ChartStyleOverrides` is `Clone + Send + Sync`.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use gpui_klinechart::prelude::*;
+///
+/// let overrides = ChartStyleOverrides::default()
+///     .with_hollow_up_candles(true)
+///     .with_show_grid(false)
+///     .with_time_zone_offset_seconds(8 * 3_600)
+///     .with_value_formatter(Some(Arc::new(|value| format!("{value:.2}"))));
+///
+/// let style = overrides.try_apply(&ChartStyle::dark()).expect("valid style");
+/// assert!(style.hollow_up_candles);
+/// assert!(!style.show_horizontal_grid);
+/// assert_eq!(style.time_zone_offset_seconds, 28_800);
+/// ```
 #[derive(Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]

@@ -9,6 +9,10 @@ readme.workspace = true
 keywords = ["gpui", "kline", "candlestick", "chart", "finance"]
 categories = ["gui", "visualization", "finance"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 

@@ -61,6 +61,21 @@ impl CrosshairMode {
 /// Lightweight Charts v5.3.0 semantics. Layout constants and styling remain
 /// owned by the renderer/style contract; this groups tunable interaction and
 /// viewport rules without reading host globals.
+///
+/// # Examples
+///
+/// ```
+/// use gpui_klinechart::prelude::*;
+///
+/// let options = ChartOptions::default()
+///     .with_crosshair_mode(CrosshairMode::Magnet)
+///     .with_fix_right_edge(true)
+///     .with_default_bar_spacing(8.0);
+///
+/// assert_eq!(options.crosshair_mode, CrosshairMode::Magnet);
+/// assert!(options.fix_right_edge);
+/// assert_eq!(options.default_bar_spacing, 8.0);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]

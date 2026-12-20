@@ -6,11 +6,16 @@
 //! platform-agnostic and relies on GPUI for windowing and GPU rendering on each
 //! supported desktop platform, so consumers use the same Rust code everywhere.
 //!
-//! # Planned public surface
+//! # Public API Overview
 //!
-//! - K-line chart widget backed by the pure core model
-//! - Public `ChartStyle` / `ChartStyleOverrides` and built-in dark/light themes
-//! - Multi-pane `ValueSeries`, theme-bound `SeriesAppearance`, and extensible `Primitive` overlays
+//! - **Chart widget & prelude**: [`KLineChart`] and [`prelude`] (`gpui_klinechart::prelude::*`)
+//! - **Core model re-export**: [`core`] (`Bar`, `BarStore`, `ChartModel`, `ValueSeries`, scales)
+//! - **Styling & formatters**: [`ChartStyle`], [`ChartStyleOverrides`], [`LineStyle`],
+//!   [`SeriesAppearance`], and `Arc`-shared `Send + Sync` [`TimeFormatter`] / [`ValueFormatter`]
+//! - **Options & interaction**: [`ChartOptions`], [`CrosshairMode`], [`callbacks`], [`PaneId`], [`SeriesId`]
+//! - **Extensions & stateless rendering**: [`Primitive`] v2 traits/contexts, [`ChartFrame`],
+//!   [`paint_chart`], and [`paint_chart_frame`]
+//! - **Serialization**: optional default-off `serde` feature (enables `gpui-klinechart-core/serde`)
 //!
 //! # Invariants
 //!
@@ -28,6 +33,7 @@
 // Deny unsafe operations inside `unsafe fn` across the crate; new `unsafe`
 // blocks require review.
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 // Re-export the pure engine as `gpui_klinechart::core` so downstream crates can
 // use model types without adding a separate dependency. This re-export does not

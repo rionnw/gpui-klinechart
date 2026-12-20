@@ -17,6 +17,7 @@
 //! data and style structs (enabling `gpui-klinechart/serde`).
 
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod color;
 mod error;

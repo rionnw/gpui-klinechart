@@ -1,3 +1,5 @@
+//! Entity integration tests for `ShapesPrimitive` and `TradingPrimitive`.
+
 #[cfg(all(feature = "shapes", feature = "trading"))]
 mod m3b_entity_tests {
     use std::cell::RefCell;

@@ -32,13 +32,17 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets --all-features
       - name: Zero-UI Indicators
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: |
           cargo test -p gpui-klinechart-indicators --no-default-features
           cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
+          cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
       - name: Overlay Feature Matrix
+        shell: bash
         run: |
-          cargo check -p gpui-klinechart-overlays --no-default-features
-          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile; do
+          cargo test -p gpui-klinechart-overlays --no-default-features
+          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
             cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
           done
       - name: Doc tests

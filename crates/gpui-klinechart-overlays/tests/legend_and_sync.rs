@@ -1,3 +1,5 @@
+//! Entity integration tests for `LegendPrimitive` and multi-chart sync behavior.
+
 #![cfg(feature = "legend")]
 
 mod legend_entity_tests {

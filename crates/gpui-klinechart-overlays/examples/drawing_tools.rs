@@ -52,7 +52,8 @@ impl DrawingToolsView {
 
         let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
         let status = Rc::new(RefCell::new(
-            "All 11 ShapeKinds seeded · Select tool or draw · Esc cancels · Del deletes".to_owned(),
+            "All 10 ShapeKinds (11 shapes) seeded · Select tool or draw · Esc cancels · Del deletes"
+                .to_owned(),
         ));
 
         let chart = cx.new(|_| KLineChart::new());
@@ -190,7 +191,7 @@ impl DrawingToolsView {
             .borrow_mut()
             .set_tool(DrawingTool::Select, &mut s);
         drop(s);
-        *self.status.borrow_mut() = "Restored all 11 pre-seeded ShapeKinds".to_owned();
+        *self.status.borrow_mut() = "Restored all 11 pre-seeded shapes (10 ShapeKinds)".to_owned();
         self.invalidate(cx);
     }
 

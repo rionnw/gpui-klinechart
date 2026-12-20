@@ -518,6 +518,23 @@ impl ShapeKind {
 }
 
 /// Complete shape record stored in [`ShapesPrimitive`].
+///
+/// # Examples
+///
+/// ```
+/// use gpui_klinechart::Color;
+/// use gpui_klinechart_overlays::{ShapeEntity, ShapeKind, ShapeStyle};
+///
+/// let shape = ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 })
+///     .with_style(
+///         ShapeStyle::default()
+///             .with_color(Color::from_rgb_hex(0x58a6ff))
+///             .with_label("Support"),
+///     );
+///
+/// assert!(shape.visible);
+/// assert_eq!(shape.style.label.as_deref(), Some("Support"));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeEntity {
