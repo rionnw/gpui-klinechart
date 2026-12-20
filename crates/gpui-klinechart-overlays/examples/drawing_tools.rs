@@ -4,13 +4,16 @@
 //! Pre-seeds and supports interactive placement/editing of all shape kinds:
 //! - `TrendLine`, `Ray` (`extend_right`), `ExtendedLine` (via tool),
 //!   `HorizontalRay`, `HorizontalLine`, `VerticalLine`, `Rect`,
-//!   `ParallelChannel`, `FibRetracement`, `FibExtension`, `TextCallout`, and
-//!   `PriceDateRange` ruler.
-//! - Toolbar toggles for `Stay Drawing`, right/bottom `Axis Tags`, live
+//!   `ParallelChannel`, `FibRetracement`, `FibExtension`, `TextCallout`,
+//!   `PriceDateRange` ruler, `RiskReward` (long/short position), `Arrow`, and
+//!   `Polyline`.
+//! - Toolbar toggles for `Stay Drawing`, `Magnet` (OHLC snap), `Undo`/`Redo`,
+//!   custom `ShapeStyle` + handle styling, right/bottom `Axis Tags`, live
 //!   `Axis Tint` highlights while dragging/placing, `Clear All`, and
 //!   dark/light atomic theme switching.
 //! - Keyboard shortcuts: `Esc` cancels placement/drag or deselects;
-//!   `Delete`/`Backspace` removes the selected shape.
+//!   `Enter` commits a `Polyline`; `Cmd/Ctrl+Z` undoes; `Cmd/Ctrl+Shift+Z` or
+//!   `Ctrl+Y` redoes; `Delete`/`Backspace` removes the selected shape.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example drawing_tools`
@@ -19,11 +22,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::*;
-use gpui_klinechart::core::Bar;
+use gpui_klinechart::core::{Bar, BarStore};
 use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
 use gpui_klinechart_overlays::{
-    DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapesInteractionHelper,
-    ShapesPrimitive,
+    DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
+    ShapesInteractionHelper, ShapesPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -37,6 +40,7 @@ struct DrawingToolsView {
     status: Rc<RefCell<String>>,
     show_axis_tags: bool,
     show_axis_tint: bool,
+    custom_style: bool,
     dark: bool,
 }
 
@@ -44,6 +48,9 @@ impl DrawingToolsView {
     fn new(cx: &mut Context<Self>) -> Self {
         let mut rng = 0xd4a7_1001_cafe_babe_u64;
         let bars = build_bars(&mut rng, 150);
+        let mut bar_store = BarStore::new();
+        bar_store.try_replace_all(&bars).expect("valid bar store");
+        let bar_store = Rc::new(bar_store);
 
         let shapes = Rc::new(RefCell::new(
             ShapesPrimitive::try_new(PaneId::Main).expect("valid main pane"),
@@ -52,7 +59,7 @@ impl DrawingToolsView {
 
         let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
         let status = Rc::new(RefCell::new(
-            "All 10 ShapeKinds (11 shapes) seeded · Select tool or draw · Esc cancels · Del deletes"
+            "All 13 ShapeKinds (14 shapes) seeded · Undo/Redo (Cmd/Ctrl+Z) · Magnet OHLC · Esc/Del"
                 .to_owned(),
         ));
 
@@ -62,6 +69,7 @@ impl DrawingToolsView {
         let s_ptr = shapes.clone();
         let h_ptr = helper.clone();
         let st_ptr = status.clone();
+        let bs_ptr = bar_store.clone();
         let s_key = shapes.clone();
         let h_key = helper.clone();
         let st_key = status.clone();
@@ -79,14 +87,21 @@ impl DrawingToolsView {
                 };
                 let action = {
                     let mut s = s_ptr.borrow_mut();
-                    h_ptr.borrow_mut().handle_pointer_event(ev, &mut s)
+                    h_ptr
+                        .borrow_mut()
+                        .handle_pointer_event_with_store(ev, &mut s, &bs_ptr)
                 };
                 let h = h_ptr.borrow();
                 if h.is_placing() {
-                    *st_ptr.borrow_mut() = format!(
-                        "Placing {:?}: click next anchor (Shift constrains, Esc cancels)",
-                        h.tool()
-                    );
+                    *st_ptr.borrow_mut() = if h.tool() == DrawingTool::Polyline {
+                        "Placing Polyline: click vertices, double-click or Enter commits, Esc cancels"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Placing {:?}: click next anchor (Shift constrains, Esc cancels)",
+                            h.tool()
+                        )
+                    };
                 } else if action == PointerAction::Consume
                     && was_placing
                     && ev.kind == PointerEventKind::ContextMenu
@@ -94,7 +109,7 @@ impl DrawingToolsView {
                     *st_ptr.borrow_mut() = "Cancelled placement".to_owned();
                 } else if action == PointerAction::Consume
                     && (was_placing || prev_tool != DrawingTool::Select)
-                    && ev.kind == PointerEventKind::Down
+                    && matches!(ev.kind, PointerEventKind::Down | PointerEventKind::DoubleClick)
                 {
                     *st_ptr.borrow_mut() = if h.tool() == DrawingTool::Select {
                         format!("Placed {prev_tool:?} · returned to Select")
@@ -116,9 +131,21 @@ impl DrawingToolsView {
                     h_key.borrow_mut().handle_key_down(ev, &mut s)
                 };
                 if handled {
-                    *st_key.borrow_mut() = match ev.keystroke.key.as_str() {
-                        "escape" => "Cancelled / deselected via Esc".to_owned(),
-                        _ => "Deleted selected shape".to_owned(),
+                    let mods = ev.keystroke.modifiers;
+                    let key = ev.keystroke.key.as_str();
+                    *st_key.borrow_mut() = if (mods.platform || mods.control)
+                        && ((mods.shift && key.eq_ignore_ascii_case("z"))
+                            || key.eq_ignore_ascii_case("y"))
+                    {
+                        "Redid shape command".to_owned()
+                    } else if (mods.platform || mods.control) && key.eq_ignore_ascii_case("z") {
+                        "Undid shape command".to_owned()
+                    } else {
+                        match key {
+                            "escape" => "Cancelled / deselected via Esc".to_owned(),
+                            "enter" => "Committed Polyline via Enter".to_owned(),
+                            _ => "Deleted selected shape".to_owned(),
+                        }
                     };
                 }
                 handled
@@ -133,6 +160,7 @@ impl DrawingToolsView {
             status,
             show_axis_tags: true,
             show_axis_tint: true,
+            custom_style: false,
             dark: true,
         }
     }
@@ -157,9 +185,86 @@ impl DrawingToolsView {
             DrawingTool::FibExtension => {
                 "FibExtension (3-click): impulse start -> impulse end -> retracement".to_owned()
             }
+            DrawingTool::LongPosition | DrawingTool::ShortPosition => {
+                format!(
+                    "{tool:?} (2-click): entry -> right timestamp & take-profit (1:2 default SL)"
+                )
+            }
+            DrawingTool::Polyline => {
+                "Polyline: click vertices, double-click or Enter commits, Esc cancels".to_owned()
+            }
             other => format!("{other:?} tool active (Shift constrains, Esc cancels)"),
         };
         self.invalidate(cx);
+    }
+
+    fn toggle_magnet(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let next = {
+            let mut h = self.helper.borrow_mut();
+            let next = !h.is_magnet_enabled();
+            h.set_magnet_enabled(next);
+            next
+        };
+        *self.status.borrow_mut() = format!("OHLC Magnet: {}", if next { "ON" } else { "OFF" });
+        cx.notify();
+    }
+
+    fn toggle_custom_style(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.custom_style = !self.custom_style;
+        let style = if self.custom_style {
+            ShapeStyle::default()
+                .with_color(Color::from_rgb_hex(0x38bdf8))
+                .with_width(2.0)
+                .with_label_font_size(12.5)
+                .with_label_color(Color::from_rgb_hex(0xf8fafc))
+                .with_fill_alpha(72)
+        } else {
+            ShapeStyle::default()
+        };
+        self.helper
+            .borrow_mut()
+            .try_set_default_style(style)
+            .expect("valid shape style");
+        {
+            let mut s = self.shapes.borrow_mut();
+            if self.custom_style {
+                s.try_set_handle_radius(6.0).expect("valid handle radius");
+                s.set_handle_colors(
+                    Some(Color::from_rgb_hex(0x0f172a)),
+                    Some(Color::from_rgb_hex(0xf59e0b)),
+                );
+            } else {
+                s.try_set_handle_radius(4.5).expect("valid handle radius");
+                s.set_handle_colors(None, None);
+            }
+        }
+        *self.status.borrow_mut() = format!(
+            "Custom Style/Handles: {}",
+            if self.custom_style { "ON" } else { "OFF" }
+        );
+        self.invalidate(cx);
+    }
+
+    fn undo_cmd(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let did = {
+            let mut s = self.shapes.borrow_mut();
+            self.helper.borrow_mut().undo(&mut s)
+        };
+        if did {
+            *self.status.borrow_mut() = "Undid shape command".to_owned();
+            self.invalidate(cx);
+        }
+    }
+
+    fn redo_cmd(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let did = {
+            let mut s = self.shapes.borrow_mut();
+            self.helper.borrow_mut().redo(&mut s)
+        };
+        if did {
+            *self.status.borrow_mut() = "Redid shape command".to_owned();
+            self.invalidate(cx);
+        }
     }
 
     fn toggle_stay_drawing(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -176,9 +281,10 @@ impl DrawingToolsView {
     fn clear_all(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut s = self.shapes.borrow_mut();
         s.clear();
-        self.helper
-            .borrow_mut()
-            .set_tool(DrawingTool::Select, &mut s);
+        let mut h = self.helper.borrow_mut();
+        h.clear_history();
+        h.set_tool(DrawingTool::Select, &mut s);
+        drop(h);
         drop(s);
         *self.status.borrow_mut() = "Cleared all shapes".to_owned();
         self.invalidate(cx);
@@ -187,11 +293,12 @@ impl DrawingToolsView {
     fn reseed_demo(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut s = self.shapes.borrow_mut();
         seed_all_shapes(&mut s, &self.bars);
-        self.helper
-            .borrow_mut()
-            .set_tool(DrawingTool::Select, &mut s);
+        let mut h = self.helper.borrow_mut();
+        h.clear_history();
+        h.set_tool(DrawingTool::Select, &mut s);
+        drop(h);
         drop(s);
-        *self.status.borrow_mut() = "Restored all 11 pre-seeded shapes (10 ShapeKinds)".to_owned();
+        *self.status.borrow_mut() = "Restored all 14 pre-seeded shapes (13 ShapeKinds)".to_owned();
         self.invalidate(cx);
     }
 
@@ -219,9 +326,15 @@ impl Render for DrawingToolsView {
         let accent = rgba(style.line_style(0).color.with_alpha(52).to_rgba_u32());
         let accent_border = rgba(style.line_style(0).color.to_rgba_u32());
 
-        let (active_tool, stay_drawing) = {
+        let (active_tool, stay_drawing, magnet_on, can_undo, can_redo) = {
             let h = self.helper.borrow();
-            (h.tool(), h.stay_in_drawing_mode())
+            (
+                h.tool(),
+                h.stay_in_drawing_mode(),
+                h.is_magnet_enabled(),
+                h.can_undo(),
+                h.can_redo(),
+            )
         };
         let shape_count = self.shapes.borrow().len();
         let status_text = self.status.borrow().clone();
@@ -253,6 +366,10 @@ impl Render for DrawingToolsView {
             ("t-fib-r", "FibRet", DrawingTool::FibRetracement),
             ("t-fib-e", "FibExt", DrawingTool::FibExtension),
             ("t-rng", "Range", DrawingTool::PriceDateRange),
+            ("t-long", "Long R:R", DrawingTool::LongPosition),
+            ("t-short", "Short R:R", DrawingTool::ShortPosition),
+            ("t-arrow", "Arrow", DrawingTool::Arrow),
+            ("t-poly", "Polyline", DrawingTool::Polyline),
         ];
 
         let mut tool_row = div().flex().flex_wrap().items_center().gap(px(5.0));
@@ -305,6 +422,22 @@ impl Render for DrawingToolsView {
                                     .child(btn("stay", "Stay Drawing", stay_drawing).on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(Self::toggle_stay_drawing),
+                                    ))
+                                    .child(btn("magnet", "Magnet", magnet_on).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_magnet),
+                                    ))
+                                    .child(btn("undo", "Undo", can_undo).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::undo_cmd),
+                                    ))
+                                    .child(btn("redo", "Redo", can_redo).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::redo_cmd),
+                                    ))
+                                    .child(btn("style", "Style", self.custom_style).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_custom_style),
                                     ))
                                     .child(
                                         btn("tags", "Axis Tags", self.show_axis_tags)
@@ -448,6 +581,33 @@ fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
         ShapeAnchor::new(bars[138].timestamp, bars[138].high),
     )))
     .expect("price date range");
+    // 12. RiskReward (long position)
+    let entry_p = bars[62].close;
+    s.try_add(ShapeEntity::new(ShapeKind::long_position(
+        ShapeAnchor::new(bars[62].timestamp, entry_p),
+        ShapeAnchor::new(bars[62].timestamp, entry_p - 1.8),
+        ShapeAnchor::new(bars[76].timestamp, entry_p + 3.6),
+    )))
+    .expect("long position");
+    // 13. Arrow
+    let mut arrow = ShapeEntity::new(ShapeKind::arrow(
+        ShapeAnchor::new(bars[40].timestamp, bars[40].high + 2.2),
+        ShapeAnchor::new(bars[52].timestamp, bars[52].high + 0.3),
+    ));
+    arrow.style = ShapeStyle::default()
+        .with_color(Color::from_rgb_hex(0xf43f5e))
+        .with_label("Push")
+        .with_label_font_size(10.5);
+    s.try_add(arrow).expect("arrow");
+    // 14. Polyline
+    let mut poly = ShapeEntity::new(ShapeKind::polyline(vec![
+        ShapeAnchor::new(bars[6].timestamp, bars[6].low),
+        ShapeAnchor::new(bars[12].timestamp, bars[12].high),
+        ShapeAnchor::new(bars[18].timestamp, bars[18].low),
+        ShapeAnchor::new(bars[24].timestamp, bars[24].high),
+    ]));
+    poly.style = ShapeStyle::default().with_color(Color::from_rgb_hex(0x10b981));
+    s.try_add(poly).expect("polyline");
 
     s.set_selected(Some(trend));
 }

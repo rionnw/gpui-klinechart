@@ -4,10 +4,10 @@
 //! Each overlay group is gated behind a default-enabled Cargo feature:
 //! - `background`: `BackgroundBandsPrimitive`
 //! - `watermark`: `WatermarkPrimitive`
-//! - `legend`: `LegendPrimitive` & `LegendLayout`
+//! - `legend`: `LegendPrimitive`, `LegendLayout`, `LegendAnchor`, `LegendStyle`, & `LegendHit`
 //! - `price-line`: `PriceLinePrimitive`
 //! - `marks`: `MarksPrimitive`
-//! - `shapes`: `ShapesPrimitive`, `ShapesInteractionHelper`, & `DrawingTool`
+//! - `shapes`: `ShapesPrimitive`, `ShapesInteractionHelper`, `DrawingTool`, & `snap_anchor_to_store`
 //! - `trading`: `TradingPrimitive`
 //! - `extremes`: `ExtremesPrimitive`
 //! - `band-fill`: `BandFillPrimitive` & `BandFillSpec`
@@ -54,7 +54,7 @@ pub use band_fill::{BandFillPrimitive, BandFillSpec};
 #[cfg(feature = "extremes")]
 pub use extremes::ExtremesPrimitive;
 #[cfg(feature = "legend")]
-pub use legend::{LegendLayout, LegendPrimitive};
+pub use legend::{LegendAnchor, LegendHit, LegendLayout, LegendPrimitive, LegendStyle};
 #[cfg(feature = "marks")]
 pub use marks::{BarMark, MarkHit, MarkPosition, MarkShape, MarksPrimitive, TimescaleMark};
 #[cfg(feature = "price-line")]
@@ -62,7 +62,7 @@ pub use price_line::{PriceLineHit, PriceLinePrimitive, PriceLineSpec};
 #[cfg(feature = "shapes")]
 pub use shapes::{
     DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
-    ShapesInteractionHelper, ShapesPrimitive,
+    ShapesInteractionHelper, ShapesPrimitive, snap_anchor_to_store,
 };
 #[cfg(feature = "trading")]
 pub use trading::{

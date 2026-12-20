@@ -7,7 +7,10 @@ use super::controller::{
     DrawingTool, ShapesInteractionHelper, apply_body_shift, apply_handle_drag,
     parallel_channel_offset,
 };
-use super::paint::{callout_box_dimensions, format_elapsed_duration, resolve_horizontal_pill_pair};
+use super::paint::{
+    callout_box_dimensions, format_elapsed_duration, format_risk_reward_badge,
+    resolve_horizontal_pill_pair,
+};
 use super::{
     DEFAULT_AXIS_HIGHLIGHT_ALPHA, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapesPrimitive,
 };
@@ -411,4 +414,82 @@ fn shapes_interaction_helper_style_validation_and_cancel_active() {
     assert!(helper.cancel_active(&mut shapes));
     assert_eq!(helper.tool(), DrawingTool::Select);
     assert!(!helper.cancel_active(&mut shapes));
+}
+
+#[test]
+fn risk_reward_arrow_and_polyline_badge_drag_and_shift() {
+    // Long 1:2 R:R.
+    assert_eq!(
+        format_risk_reward_badge(100.0, 95.0, 110.0, true),
+        "R:R 2.00 · T +10.00% · S 5.00%"
+    );
+    // Short 1:2 R:R.
+    assert_eq!(
+        format_risk_reward_badge(100.0, 105.0, 90.0, false),
+        "R:R 2.00 · T +10.00% · S 5.00%"
+    );
+    // Zero risk produces no NaN or Inf.
+    let zero_risk = format_risk_reward_badge(100.0, 100.0, 110.0, true);
+    assert!(zero_risk.contains("R:R —"));
+    assert!(!zero_risk.contains("NaN") && !zero_risk.contains("inf"));
+    // Zero entry price omits percentage division cleanly.
+    assert_eq!(format_risk_reward_badge(0.0, -5.0, 10.0, true), "R:R 2.00");
+
+    // RiskReward handles 0/1/2 and body shift.
+    let mut rr = ShapeKind::long_position(
+        ShapeAnchor::new(100, 100.0),
+        ShapeAnchor::new(100, 95.0),
+        ShapeAnchor::new(200, 110.0),
+    );
+    assert_eq!(rr.price_bounds(), Some((95.0, 110.0)));
+    assert_eq!(rr.time_bounds(), Some((100, 200)));
+    apply_handle_drag(&mut rr, 1, 110, 94.0, false);
+    apply_handle_drag(&mut rr, 2, 220, 112.0, false);
+    apply_body_shift(&mut rr, 10, 5.0);
+    let ShapeKind::RiskReward {
+        entry,
+        stop_loss,
+        take_profit,
+        ..
+    } = rr
+    else {
+        panic!("expected RiskReward");
+    };
+    assert_eq!(entry, ShapeAnchor::new(110, 105.0));
+    assert_eq!(stop_loss, ShapeAnchor::new(120, 99.0));
+    assert_eq!(take_profit, ShapeAnchor::new(230, 117.0));
+
+    // Arrow handles 0/1 and body shift.
+    let mut arrow = ShapeKind::arrow(ShapeAnchor::new(10, 20.0), ShapeAnchor::new(30, 40.0));
+    apply_handle_drag(&mut arrow, 0, 15, 25.0, false);
+    apply_handle_drag(&mut arrow, 1, 35, 45.0, false);
+    apply_body_shift(&mut arrow, 5, -5.0);
+    let ShapeKind::Arrow { start, end, .. } = arrow else {
+        panic!("expected Arrow");
+    };
+    assert_eq!(start, ShapeAnchor::new(20, 20.0));
+    assert_eq!(end, ShapeAnchor::new(40, 40.0));
+
+    // Polyline handle drag and body shift.
+    let mut poly = ShapeKind::polyline(vec![
+        ShapeAnchor::new(0, 10.0),
+        ShapeAnchor::new(10, 20.0),
+        ShapeAnchor::new(20, 15.0),
+    ]);
+    assert_eq!(poly.price_bounds(), Some((10.0, 20.0)));
+    assert_eq!(poly.time_bounds(), Some((0, 20)));
+    apply_handle_drag(&mut poly, 1, 12, 25.0, false);
+    apply_body_shift(&mut poly, 100, 1.0);
+    let ShapeKind::Polyline { points, closed } = poly else {
+        panic!("expected Polyline");
+    };
+    assert!(!closed);
+    assert_eq!(
+        points,
+        vec![
+            ShapeAnchor::new(100, 11.0),
+            ShapeAnchor::new(112, 26.0),
+            ShapeAnchor::new(120, 16.0),
+        ]
+    );
 }
