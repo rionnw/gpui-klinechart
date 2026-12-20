@@ -14,23 +14,29 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod adx;
 mod atr;
 mod boll;
 mod bridge;
 mod cci;
 #[cfg(feature = "chart")]
 mod chart;
+mod derived;
 mod donchian;
 mod ema;
 mod ichimoku;
 mod kdj;
+mod keltner;
 mod macd;
 mod obv;
+mod psar;
 mod rsi;
 mod sma;
+mod stoch_rsi;
 mod supertrend;
 mod volume;
 mod vwap;
+mod williams_r;
 
 #[cfg(test)]
 mod tests;
@@ -41,26 +47,32 @@ use std::fmt;
 use gpui_klinechart_core::{BarStore, ValueConstraint};
 use thiserror::Error;
 
+pub use adx::Adx;
 pub use atr::Atr;
 pub use boll::Boll;
 pub use bridge::try_sync_plot_to_value_series;
 pub use cci::Cci;
 #[cfg(feature = "chart")]
 pub use chart::{IndicatorChartError, IndicatorOverlayController};
+pub use derived::{DerivedIndicator, SmoothingMethod, try_ema_series, try_sma_series};
 pub use donchian::Donchian;
 pub use ema::Ema;
 pub use ichimoku::Ichimoku;
 pub use kdj::Kdj;
+pub use keltner::KeltnerChannel;
 pub use macd::Macd;
 pub use obv::Obv;
+pub use psar::ParabolicSar;
 pub use rsi::Rsi;
 pub use sma::Sma;
+pub use stoch_rsi::StochRsi;
 pub use supertrend::SuperTrend;
 pub use volume::Volume;
 pub use vwap::Vwap;
+pub use williams_r::WilliamsR;
 
-/// Errors returned by built-in indicator constructors.
-#[derive(Debug, Clone, Copy, PartialEq, Error)]
+/// Errors returned by built-in indicator constructors and derived helpers.
+#[derive(Debug, Clone, PartialEq, Error)]
 #[non_exhaustive]
 pub enum IndicatorError {
     /// Indicator period must be at least 1.
@@ -77,6 +89,12 @@ pub enum IndicatorError {
         field: &'static str,
         /// Rejected value.
         value: f64,
+    },
+    /// Requested source plot identifier does not exist on the indicator.
+    #[error("indicator plot {plot_id:?} not found")]
+    PlotNotFound {
+        /// Missing plot identifier.
+        plot_id: String,
     },
 }
 
