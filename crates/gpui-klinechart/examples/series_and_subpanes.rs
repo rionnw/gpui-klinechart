@@ -1,6 +1,7 @@
 //! Demonstrates `ValueSeries`, `MainSeriesAppearance` switching, theme-bound
-//! `SeriesAppearance`, multi-series subpanes, pinned subpanes, and moving a
-//! series between panes at runtime.
+//! `SeriesAppearance`, multi-value scales (`Right`, `Left`, `Overlay`),
+//! multi-series subpanes, pinned subpanes, and moving a series between panes
+//! and scales at runtime.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart --example series_and_subpanes`
@@ -9,7 +10,7 @@ use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueSeries};
 use gpui_klinechart::{
     ChartStyle, Color, HistogramStyleOverrides, KLineChart, LineStyleOverrides,
-    MainSeriesAppearance, PaneId, SeriesAppearance, SeriesId, ValueFormat,
+    MainSeriesAppearance, PaneId, SeriesAppearance, SeriesId, ValueFormat, ValueScaleId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,8 @@ struct SeriesSubpanesView {
     sma_in_main: bool,
     osc_bars: Vec<Bar>,
     osc_series_id: Option<SeriesId>,
+    main_vol_id: SeriesId,
+    main_vol_scale: ValueScaleId,
 }
 
 impl SeriesSubpanesView {
@@ -84,11 +87,13 @@ impl SeriesSubpanesView {
 
         let sma = build_sma(&bars, 10);
         let volume = build_volume(&bars);
+        let main_vol = build_volume(&bars);
         let (dif, dea, macd_hist) = build_macd(&bars);
         let osc_line = build_osc(&bars, 14);
 
         let chart = cx.new(|_| KLineChart::new());
         let mut sma_id = None;
+        let mut main_vol_id = None;
         let mut osc_series_id = None;
 
         chart.update(cx, |chart, cx| {
@@ -110,6 +115,30 @@ impl SeriesSubpanesView {
                     )
                     .expect("mount SMA on main pane"),
             );
+
+            // Main pane: volume histogram mounted on an independent Left value scale.
+            main_vol_id = Some(
+                chart
+                    .try_add_series_on_scale(
+                        PaneId::Main,
+                        ValueScaleId::Left,
+                        main_vol,
+                        SeriesAppearance::ThemeLine {
+                            palette_slot: 4,
+                            overrides: LineStyleOverrides::default(),
+                        },
+                        cx,
+                    )
+                    .expect("mount volume line on Left scale"),
+            );
+            chart
+                .try_set_pane_value_format_for(
+                    &PaneId::Main,
+                    &ValueScaleId::Left,
+                    Some(ValueFormat::volume()),
+                    cx,
+                )
+                .expect("format Left scale");
 
             // Subpane "volume": non-negative histogram with volume formatting.
             let vol_pane = PaneId::named("volume");
@@ -195,6 +224,8 @@ impl SeriesSubpanesView {
             sma_in_main: true,
             osc_bars: bars,
             osc_series_id,
+            main_vol_id: main_vol_id.expect("main left-scale series mounted"),
+            main_vol_scale: ValueScaleId::Left,
         }
     }
 
@@ -262,6 +293,22 @@ impl SeriesSubpanesView {
             chart
                 .try_set_series_pane(sma_id, target, cx)
                 .expect("move SMA series between panes");
+        });
+        cx.notify();
+    }
+
+    fn cycle_main_vol_scale(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.main_vol_scale = if self.main_vol_scale.is_left() {
+            ValueScaleId::overlay("vol-ovr")
+        } else {
+            ValueScaleId::Left
+        };
+        let id = self.main_vol_id;
+        let scale = self.main_vol_scale.clone();
+        self.chart.update(cx, |chart, cx| {
+            chart
+                .try_set_series_scale(id, scale, cx)
+                .expect("switch series scale");
         });
         cx.notify();
     }
@@ -343,6 +390,16 @@ impl Render for SeriesSubpanesView {
                     .child(
                         toolbar_button("move-sma", sma_label.to_owned(), border, panel, text)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::move_sma_pane)),
+                    )
+                    .child(
+                        toolbar_button(
+                            "cycle-scale",
+                            format!("Main Vol Scale: {}", self.main_vol_scale),
+                            border,
+                            panel,
+                            text,
+                        )
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::cycle_main_vol_scale)),
                     )
                     .child(
                         toolbar_button(

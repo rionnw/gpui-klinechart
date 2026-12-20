@@ -28,9 +28,8 @@ use gpui_klinechart_core::ChartModel;
 
 use crate::interaction::ActiveDrag;
 use crate::layout::{
-    PANE_SEPARATOR_HIT_RADIUS, PANE_SEPARATOR_HOVER_THICKNESS, PANE_SEPARATOR_THICKNESS, PaneRect,
-    pane_effective_height, pane_rects_into, plot_area_for_layout, separator_index_at_y,
-    time_axis_height,
+    PANE_SEPARATOR_HIT_RADIUS, PANE_SEPARATOR_HOVER_THICKNESS, PaneRect, pane_effective_height,
+    pane_rects_into, plot_area_for_dual_layout, separator_index_at_y, time_axis_height,
 };
 use crate::pane::PaneAxis;
 use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList, TextShapeCache};
@@ -38,12 +37,14 @@ use crate::runtime::ChartRuntime;
 use crate::runtime::crosshair::{resolve_crosshair, resolve_external_crosshair};
 use crate::style::{ChartStyle, value_tick_metrics};
 
-pub(crate) use axis::measure_runtime_value_axis_width;
+pub(crate) use axis::{measure_runtime_left_value_axis_width, measure_runtime_value_axis_width};
 pub(crate) use cache::RenderCache;
 pub use context::{PrimitiveFrame, SeriesFrame};
 pub use frame::ChartFrame;
 
-use context::{PlotLayout, PrimitiveSource, RenderContext, ResolvedPane, SeriesSource};
+use context::{
+    PlotLayout, PrimitiveSource, RenderContext, ResolvedExtraScale, ResolvedPane, SeriesSource,
+};
 
 /// Paints a single-pane K-line chart inside `bounds` with no extra series or
 /// primitives.
@@ -106,7 +107,8 @@ pub(crate) fn paint_runtime(
         .with_render_cache(render_cache, state.style_revision)
         .with_text_cache(text_cache)
         .with_conflation(state.options.enable_conflation)
-        .with_value_axis_width(state.effective_value_axis_width());
+        .with_value_axis_width(state.effective_value_axis_width())
+        .with_left_value_axis_width(state.effective_left_axis_width());
     let active_separator = match state.pointer.drag {
         ActiveDrag::ResizePane { boundary, .. } => Some(boundary),
         _ => None,
@@ -160,10 +162,24 @@ fn paint_core(
     let down_wick = cache.down_wick;
     let up_border = cache.up_border;
     let down_border = cache.down_border;
+    let pane_separator_color = cache.pane_separator_color;
+    let flat_candle = cache.flat_candle;
     let crosshair_color = cache.crosshair_color;
+    let crosshair_label_background = cache.crosshair_label_background;
+    let crosshair_label_text = cache.crosshair_label_text;
+    let last_price_line_color = cache.last_price_line_color;
     let main_series_colors = cache.main_series_colors;
     let time_h = if frame.style.show_time_axis {
         time_axis_height(frame.style.small_font_size)
+    } else {
+        0.0
+    };
+    let left_axis_w = if frame.style.show_value_axis
+        && frame.panes.iter().any(PaneAxis::has_left_scale)
+    {
+        frame.left_value_axis_width.unwrap_or_else(|| {
+            axis::measure_frame_left_value_axis_width(&frame, (height - time_h).max(0.0), window)
+        })
     } else {
         0.0
     };
@@ -175,7 +191,7 @@ fn paint_core(
         0.0
     };
     let Some((local_plot_x, local_plot_y, plot_w, stack_height)) =
-        plot_area_for_layout(width, height, axis_w, time_h)
+        plot_area_for_dual_layout(width, height, left_axis_w, axis_w, time_h)
     else {
         window.paint_quad(fill(
             Bounds::new(bounds.origin, bounds.size),
@@ -194,10 +210,9 @@ fn paint_core(
     }
     paint_plot_panel(
         window,
-        plot_x,
+        x0,
         stack_top,
-        plot_w,
-        axis_w,
+        left_axis_w + plot_w + axis_w,
         stack_bottom - stack_top,
         palette,
     );
@@ -218,6 +233,7 @@ fn paint_core(
 
     cache.resolved_panes_scratch.clear();
     cache.resolved_panes_scratch.reserve(frame.panes.len());
+    cache.resolved_extra_scales_scratch.clear();
     cache.pane_bounds_scratch.clear();
     cache.pane_bounds_scratch.reserve(frame.panes.len());
     for (slot, (axis, rect)) in frame
@@ -251,11 +267,43 @@ fn paint_core(
             point(px(plot_right as f32), px(rect.top as f32)),
             size(px(axis_w as f32), px(rect.height as f32)),
         );
+        let left_axis_bounds = (left_axis_w > 0.0 && axis.has_left_scale()).then(|| {
+            Bounds::new(
+                point(px(x0 as f32), px(rect.top as f32)),
+                size(px(left_axis_w as f32), px(rect.height as f32)),
+            )
+        });
+        let extra_scale_start = cache.resolved_extra_scales_scratch.len();
+        cache
+            .resolved_extra_scales_scratch
+            .reserve(axis.extra_scales.len());
+        for sec in &axis.extra_scales {
+            let (sec_proj_h, sec_bottom_inset) = pane_effective_height(
+                rect.height,
+                sec.all_non_negative,
+                sec.scale.is_inverted(),
+                sec.scale.mode(),
+                sec.scale.min(),
+                frame.style.label_font_size,
+            );
+            let sec_proj = sec.scale.projection(rect.top, sec_proj_h);
+            let sec_min_move = sec.min_move(frame.style.value_min_move);
+            let sec_step = sec.scale.tick_step(sec_proj_h, mark_height, sec_min_move);
+            cache
+                .resolved_extra_scales_scratch
+                .push(ResolvedExtraScale {
+                    projection: sec_proj,
+                    proj_h: sec_proj_h,
+                    bottom_inset: sec_bottom_inset,
+                    value_step: sec_step,
+                });
+        }
         cache.pane_bounds_scratch.push(p_bounds);
         cache.resolved_panes_scratch.push(ResolvedPane {
             rect,
             bounds: p_bounds,
             axis_bounds,
+            left_axis_bounds,
             projection,
             proj_h,
             bottom_inset,
@@ -264,6 +312,7 @@ fn paint_core(
             value_step,
             non_negative,
             is_primary,
+            extra_scale_start,
         });
     }
 
@@ -280,6 +329,7 @@ fn paint_core(
     };
     let rects = cache.rects_scratch.as_slice();
     let resolved_panes = cache.resolved_panes_scratch.as_slice();
+    let resolved_extra_scales = cache.resolved_extra_scales_scratch.as_slice();
     let pane_bounds = cache.pane_bounds_scratch.as_slice();
     let series_colors = Some(cache.series_colors.as_slice());
     let time_ticks = &cache.time_ticks_scratch.cached_ticks[..time_tick_count];
@@ -296,10 +346,12 @@ fn paint_core(
         size(px(plot_w as f32), px(time_h as f32)),
     );
     let layout = PlotLayout {
+        x0,
         plot_x,
         plot_y: stack_top,
         plot_w,
         plot_right,
+        left_axis_w,
         axis_w,
     };
 
@@ -327,11 +379,17 @@ fn paint_core(
                         .and_then(|pane| pane.projection.map(|proj| (proj, pane.non_negative)))
                 },
                 |pane_slot, source_index, visit| {
-                    series_source.for_each_in_pane(pane_slot, frame.panes, |_, _, values, _, _| {
-                        if let Some(value) = values.get(source_index) {
-                            visit(value);
-                        }
-                    });
+                    series_source.for_each_in_pane(
+                        pane_slot,
+                        frame.panes,
+                        |_, value_scale, _, values, _, _| {
+                            if value_scale.is_right()
+                                && let Some(value) = values.get(source_index)
+                            {
+                                visit(value);
+                            }
+                        },
+                    );
                 },
             )
         })
@@ -359,6 +417,7 @@ fn paint_core(
         series_colors,
         pane_axes: frame.panes,
         panes: resolved_panes,
+        extra_scales: resolved_extra_scales,
         main_pane_slot,
         pane_bounds,
         stack_bounds,
@@ -371,7 +430,12 @@ fn paint_core(
         down_wick,
         up_border,
         down_border,
+        pane_separator_color,
+        flat_candle,
         crosshair_color,
+        crosshair_label_background,
+        crosshair_label_text,
+        last_price_line_color,
         layout,
         stack_bottom,
         sf,
@@ -424,7 +488,7 @@ fn paint_core(
         frame.cursor_local.and_then(|(lx, ly)| {
             let wx = x0 + lx;
             let wy = y0 + ly;
-            (wx >= plot_x && wx <= plot_right + axis_w)
+            (wx >= x0 && wx <= plot_right + axis_w)
                 .then(|| {
                     separator_index_at_y(
                         stack_top,
@@ -464,17 +528,16 @@ fn paint_background(window: &mut Window, bounds: Bounds<Pixels>, palette: Render
 
 fn paint_plot_panel(
     window: &mut Window,
-    plot_x: f64,
+    x: f64,
     stack_top: f64,
-    plot_w: f64,
-    axis_w: f64,
+    total_w: f64,
     stack_height: f64,
     palette: RenderPalette,
 ) {
     window.paint_quad(fill(
         Bounds::new(
-            point(px(plot_x as f32), px(stack_top as f32)),
-            size(px((plot_w + axis_w) as f32), px(stack_height as f32)),
+            point(px(x as f32), px(stack_top as f32)),
+            size(px(total_w as f32), px(stack_height as f32)),
         ),
         palette.panel_background,
     ));
@@ -487,22 +550,23 @@ fn paint_pane_separators(
     ctx: &RenderContext<'_>,
 ) {
     let layout = ctx.layout;
-    let width = layout.plot_w + layout.axis_w;
+    let width = layout.left_axis_w + layout.plot_w + layout.axis_w;
     let count = rects.len();
+    let base_thickness = f64::from(ctx.style.pane_separator_thickness);
     for (idx, rect) in rects.iter().enumerate() {
         if idx + 1 < count {
             let is_highlighted = highlighted_separator == Some(idx);
             let thickness = ctx.hairline.max(if is_highlighted {
-                PANE_SEPARATOR_HOVER_THICKNESS
+                base_thickness.max(PANE_SEPARATOR_HOVER_THICKNESS)
             } else {
-                PANE_SEPARATOR_THICKNESS
+                base_thickness
             });
             let y = ctx.snap(rect.bottom() - thickness * 0.5);
             let sep_bounds = Bounds::new(
-                point(px(layout.plot_x as f32), px(y as f32)),
+                point(px(layout.x0 as f32), px(y as f32)),
                 size(px(width as f32), px(thickness as f32)),
             );
-            window.paint_quad(fill(sep_bounds, ctx.palette.border));
+            window.paint_quad(fill(sep_bounds, ctx.pane_separator_color));
             if is_highlighted {
                 let mut hi = ctx.palette.muted_text;
                 hi.a = (hi.a * 0.45).clamp(0.0, 1.0);
@@ -512,7 +576,7 @@ fn paint_pane_separators(
             let thickness = ctx.hairline.max(1.0);
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(layout.plot_x as f32), px(ctx.snap(rect.bottom()) as f32)),
+                    point(px(layout.x0 as f32), px(ctx.snap(rect.bottom()) as f32)),
                     size(px(width as f32), px(thickness as f32)),
                 ),
                 ctx.palette.border,

@@ -65,11 +65,15 @@ fn paint_candle_at(
         return;
     };
     let is_up = close >= open;
-    let (mut body_color, mut wick_color, mut border_color) = if is_up {
-        (ctx.palette.up_candle, ctx.up_wick, ctx.up_border)
-    } else {
-        (ctx.palette.down_candle, ctx.down_wick, ctx.down_border)
-    };
+    let is_flat = close == open;
+    let (mut body_color, mut wick_color, mut border_color) =
+        if is_flat && let Some(flat) = ctx.flat_candle {
+            (flat, flat, None)
+        } else if is_up {
+            (ctx.palette.up_candle, ctx.up_wick, ctx.up_border)
+        } else {
+            (ctx.palette.down_candle, ctx.down_wick, ctx.down_border)
+        };
     if let Some(ovr) = color_override {
         if let Some(c) = ovr.body {
             body_color = to_hsla(c);
@@ -226,7 +230,11 @@ pub(super) fn paint_ohlc_bars(
                 .and_then(|ovr| ovr.body.or(ovr.wick).or(ovr.border))
                 .map(to_hsla)
                 .unwrap_or_else(|| {
-                    if close >= open {
+                    if close == open
+                        && let Some(flat) = ctx.flat_candle
+                    {
+                        flat
+                    } else if close >= open {
                         ctx.palette.up_candle
                     } else {
                         ctx.palette.down_candle

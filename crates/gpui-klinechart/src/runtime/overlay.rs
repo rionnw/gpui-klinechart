@@ -176,6 +176,7 @@ impl ChartRuntime {
         let stack_top = y0 + local_plot_y;
         let stack_bottom = stack_top + stack_height;
         let plot_right = plot_x + plot_w;
+        let left_axis_w = self.effective_left_axis_width();
         let axis_w = self.effective_value_axis_width();
         let time_h = self.effective_time_axis_height();
 
@@ -196,6 +197,12 @@ impl ChartRuntime {
             point(px(plot_right as f32), px(stack_top as f32)),
             size(px(axis_w as f32), px(stack_height as f32)),
         );
+        let full_left_axis_bounds = (left_axis_w > 0.0).then(|| {
+            Bounds::new(
+                point(px(x0 as f32), px(stack_top as f32)),
+                size(px(left_axis_w as f32), px(stack_height as f32)),
+            )
+        });
         let time_axis_bounds = Bounds::new(
             point(px(plot_x as f32), px(stack_bottom as f32)),
             size(px(plot_w as f32), px(time_h as f32)),
@@ -295,7 +302,7 @@ impl ChartRuntime {
             }) {
                 return None;
             }
-            let (axis, _, proj, step) = full_axis_info.as_ref()?;
+            let (axis, rect, proj, step) = full_axis_info.as_ref()?;
             let ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
                 model: &self.model,
                 time_projection: time_projection.as_ref(),
@@ -307,6 +314,10 @@ impl ChartRuntime {
                 stack_bounds,
                 pane_bounds,
                 value_axis_bounds: full_axis_bounds,
+                left_value_axis_bounds: full_left_axis_bounds,
+                extra_scales: &axis.extra_scales,
+                pane_rect_top: rect.top,
+                pane_rect_height: rect.height,
                 time_axis_bounds,
                 visible_range: visible.clone(),
                 scale_factor: sf,
@@ -353,6 +364,12 @@ impl ChartRuntime {
                 point(px(plot_right as f32), px(rect.top as f32)),
                 size(px(axis_w as f32), px(rect.height as f32)),
             );
+            let p_left_axis = (left_axis_w > 0.0 && axis.has_left_scale()).then(|| {
+                Bounds::new(
+                    point(px(x0 as f32), px(rect.top as f32)),
+                    size(px(left_axis_w as f32), px(rect.height as f32)),
+                )
+            });
             let ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
                 model: &self.model,
                 time_projection: time_projection.as_ref(),
@@ -364,6 +381,10 @@ impl ChartRuntime {
                 stack_bounds,
                 pane_bounds,
                 value_axis_bounds: p_axis,
+                left_value_axis_bounds: p_left_axis,
+                extra_scales: &axis.extra_scales,
+                pane_rect_top: rect.top,
+                pane_rect_height: rect.height,
                 time_axis_bounds,
                 visible_range: visible.clone(),
                 scale_factor: sf,

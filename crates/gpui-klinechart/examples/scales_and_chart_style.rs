@@ -6,8 +6,12 @@
 //!   explicit `try_set_pane_scale_base`, `try_set_pane_inverted`, and
 //!   `try_set_pane_padding`.
 //! - [`ChartStyle`] dark/light presets, `hollow_up_candles` with wick/border
-//!   color overrides, dashed crosshair, and [`CrosshairMode`] (`Normal`,
+//!   color overrides, dashed grid lines, flat-candle color, pane separator
+//!   color/thickness, dashed/wide crosshair with rounded badge colors, custom
+//!   last-price line color/width/pattern, and [`CrosshairMode`] (`Normal`,
 //!   `Magnet`, `MagnetWeak`, `Hidden`).
+//! - Built-in keyboard navigation (`Left`/`Right` pan, `Shift+Left`/`Right`
+//!   1-bar pan, `+`/`=`/`-` zoom, `Home`/`End` scroll).
 //! - Chrome visibility toggles (`show_horizontal_grid`, `show_vertical_grid`,
 //!   `show_last_price_line`, `show_last_price_label`, `show_value_axis`,
 //!   `show_time_axis`, `show_crosshair_horizontal`, `show_crosshair_vertical`)
@@ -484,7 +488,7 @@ impl Render for ScalesAndStyleView {
                     .border_color(border)
                     .text_size(px(11.0))
                     .text_color(muted)
-                    .child("scales_and_chart_style")
+                    .child("scales_and_chart_style · Keys: ←/→ pan (Shift=1 bar) · +/- zoom · Home/End")
                     .child(coord_readout),
             )
     }
@@ -508,9 +512,26 @@ fn build_style(
         style.down_wick = Some(Color::rgb(0xfb, 0x71, 0x85));
         style.up_border = Some(Color::rgb(0x10, 0xb9, 0x81));
         style.down_border = Some(Color::rgb(0xe1, 0x1d, 0x48));
+        style.flat_candle = Some(Color::rgb(0x94, 0xa3, 0xb8));
+        style.grid_line_pattern = LinePattern::Dashed {
+            dash: 3.0,
+            gap: 5.0,
+        };
+        style.pane_separator_color = Some(Color::rgb(0x38, 0xbd, 0xf8));
+        style.pane_separator_thickness = 2.0;
+        style.crosshair_width = 1.5;
         style.crosshair_pattern = LinePattern::Dashed {
             dash: 4.0,
             gap: 4.0,
+        };
+        style.crosshair_label_background = Some(Color::rgb(0x1e, 0x29, 0x3b));
+        style.crosshair_label_text = Some(Color::rgb(0xf8, 0xfa, 0xfc));
+        style.crosshair_label_corner_radius = 4.0;
+        style.last_price_line_color = Some(Color::rgba(0x38, 0xbd, 0xf8, 0xc0));
+        style.last_price_line_width = 1.5;
+        style.last_price_line_pattern = LinePattern::Dashed {
+            dash: 6.0,
+            gap: 3.0,
         };
     }
     if minimal_chrome {

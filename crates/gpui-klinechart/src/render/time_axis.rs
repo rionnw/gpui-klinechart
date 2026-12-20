@@ -10,7 +10,7 @@ use crate::layout::infer_view_edge_steps;
 use crate::style::{ChartStyle, format_time_tick_label};
 
 use super::context::RenderContext;
-use super::draw::paint_text_aligned;
+use super::draw::{paint_styled_line, paint_text_aligned};
 
 const MAX_TIME_TICKS: usize = 128;
 const CALENDAR_SLOT_COUNT: usize = 3;
@@ -586,13 +586,15 @@ pub(super) fn paint_vertical_grid(
                     continue;
                 }
                 let snapped_x = ctx.snap(center_x);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(snapped_x as f32), px(ctx.layout.plot_y as f32)),
-                        size(px(ctx.hairline as f32), px(stack_height as f32)),
-                    ),
+                paint_styled_line(
+                    window,
+                    (snapped_x, ctx.layout.plot_y),
+                    (snapped_x, ctx.stack_bottom),
+                    1.0,
+                    ctx.style.grid_line_pattern,
                     ctx.palette.grid_line,
-                ));
+                    ctx.hairline,
+                );
             }
         },
     );

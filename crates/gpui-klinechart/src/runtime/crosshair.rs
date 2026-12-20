@@ -340,7 +340,10 @@ impl ChartRuntime {
             |_| None,
             |pane_slot, source_index, visit| {
                 for entry in external_series {
-                    if !entry.visible || entry.pane_slot != pane_slot {
+                    if !entry.visible
+                        || entry.pane_slot != pane_slot
+                        || !entry.value_scale.is_right()
+                    {
                         continue;
                     }
                     if let Some(series_index) = entry.index_map.get(source_index).copied().flatten()
@@ -778,5 +781,78 @@ mod tests {
     fn mouse_up_out_shift_magnet_preserves_idle_and_clears_on_drag_release() {
         assert_eq!(mouse_up_out_shift_magnet(false), None);
         assert_eq!(mouse_up_out_shift_magnet(true), Some(false));
+    }
+
+    #[test]
+    fn magnet_ignores_left_and_overlay_series_on_right_scale() {
+        use crate::pane::ValueScaleId;
+        use crate::style::LineStyleOverrides;
+
+        let mut runtime = ChartRuntime::new();
+        runtime.set_bounds(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(600.0)),
+        ));
+        let bars: Vec<Bar> = (0..10)
+            .map(|i| ohlc_bar(i * 60, 100.0, 110.0, 90.0, 100.0))
+            .collect();
+        runtime.try_set_bars(&bars, 0.1).unwrap();
+        runtime.fit_content();
+
+        // Add visible Left and Overlay series whose raw values sit right inside the Right range.
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> =
+            bars.iter().map(|b| (b.timestamp, Some(104.0))).collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+        runtime
+            .try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 0,
+                    overrides: LineStyleOverrides::default(),
+                },
+            )
+            .unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> =
+            bars.iter().map(|b| (b.timestamp, Some(105.0))).collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+        runtime
+            .try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::overlay("ovr"),
+                ovr_series,
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 1,
+                    overrides: LineStyleOverrides::default(),
+                },
+            )
+            .unwrap();
+
+        let (plot_x, plot_y, plot_w, stack_h) = runtime.plot_area().unwrap();
+        let rects = pane_rects(plot_y, stack_h, &runtime.panes);
+        let main_proj = runtime.panes[0]
+            .scale
+            .projection(rects[0].top, rects[0].height)
+            .unwrap();
+        let bar_x = runtime
+            .model
+            .time_projection(plot_x, plot_w)
+            .unwrap()
+            .bar_center_x(5)
+            .unwrap();
+        let probe_y = main_proj.value_to_y(104.5).unwrap();
+        let snapped = runtime
+            .resolve_crosshair_at((bar_x, probe_y), CrosshairMode::Magnet)
+            .unwrap();
+        assert!(snapped.snapped);
+        assert!(
+            matches!(snapped.value, Some(v) if v == 100.0 || v == 110.0),
+            "magnet must snap only to Right-scale targets, got {:?}",
+            snapped.value
+        );
     }
 }
