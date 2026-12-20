@@ -456,7 +456,7 @@ fn risk_reward_arrow_and_polyline_badge_drag_and_shift() {
         panic!("expected RiskReward");
     };
     assert_eq!(entry, ShapeAnchor::new(110, 105.0));
-    assert_eq!(stop_loss, ShapeAnchor::new(120, 99.0));
+    assert_eq!(stop_loss, ShapeAnchor::new(110, 99.0));
     assert_eq!(take_profit, ShapeAnchor::new(230, 117.0));
 
     // Arrow handles 0/1 and body shift.
@@ -492,4 +492,50 @@ fn risk_reward_arrow_and_polyline_badge_drag_and_shift() {
             ShapeAnchor::new(120, 16.0),
         ]
     );
+}
+
+#[test]
+fn polyline_respects_max_point_limit_and_overflow_safe_risk_reward_sl() {
+    use super::MAX_POLYLINE_POINTS;
+    use super::controller::default_risk_reward_stop_loss;
+
+    let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+    let too_many: Vec<ShapeAnchor> = (0..=MAX_POLYLINE_POINTS)
+        .map(|i| ShapeAnchor::new(i as i64, 100.0))
+        .collect();
+    assert!(matches!(
+        shapes.try_add(ShapeEntity::new(ShapeKind::polyline(too_many))),
+        Err(OverlayError::InvalidCount {
+            field: "polyline.points",
+            value,
+            min: 2,
+            max: MAX_POLYLINE_POINTS,
+        }) if value == MAX_POLYLINE_POINTS + 1
+    ));
+
+    let ok_points: Vec<ShapeAnchor> = (0..MAX_POLYLINE_POINTS)
+        .map(|i| ShapeAnchor::new(i as i64, 100.0))
+        .collect();
+    let poly_id = shapes
+        .try_add(ShapeEntity::new(ShapeKind::polyline(ok_points)))
+        .unwrap();
+    let mut over_cap = Vec::with_capacity(MAX_POLYLINE_POINTS + 1);
+    for i in 0..=MAX_POLYLINE_POINTS {
+        over_cap.push(ShapeAnchor::new(i as i64, 101.0));
+    }
+    assert!(matches!(
+        shapes.try_update_polyline_draft(poly_id, over_cap),
+        Err(OverlayError::InvalidCount {
+            field: "polyline.points",
+            ..
+        })
+    ));
+
+    // Extreme finite prices must never produce NaN/Inf stop-loss.
+    let sl = default_risk_reward_stop_loss(
+        ShapeAnchor::new(10, -f64::MAX * 0.6),
+        ShapeAnchor::new(20, f64::MAX * 0.6),
+    );
+    assert!(sl.price.is_finite());
+    assert_eq!(sl.timestamp, 10);
 }

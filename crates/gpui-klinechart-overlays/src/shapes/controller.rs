@@ -9,7 +9,9 @@ use gpui_klinechart::{ChartPointerEvent, PointerAction, PointerEventKind};
 
 use crate::error::{OverlayError, ShapeId};
 
-use super::{ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle, ShapesPrimitive};
+use super::{
+    MAX_POLYLINE_POINTS, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle, ShapesPrimitive,
+};
 
 const MAX_HISTORY_LEN: usize = 100;
 
@@ -59,8 +61,10 @@ pub enum DrawingTool {
     Arrow,
     /// Multi-click polygonal path.
     ///
-    /// Each click appends a vertex; double-click or `Enter` commits when at
-    /// least two vertices exist; `Esc` cancels the draft.
+    /// Each click appends a vertex; clicking the last vertex again (including
+    /// a double-click), receiving [`PointerEventKind::DoubleClick`], or
+    /// pressing `Enter` commits when at least two vertices exist; `Esc` cancels
+    /// the draft.
     Polyline,
 }
 
@@ -103,6 +107,44 @@ enum ShapeCommand {
     },
 }
 
+fn nearest_bar_index(timestamp: i64, timestamps: &[i64]) -> usize {
+    match timestamps.binary_search(&timestamp) {
+        Ok(i) => i,
+        Err(0) => 0,
+        Err(i) if i >= timestamps.len() => timestamps.len() - 1,
+        Err(i) => {
+            let left_diff = timestamp.abs_diff(timestamps[i - 1]);
+            let right_diff = timestamps[i].abs_diff(timestamp);
+            if left_diff <= right_diff { i - 1 } else { i }
+        }
+    }
+}
+
+fn snap_timestamp_to_store(timestamp: i64, store: &BarStore) -> i64 {
+    let timestamps = store.timestamps();
+    if timestamps.is_empty() {
+        return timestamp;
+    }
+    timestamps[nearest_bar_index(timestamp, timestamps)]
+}
+
+/// Computes an overflow-safe symmetric 1:2 default stop-loss anchor aligned to
+/// `entry.timestamp`. Falls back to `entry.price` if the computed value is
+/// non-finite.
+pub(super) fn default_risk_reward_stop_loss(
+    entry: ShapeAnchor,
+    take_profit: ShapeAnchor,
+) -> ShapeAnchor {
+    let half_delta = take_profit.price * 0.5 - entry.price * 0.5;
+    let candidate = entry.price - half_delta;
+    let sl_price = if half_delta.is_finite() && candidate.is_finite() {
+        candidate
+    } else {
+        entry.price
+    };
+    ShapeAnchor::new(entry.timestamp, sl_price)
+}
+
 /// Snaps `anchor` to the nearest bar timestamp in `store` and the closest of
 /// that bar's OHLC prices (`open`, `high`, `low`, `close`).
 ///
@@ -114,16 +156,7 @@ pub fn snap_anchor_to_store(anchor: ShapeAnchor, store: &BarStore) -> ShapeAncho
         return anchor;
     }
     let timestamps = store.timestamps();
-    let idx = match timestamps.binary_search(&anchor.timestamp) {
-        Ok(i) => i,
-        Err(0) => 0,
-        Err(i) if i >= timestamps.len() => timestamps.len() - 1,
-        Err(i) => {
-            let left_diff = anchor.timestamp.abs_diff(timestamps[i - 1]);
-            let right_diff = timestamps[i].abs_diff(anchor.timestamp);
-            if left_diff <= right_diff { i - 1 } else { i }
-        }
-    };
+    let idx = nearest_bar_index(anchor.timestamp, timestamps);
     let bar_ts = timestamps[idx];
     let candidates = [
         store.opens()[idx],
@@ -255,8 +288,12 @@ impl ShapesInteractionHelper {
     }
 
     /// Undoes the most recent committed shape mutation while preserving stable
-    /// [`ShapeId`] references. Returns `true` if a command was undone.
+    /// [`ShapeId`] references. Returns `false` while a multi-click draft is in
+    /// progress or when the undo stack is empty.
     pub fn undo(&mut self, shapes: &mut ShapesPrimitive) -> bool {
+        if self.is_placing() {
+            return false;
+        }
         let Some(cmd) = self.undo_stack.pop_back() else {
             return false;
         };
@@ -283,8 +320,12 @@ impl ShapesInteractionHelper {
     }
 
     /// Redoes the most recently undone shape mutation while preserving stable
-    /// [`ShapeId`] references. Returns `true` if a command was redone.
+    /// [`ShapeId`] references. Returns `false` while a multi-click draft is in
+    /// progress or when the redo stack is empty.
     pub fn redo(&mut self, shapes: &mut ShapesPrimitive) -> bool {
+        if self.is_placing() {
+            return false;
+        }
         let Some(cmd) = self.redo_stack.pop_back() else {
             return false;
         };
@@ -431,20 +472,14 @@ impl ShapesInteractionHelper {
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, shapes: &mut ShapesPrimitive) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        if (mods.platform || mods.control) && key.eq_ignore_ascii_case("z") {
-            if self.is_placing() {
-                return false;
-            }
+        if (mods.platform || mods.control) && !mods.alt && key.eq_ignore_ascii_case("z") {
             return if mods.shift {
                 self.redo(shapes)
             } else {
                 self.undo(shapes)
             };
         }
-        if mods.control && !mods.shift && key.eq_ignore_ascii_case("y") {
-            if self.is_placing() {
-                return false;
-            }
+        if mods.control && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("y") {
             return self.redo(shapes);
         }
         match key {
@@ -458,11 +493,15 @@ impl ShapesInteractionHelper {
                     return false;
                 };
                 if shapes.get(id).is_some_and(|entity| !entity.locked) {
-                    if self.drag.as_ref().is_some_and(|d| d.shape_id() == id) {
-                        self.drag = None;
-                    }
+                    let initial_before_drag =
+                        if self.drag.as_ref().is_some_and(|d| d.shape_id() == id) {
+                            self.drag.take().map(DragMode::into_initial_entity)
+                        } else {
+                            None
+                        };
                     if let Some(removed) = shapes.remove(id) {
-                        self.record_command(ShapeCommand::Remove(id, removed));
+                        let recorded = initial_before_drag.unwrap_or(removed);
+                        self.record_command(ShapeCommand::Remove(id, recorded));
                     }
                     return true;
                 }
@@ -579,7 +618,9 @@ impl ShapesInteractionHelper {
                 if event.pane.as_ref() != Some(shapes.pane()) {
                     return PointerAction::Consume;
                 }
-                let (Some(ts), Some(price)) = (event.timestamp, event.value) else {
+                let (Some(ts), Some(price)) =
+                    (event.timestamp, event.value.filter(|v| v.is_finite()))
+                else {
                     return PointerAction::Consume;
                 };
                 let shift = event.modifiers.shift;
@@ -707,11 +748,10 @@ impl ShapesInteractionHelper {
                                 let Some(timestamp) = event.timestamp else {
                                     return PointerAction::Propagate;
                                 };
-                                let final_ts = if let Some(price) =
-                                    event.value.filter(|v| v.is_finite())
+                                let final_ts = if self.magnet_enabled
+                                    && let Some(store) = store
                                 {
-                                    maybe_snap_anchor(timestamp, price, store, self.magnet_enabled)
-                                        .timestamp
+                                    snap_timestamp_to_store(timestamp, store)
                                 } else {
                                     timestamp
                                 };
@@ -843,14 +883,21 @@ impl ShapesInteractionHelper {
                             snapped.price,
                             event.modifiers.shift,
                         );
-                        if !points
+                        let repeated_last = points
                             .last()
-                            .is_some_and(|prev| same_anchor(*prev, next_pt))
-                        {
+                            .is_some_and(|prev| same_anchor(*prev, next_pt));
+                        if repeated_last && points.len() >= 2 {
+                            self.placement = Some(PlacementStage::Polyline { shape_id, points });
+                            self.commit_polyline_draft(shapes);
+                            return PointerAction::Consume;
+                        }
+                        if points.len() < MAX_POLYLINE_POINTS && !repeated_last {
                             points.push(next_pt);
                         }
                         let mut preview = points.clone();
-                        preview.push(next_pt);
+                        if preview.len() < MAX_POLYLINE_POINTS {
+                            preview.push(next_pt);
+                        }
                         if matches!(
                             shapes.try_update_polyline_draft(shape_id, preview),
                             Err(OverlayError::ShapeNotFound { .. })
@@ -914,7 +961,11 @@ impl ShapesInteractionHelper {
                             event.modifiers.shift,
                         );
                         let mut preview = points;
-                        preview.push(cursor_pt);
+                        if preview.len() < MAX_POLYLINE_POINTS {
+                            preview.push(cursor_pt);
+                        } else if let Some(last) = preview.last_mut() {
+                            *last = cursor_pt;
+                        }
                         shapes.try_update_polyline_draft(shape_id, preview)
                     }
                 };
@@ -1000,17 +1051,11 @@ fn draft_kind(
         DrawingTool::FibExtension => ShapeKind::fib_extension(start, end, retracement),
         DrawingTool::PriceDateRange => ShapeKind::price_date_range(start, end),
         DrawingTool::LongPosition => {
-            let sl = ShapeAnchor::new(
-                start.timestamp,
-                start.price - (end.price - start.price) * 0.5,
-            );
+            let sl = default_risk_reward_stop_loss(start, end);
             ShapeKind::long_position(start, sl, end)
         }
         DrawingTool::ShortPosition => {
-            let sl = ShapeAnchor::new(
-                start.timestamp,
-                start.price - (end.price - start.price) * 0.5,
-            );
+            let sl = default_risk_reward_stop_loss(start, end);
             ShapeKind::short_position(start, sl, end)
         }
         DrawingTool::Arrow => ShapeKind::arrow(start, end),
@@ -1060,8 +1105,14 @@ pub(super) fn apply_handle_drag(
             take_profit,
             ..
         } => match index {
-            0 => *entry = constrain_anchor_with_shift(*take_profit, ts, price, shift),
-            1 => *stop_loss = constrain_anchor_with_shift(*entry, ts, price, shift),
+            0 => {
+                *entry = constrain_anchor_with_shift(*take_profit, ts, price, shift);
+                stop_loss.timestamp = entry.timestamp;
+            }
+            1 => {
+                stop_loss.timestamp = entry.timestamp;
+                stop_loss.price = price;
+            }
             2 => *take_profit = constrain_anchor_with_shift(*entry, ts, price, shift),
             _ => {}
         },

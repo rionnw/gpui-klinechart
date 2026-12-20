@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use gpui_kit::{
     App, Bounds, ContentMask, Corners, CursorStyle, Edges, FontWeight, Hsla, Pixels, Point,
-    TextAlign, Window, fill, point, px, size,
+    ShapedLine, TextAlign, Window, fill, point, px, size,
 };
 use gpui_klinechart::core::{ValueConstraint, ValueSeries};
 use gpui_klinechart::{
@@ -239,6 +239,23 @@ pub enum LegendLayout {
     Stacked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedHitKey {
+    plot_bounds_bits: [u32; 4],
+    font_size_bits: u32,
+    padding_x_bits: u32,
+    padding_y_bits: u32,
+    anchor: LegendAnchor,
+    layout: LegendLayout,
+    series_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedLegendHits {
+    key: Option<CachedHitKey>,
+    rects: Vec<(SeriesId, bool, Bounds<Pixels>)>,
+}
+
 /// Pane-scoped `AboveSeries` legend primitive displaying OHLCV/scalar values
 /// (on [`PaneId::Main`]) and mounted series readouts for the hovered crosshair
 /// bar (falling back to the latest bar).
@@ -257,6 +274,7 @@ pub struct LegendPrimitive {
     visible: bool,
     series_labels: HashMap<SeriesId, String>,
     hidden_series: HashSet<SeriesId>,
+    cached_hits: std::cell::RefCell<CachedLegendHits>,
 }
 
 impl Default for LegendPrimitive {
@@ -283,6 +301,31 @@ impl LegendPrimitive {
             visible: true,
             series_labels: HashMap::new(),
             hidden_series: HashSet::new(),
+            cached_hits: std::cell::RefCell::new(CachedLegendHits::default()),
+        }
+    }
+
+    fn invalidate_cached_hits(&self) {
+        let mut cache = self.cached_hits.borrow_mut();
+        cache.key = None;
+        cache.rects.clear();
+    }
+
+    fn cache_key(&self, ctx: &PrimitivePaintContext<'_>) -> CachedHitKey {
+        let bounds = ctx.plot_bounds();
+        CachedHitKey {
+            plot_bounds_bits: [
+                f32::from(bounds.origin.x).to_bits(),
+                f32::from(bounds.origin.y).to_bits(),
+                f32::from(bounds.size.width).to_bits(),
+                f32::from(bounds.size.height).to_bits(),
+            ],
+            font_size_bits: self.style.font_size.to_bits(),
+            padding_x_bits: self.style.padding_x.to_bits(),
+            padding_y_bits: self.style.padding_y.to_bits(),
+            anchor: self.style.anchor,
+            layout: self.layout,
+            series_count: ctx.pane_series().count(),
         }
     }
 
@@ -309,6 +352,7 @@ impl LegendPrimitive {
     /// `None`).
     pub fn set_title(&mut self, title: Option<String>) {
         self.title = normalize_label(title);
+        self.invalidate_cached_hits();
     }
 
     /// Returns the configured header title, if any.
@@ -320,6 +364,7 @@ impl LegendPrimitive {
     /// Enables or disables primary OHLC/scalar readouts on [`PaneId::Main`].
     pub fn set_show_primary(&mut self, show: bool) {
         self.show_primary = show;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether primary OHLC/scalar readouts are enabled.
@@ -331,6 +376,7 @@ impl LegendPrimitive {
     /// Enables or disables bar-over-bar change/percentage display.
     pub fn set_show_change(&mut self, show: bool) {
         self.show_change = show;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether change/percentage display is enabled.
@@ -342,6 +388,7 @@ impl LegendPrimitive {
     /// Enables or disables volume readout inside the primary bar legend.
     pub fn set_show_volume(&mut self, show: bool) {
         self.show_volume = show;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether volume readout is enabled.
@@ -353,6 +400,7 @@ impl LegendPrimitive {
     /// Enables or disables mounted series readouts on this pane.
     pub fn set_show_series(&mut self, show: bool) {
         self.show_series = show;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether mounted series readouts are enabled.
@@ -364,6 +412,7 @@ impl LegendPrimitive {
     /// Enables or disables colored square swatches next to series labels.
     pub fn set_show_color_swatch(&mut self, show: bool) {
         self.show_color_swatch = show;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether colored swatches are shown next to series labels.
@@ -375,6 +424,7 @@ impl LegendPrimitive {
     /// Sets the series row layout ([`LegendLayout::Inline`] or [`LegendLayout::Stacked`]).
     pub fn set_layout(&mut self, layout: LegendLayout) {
         self.layout = layout;
+        self.invalidate_cached_hits();
     }
 
     /// Returns the active row layout.
@@ -398,6 +448,7 @@ impl LegendPrimitive {
     pub fn try_set_style(&mut self, style: LegendStyle) -> Result<(), OverlayError> {
         style.validate()?;
         self.style = style;
+        self.invalidate_cached_hits();
         Ok(())
     }
 
@@ -406,14 +457,17 @@ impl LegendPrimitive {
     ///
     /// Defaults to `false` so passive legends never intercept plot clicks.
     /// Because `KLineChart` caches [`Primitive::is_hit_testable`] when a
-    /// primitive is mounted via `try_add_primitive`, call
-    /// `set_interactive(true)` **before** mounting to opt in to hit-testing
-    /// (it may still be toggled off and back on at runtime afterwards).
+    /// primitive is mounted via `try_add_primitive` (and
+    /// `invalidate_primitives()` does not refresh that cached flag), call
+    /// `set_interactive(true)` **before** mounting to opt in to hit-testing;
+    /// toggling `false -> true` after mount requires removing and re-adding the
+    /// primitive. It may still be toggled off and back on at runtime afterwards.
     ///
     /// When `true`, hidden series remain rendered dimmed so users can click
     /// toggle to show them again.
     pub fn set_interactive(&mut self, interactive: bool) {
         self.interactive = interactive;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether interactive series toggle/remove controls are enabled.
@@ -440,6 +494,7 @@ impl LegendPrimitive {
             });
         }
         self.style.font_size = font_size;
+        self.invalidate_cached_hits();
         Ok(())
     }
 
@@ -471,6 +526,7 @@ impl LegendPrimitive {
     /// Toggles legend visibility.
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether the legend is visible.
@@ -490,6 +546,7 @@ impl LegendPrimitive {
                 self.series_labels.remove(&series_id);
             }
         }
+        self.invalidate_cached_hits();
     }
 
     /// Returns the explicit label override configured for `series_id`, if any.
@@ -505,6 +562,7 @@ impl LegendPrimitive {
         } else {
             self.hidden_series.remove(&series_id);
         }
+        self.invalidate_cached_hits();
     }
 
     /// Returns whether `series_id` is hidden from this legend.
@@ -528,7 +586,8 @@ impl Primitive for LegendPrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        let Some(plan) = self.compute_layout(ctx) else {
+        self.invalidate_cached_hits();
+        let Some(plan) = self.compute_layout(ctx, Some(window)) else {
             return;
         };
         let palette = ctx.palette();
@@ -560,6 +619,7 @@ impl Primitive for LegendPrimitive {
         };
         let border_color = self.style.border_color.map(|c| ctx.resolve_color(c));
         let corner = Corners::all(px(self.style.corner_radius));
+        let mut next_hits: Vec<(SeriesId, bool, Bounds<Pixels>)> = Vec::new();
 
         for row in plan.rows {
             if let Some(bg) = bg_color {
@@ -574,7 +634,8 @@ impl Primitive for LegendPrimitive {
             window.with_content_mask(Some(ContentMask { bounds: row.bounds }), |window| {
                 for item in row.items {
                     let dim_factor = if item.dimmed { DIM_ALPHA_FACTOR } else { 1.0 };
-                    if let Some((_, toggle_bounds)) = item.toggle_hit {
+                    if let Some((series_id, toggle_bounds)) = item.toggle_hit {
+                        next_hits.push((series_id, false, toggle_bounds));
                         let glyph = if item.dimmed { "○" } else { "●" };
                         let mut glyph_color = item.swatch.unwrap_or(text_color);
                         glyph_color.a *= if item.dimmed {
@@ -616,9 +677,7 @@ impl Primitive for LegendPrimitive {
                             fill(swatch_bounds, color).corner_radii(Corners::all(px(1.5))),
                         );
                     }
-                    if let Some((ref label, mut color, weight)) = item.label {
-                        color.a *= dim_factor;
-                        let shaped = ctx.shape_text(window, label, font_size, color, weight);
+                    if let Some(shaped) = item.label {
                         let _ = shaped.paint(
                             point(px(item.label_x as f32), px(text_y as f32)),
                             px(plan.line_h as f32),
@@ -628,9 +687,7 @@ impl Primitive for LegendPrimitive {
                             cx,
                         );
                     }
-                    if let Some((ref value, mut color, weight)) = item.value {
-                        color.a *= dim_factor;
-                        let shaped = ctx.shape_text(window, value, font_size, color, weight);
+                    if let Some(shaped) = item.value {
                         let _ = shaped.paint(
                             point(px(item.value_x as f32), px(text_y as f32)),
                             px(plan.line_h as f32),
@@ -640,7 +697,8 @@ impl Primitive for LegendPrimitive {
                             cx,
                         );
                     }
-                    if let Some((_, remove_bounds)) = item.remove_hit {
+                    if let Some((series_id, remove_bounds)) = item.remove_hit {
+                        next_hits.push((series_id, true, remove_bounds));
                         let mut color = muted_color;
                         if item.dimmed {
                             color.a *= REMOVE_DIM_ALPHA_FACTOR;
@@ -665,6 +723,13 @@ impl Primitive for LegendPrimitive {
                 }
             });
         }
+
+        if self.interactive {
+            let key = self.cache_key(ctx);
+            let mut cache = self.cached_hits.borrow_mut();
+            cache.key = Some(key);
+            cache.rects = next_hits;
+        }
     }
 
     fn hit_test(
@@ -680,7 +745,41 @@ impl Primitive for LegendPrimitive {
         if !bounds_contains(ctx.plot_bounds(), pt) {
             return None;
         }
-        let plan = self.compute_layout(ctx)?;
+        if !ctx.pane_series().any(|s| s.id.is_some()) {
+            return None;
+        }
+
+        let key = self.cache_key(ctx);
+        let cached_match: Option<Option<(SeriesId, bool)>> = {
+            let cache = self.cached_hits.borrow();
+            if cache.key == Some(key) {
+                Some(
+                    cache
+                        .rects
+                        .iter()
+                        .find(|(_, _, bounds)| bounds_contains(*bounds, pt))
+                        .map(|&(series_id, is_remove, _)| (series_id, is_remove)),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = cached_match {
+            return hit.map(|(series_id, is_remove)| {
+                let prefix = if is_remove {
+                    LEGEND_REMOVE_PREFIX
+                } else {
+                    LEGEND_TOGGLE_PREFIX
+                };
+                PrimitiveHit::new(
+                    Cow::Owned(format!("{prefix}{}", series_id.get())),
+                    Some(CursorStyle::PointingHand),
+                )
+            });
+        }
+
+        // Fallback for headless hit-testing before the first paint pass.
+        let plan = self.compute_layout(ctx, None)?;
         for row in plan.rows {
             if !bounds_contains(row.bounds, pt) {
                 continue;
@@ -709,10 +808,15 @@ impl Primitive for LegendPrimitive {
 }
 
 impl LegendPrimitive {
-    /// Computes exact legend row and interactive button geometry shared by
-    /// both `paint_plot` and `hit_test` so painted controls and hit rects stay
-    /// identical across all four [`LegendAnchor`] corners and both layouts.
-    fn compute_layout(&self, ctx: &PrimitivePaintContext<'_>) -> Option<LegendLayoutPlan> {
+    /// Computes legend row and interactive button geometry. Uses real shaped
+    /// font metrics when `window` is `Some` (during `paint_plot`), or a
+    /// slightly conservative deterministic estimate when `window` is `None`
+    /// (headless `hit_test` fallback before the first paint).
+    fn compute_layout(
+        &self,
+        ctx: &PrimitivePaintContext<'_>,
+        mut window: Option<&mut Window>,
+    ) -> Option<LegendLayoutPlan> {
         if !self.visible {
             return None;
         }
@@ -756,10 +860,11 @@ impl LegendPrimitive {
         if let Some(title) = self.title.as_deref() {
             primary_items.push(build_item_spec(
                 ctx,
+                window.as_deref_mut(),
                 None,
                 false,
                 None,
-                Some((title.to_owned(), text_color, FontWeight::BOLD)),
+                Some((title, text_color, FontWeight::BOLD)),
                 None,
                 self.style.font_size,
                 0.0,
@@ -774,6 +879,7 @@ impl LegendPrimitive {
         {
             has_primary_values = self.collect_primary_items(
                 ctx,
+                window.as_deref_mut(),
                 idx,
                 muted_color,
                 text_color,
@@ -786,6 +892,7 @@ impl LegendPrimitive {
         if self.show_series {
             self.collect_series_items(
                 ctx,
+                window,
                 active_index,
                 muted_color,
                 text_color,
@@ -851,7 +958,7 @@ impl LegendPrimitive {
         };
 
         let mut layout_rows = Vec::with_capacity(total_rows);
-        for (items, ranges) in packed_groups {
+        for (mut items, ranges) in packed_groups {
             for (range, content_w) in ranges {
                 if cur_y >= plot_bottom - pad_y {
                     break;
@@ -868,7 +975,7 @@ impl LegendPrimitive {
                 );
                 let mut cur_x = row_x + ROW_PAD_X;
                 let mut row_items = Vec::with_capacity(range.len());
-                for spec in &items[range] {
+                for spec in items.drain(..range.len()) {
                     let start_x = cur_x;
                     let mut x = start_x;
                     let toggle_hit = if self.interactive
@@ -889,14 +996,16 @@ impl LegendPrimitive {
                         x += SWATCH_SIZE + SWATCH_GAP;
                     }
                     let label_x = x;
-                    if spec.label.is_some() {
+                    let has_label = spec.has_label;
+                    let has_value = spec.has_value;
+                    if has_label {
                         x += spec.label_w;
-                        if spec.value.is_some() {
+                        if has_value {
                             x += LABEL_VAL_GAP;
                         }
                     }
                     let value_x = x;
-                    if spec.value.is_some() {
+                    if has_value {
                         x += spec.value_w;
                     }
                     let remove_hit = if self.interactive
@@ -916,9 +1025,9 @@ impl LegendPrimitive {
                         dimmed: spec.dimmed,
                         swatch: spec.swatch,
                         swatch_x,
-                        label: spec.label.clone(),
+                        label: spec.label,
                         label_x,
-                        value: spec.value.clone(),
+                        value: spec.value,
                         value_x,
                         toggle_hit,
                         remove_hit,
@@ -943,6 +1052,7 @@ impl LegendPrimitive {
     fn collect_primary_items(
         &self,
         ctx: &PrimitivePaintContext<'_>,
+        mut window: Option<&mut Window>,
         idx: usize,
         muted: Hsla,
         text: Hsla,
@@ -972,11 +1082,12 @@ impl LegendPrimitive {
                 let value_text = ctx.format_raw_value(value);
                 out.push(build_item_spec(
                     ctx,
+                    window.as_deref_mut(),
                     None,
                     false,
                     None,
-                    Some((label.to_owned(), muted, FontWeight::NORMAL)),
-                    Some((value_text, color, FontWeight::MEDIUM)),
+                    Some((label, muted, FontWeight::NORMAL)),
+                    Some((&value_text, color, FontWeight::MEDIUM)),
                     self.style.font_size,
                     0.0,
                     0.0,
@@ -999,11 +1110,12 @@ impl LegendPrimitive {
                 ) {
                     out.push(build_item_spec(
                         ctx,
+                        window.as_deref_mut(),
                         None,
                         false,
                         None,
                         None,
-                        Some((chg_text, chg_color, FontWeight::MEDIUM)),
+                        Some((&chg_text, chg_color, FontWeight::MEDIUM)),
                         self.style.font_size,
                         0.0,
                         0.0,
@@ -1014,11 +1126,12 @@ impl LegendPrimitive {
                 let vol_text = ValueFormat::volume().format_value(bar.volume, 1.0);
                 out.push(build_item_spec(
                     ctx,
+                    window.as_deref_mut(),
                     None,
                     false,
                     None,
-                    Some(("V".to_owned(), muted, FontWeight::NORMAL)),
-                    Some((vol_text, color, FontWeight::MEDIUM)),
+                    Some(("V", muted, FontWeight::NORMAL)),
+                    Some((&vol_text, color, FontWeight::MEDIUM)),
                     self.style.font_size,
                     0.0,
                     0.0,
@@ -1054,11 +1167,12 @@ impl LegendPrimitive {
             .unwrap_or_else(|| "—".to_owned());
         out.push(build_item_spec(
             ctx,
+            window.as_deref_mut(),
             None,
             false,
             None,
             None,
-            Some((value_text, value_color, FontWeight::MEDIUM)),
+            Some((&value_text, value_color, FontWeight::MEDIUM)),
             self.style.font_size,
             0.0,
             0.0,
@@ -1081,11 +1195,12 @@ impl LegendPrimitive {
         {
             out.push(build_item_spec(
                 ctx,
+                window.as_deref_mut(),
                 None,
                 false,
                 None,
                 None,
-                Some((chg_text, chg_color, FontWeight::MEDIUM)),
+                Some((&chg_text, chg_color, FontWeight::MEDIUM)),
                 self.style.font_size,
                 0.0,
                 0.0,
@@ -1100,11 +1215,12 @@ impl LegendPrimitive {
             let vol_color = if bar.close >= bar.open { up } else { down };
             out.push(build_item_spec(
                 ctx,
+                window,
                 None,
                 false,
                 None,
-                Some(("V".to_owned(), muted, FontWeight::NORMAL)),
-                Some((vol_text, vol_color, FontWeight::MEDIUM)),
+                Some(("V", muted, FontWeight::NORMAL)),
+                Some((&vol_text, vol_color, FontWeight::MEDIUM)),
                 self.style.font_size,
                 0.0,
                 0.0,
@@ -1116,6 +1232,7 @@ impl LegendPrimitive {
     fn collect_series_items(
         &self,
         ctx: &PrimitivePaintContext<'_>,
+        mut window: Option<&mut Window>,
         active_index: Option<usize>,
         muted: Hsla,
         fallback_text: Hsla,
@@ -1157,11 +1274,12 @@ impl LegendPrimitive {
             };
             out.push(build_item_spec(
                 ctx,
+                window.as_deref_mut(),
                 series.id,
                 dimmed,
                 swatch,
-                Some((label, muted, FontWeight::NORMAL)),
-                Some((value_text, series_color, FontWeight::MEDIUM)),
+                Some((&label, muted, FontWeight::NORMAL)),
+                Some((&value_text, series_color, FontWeight::MEDIUM)),
                 self.style.font_size,
                 toggle_w,
                 remove_w,
@@ -1186,9 +1304,9 @@ struct LegendItemPlan {
     dimmed: bool,
     swatch: Option<Hsla>,
     swatch_x: f64,
-    label: Option<(String, Hsla, FontWeight)>,
+    label: Option<ShapedLine>,
     label_x: f64,
-    value: Option<(String, Hsla, FontWeight)>,
+    value: Option<ShapedLine>,
     value_x: f64,
     toggle_hit: Option<(SeriesId, Bounds<Pixels>)>,
     remove_hit: Option<(SeriesId, Bounds<Pixels>)>,
@@ -1198,8 +1316,10 @@ struct LegendItemSpec {
     series_id: Option<SeriesId>,
     dimmed: bool,
     swatch: Option<Hsla>,
-    label: Option<(String, Hsla, FontWeight)>,
-    value: Option<(String, Hsla, FontWeight)>,
+    label: Option<ShapedLine>,
+    value: Option<ShapedLine>,
+    has_label: bool,
+    has_value: bool,
     toggle_w: f64,
     remove_w: f64,
     label_w: f64,
@@ -1207,34 +1327,41 @@ struct LegendItemSpec {
     total_w: f64,
 }
 
-/// Maps ASCII digits to `'8'` and `'-'` to `'+'` so proportional-font value
-/// slots keep steady width across live tick updates.
-fn normalize_value_template(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii_digit() {
-                '8'
-            } else if ch == '-' {
-                '+'
-            } else {
-                ch
-            }
-        })
-        .collect()
+fn measure_legend_text_fallback(
+    ctx: &PrimitivePaintContext<'_>,
+    text: &str,
+    font_size: f32,
+    weight: FontWeight,
+) -> f64 {
+    let base = ctx.measure_text_width(text, font_size);
+    let weight_boost = if weight.0 >= FontWeight::BOLD.0 {
+        1.08
+    } else {
+        1.0
+    };
+    let wide_extra = text
+        .chars()
+        .filter(|c| matches!(c, 'W' | 'M' | '%'))
+        .count() as f64
+        * f64::from(font_size)
+        * 0.14;
+    base * weight_boost + wide_extra
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_item_spec(
     ctx: &PrimitivePaintContext<'_>,
+    mut window: Option<&mut Window>,
     series_id: Option<SeriesId>,
     dimmed: bool,
     swatch: Option<Hsla>,
-    label: Option<(String, Hsla, FontWeight)>,
-    value: Option<(String, Hsla, FontWeight)>,
+    label: Option<(&str, Hsla, FontWeight)>,
+    value: Option<(&str, Hsla, FontWeight)>,
     font_size: f32,
     toggle_w: f64,
     remove_w: f64,
 ) -> LegendItemSpec {
+    let dim_factor = if dimmed { DIM_ALPHA_FACTOR } else { 1.0 };
     let mut total_w = 0.0_f64;
     if toggle_w > 0.0 {
         total_w += toggle_w + BTN_GAP;
@@ -1242,24 +1369,42 @@ fn build_item_spec(
     if swatch.is_some() {
         total_w += SWATCH_SIZE + SWATCH_GAP;
     }
-    let label_w = label
-        .as_ref()
-        .map(|(text, _, _)| ctx.measure_text_width(text, font_size))
-        .unwrap_or(0.0);
-    total_w += label_w;
-    let value_w = value
-        .as_ref()
-        .map(|(text, _, _)| {
-            let actual_w = ctx.measure_text_width(text, font_size);
-            let template = normalize_value_template(text);
-            if template != *text {
-                actual_w.max(ctx.measure_text_width(&template, font_size))
+    let has_label = label.is_some();
+    let (shaped_label, label_w) = match label {
+        Some((text, mut color, weight)) => {
+            if let Some(win) = window.as_deref_mut() {
+                color.a *= dim_factor;
+                let shaped = ctx.shape_text(win, text, font_size, color, weight);
+                let w = f32::from(shaped.width) as f64;
+                (Some(shaped), w)
             } else {
-                actual_w
+                (
+                    None,
+                    measure_legend_text_fallback(ctx, text, font_size, weight),
+                )
             }
-        })
-        .unwrap_or(0.0);
-    if label.is_some() && value.is_some() {
+        }
+        None => (None, 0.0),
+    };
+    total_w += label_w;
+    let has_value = value.is_some();
+    let (shaped_value, value_w) = match value {
+        Some((text, mut color, weight)) => {
+            if let Some(win) = window {
+                color.a *= dim_factor;
+                let shaped = ctx.shape_text(win, text, font_size, color, weight);
+                let w = f32::from(shaped.width) as f64;
+                (Some(shaped), w)
+            } else {
+                (
+                    None,
+                    measure_legend_text_fallback(ctx, text, font_size, weight),
+                )
+            }
+        }
+        None => (None, 0.0),
+    };
+    if has_label && has_value {
         total_w += LABEL_VAL_GAP;
     }
     total_w += value_w;
@@ -1270,8 +1415,10 @@ fn build_item_spec(
         series_id,
         dimmed,
         swatch,
-        label,
-        value,
+        label: shaped_label,
+        value: shaped_value,
+        has_label,
+        has_value,
         toggle_w,
         remove_w,
         label_w,
@@ -1529,15 +1676,5 @@ mod tests {
         );
         // Non-finite delta returns None.
         assert_eq!(format_change_strings(f64::NAN, 100.0, fmt), None);
-    }
-
-    #[test]
-    fn normalize_value_template_stabilizes_digits_and_signs() {
-        assert_eq!(normalize_value_template("104.11"), "888.88");
-        assert_eq!(normalize_value_template("104.88"), "888.88");
-        assert_eq!(normalize_value_template("-1.25 (-1.25%)"), "+8.88 (+8.88%)");
-        assert_eq!(normalize_value_template("1.25K"), "8.88K");
-        assert_eq!(normalize_value_template("$104.20"), "$888.88");
-        assert_eq!(normalize_value_template("—"), "—");
     }
 }

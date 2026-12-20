@@ -361,6 +361,38 @@ mod legend_v2_tests {
                     .any(|(h, _)| *h == LegendHit::ToggleSeries(s1_id)),
                 "chart-hidden series must still be toggleable in interactive legend"
             );
+
+            // Border-only legend (background_alpha = 0.0 + border_color) renders cleanly.
+            {
+                let mut l = legend.borrow_mut();
+                l.try_set_style(
+                    LegendStyle::default()
+                        .with_background_alpha(0.0)
+                        .with_border_color(Color::from_rgb_hex(0xf59e0b)),
+                )
+                .unwrap();
+                l.set_interactive(true);
+            }
+            chart.update(cx, |c, cx| {
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+
+            // Removing all series causes hit_test to early-return None cleanly.
+            chart.update(cx, |c, cx| {
+                for sid in c.series_ids() {
+                    c.try_remove_series(sid, cx).unwrap();
+                }
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            seen_hits.borrow_mut().clear();
+            for y in (6..80).step_by(6) {
+                for x in (8..260).step_by(6) {
+                    window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+                }
+            }
+            assert!(seen_hits.borrow().is_empty());
         })
         .unwrap();
     }
@@ -519,6 +551,27 @@ mod shapes_v2_tests {
                 ..
             })
         ));
+        // ShapesPrimitive::try_add rejects invalid ShapeStyle::label_font_size atomically.
+        assert!(matches!(
+            shapes.try_add(
+                ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 })
+                    .with_style(ShapeStyle::default().with_label_font_size(0.0))
+            ),
+            Err(OverlayError::InvalidPositiveValue {
+                field: "shape.label_font_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            shapes.try_add(
+                ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 })
+                    .with_style(ShapeStyle::default().with_label_font_size(99.0))
+            ),
+            Err(OverlayError::InvalidRange {
+                field: "shape.label_font_size",
+                ..
+            })
+        ));
         assert!(shapes.is_empty());
     }
 
@@ -562,6 +615,28 @@ mod shapes_v2_tests {
         assert_eq!(
             snap_anchor_to_store(ShapeAnchor::new(1_600, 109.7), &store),
             ShapeAnchor::new(2_000, 110.0)
+        );
+        // ±Inf returns unchanged.
+        assert_eq!(
+            snap_anchor_to_store(ShapeAnchor::new(1_000, f64::INFINITY), &store),
+            ShapeAnchor::new(1_000, f64::INFINITY)
+        );
+        assert_eq!(
+            snap_anchor_to_store(ShapeAnchor::new(1_000, f64::NEG_INFINITY), &store),
+            ShapeAnchor::new(1_000, f64::NEG_INFINITY)
+        );
+        // OHLC tie prefers earliest candidate in [open, high, low, close].
+        let tie_bar = Bar::new(5_000, 100.0, 110.0, 90.0, 105.0, 1.0).unwrap();
+        let mut single = BarStore::new();
+        single.try_replace_all(&[tie_bar]).unwrap();
+        // Single bar snaps out-of-range timestamp to 5_000, and price 105.0 equidistant from 100/110 picks 105.0 (close).
+        assert_eq!(
+            snap_anchor_to_store(ShapeAnchor::new(0, 102.5), &single),
+            ShapeAnchor::new(5_000, 100.0) // equidistant between open=100 and close=105 -> open wins
+        );
+        assert_eq!(
+            snap_anchor_to_store(ShapeAnchor::new(9_999, 107.5), &single),
+            ShapeAnchor::new(5_000, 110.0) // equidistant between high=110 and close=105 -> high wins
         );
     }
 
@@ -904,8 +979,229 @@ mod shapes_v2_tests {
                 shapes.borrow().get(h_id).unwrap().kind,
                 ShapeKind::HorizontalLine { price: 115.0 }
             );
+            // handle_key_down undo/redo of Modify (Alt modifier must be ignored).
+            assert!(!helper.borrow_mut().handle_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        modifiers: Modifiers {
+                            control: true,
+                            alt: true,
+                            ..Default::default()
+                        },
+                        key: "z".to_owned(),
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                &mut shapes.borrow_mut()
+            ));
+            assert!(helper.borrow_mut().handle_key_down(
+                &key_event("z", false, true, false),
+                &mut shapes.borrow_mut()
+            ));
+            assert_eq!(
+                shapes.borrow().get(h_id).unwrap().kind,
+                ShapeKind::HorizontalLine { price: 115.0 }
+            );
+            assert!(
+                helper
+                    .borrow_mut()
+                    .handle_key_down(&key_event("z", false, true, true), &mut shapes.borrow_mut())
+            );
+            assert_ne!(
+                shapes.borrow().get(h_id).unwrap().kind,
+                ShapeKind::HorizontalLine { price: 115.0 }
+            );
             let _ = PointerEventKind::Up;
             let _ = PointerAction::Consume;
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn polyline_double_click_short_cancel_mid_draft_guard_switch_and_closed_hit(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::ClickOptions;
+        use gpui_klinechart::core::ValueScaleMode;
+
+        let bars = sample_bars();
+        let shapes = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+        let seen_hits: Rc<RefCell<Vec<ShapeHit>>> = Rc::new(RefCell::new(Vec::new()));
+        let s_ptr = shapes.clone();
+        let h_ptr = helper.clone();
+        let hits_cb = seen_hits.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_primitive(Box::new(shapes.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if let Some((_, ref hit)) = ev.hit
+                        && let Some(sh) = ShapeHit::parse(hit)
+                    {
+                        hits_cb.borrow_mut().push(sh);
+                    }
+                    let mut s = s_ptr.borrow_mut();
+                    h_ptr.borrow_mut().handle_pointer_event(ev, &mut s)
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(800.0), px(500.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. Seed a polyline draft, verify direct undo()/redo() return false while placing.
+            {
+                let mut s = shapes.borrow_mut();
+                helper
+                    .borrow_mut()
+                    .set_tool(DrawingTool::HorizontalLine, &mut s);
+            }
+            window.pointer_down(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            assert!(helper.borrow().can_undo());
+
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Polyline, &mut s);
+            }
+            window.pointer_down(point(px(150.0), px(260.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(150.0), px(260.0)), MouseButton::Left, cx);
+            assert!(helper.borrow().is_placing());
+            assert!(!helper.borrow_mut().undo(&mut shapes.borrow_mut()));
+            assert!(!helper.borrow_mut().redo(&mut shapes.borrow_mut()));
+
+            // 2. Enter with only 1 vertex cancels cleanly without leaving draft or undo entry.
+            let len_before = shapes.borrow().len();
+            assert!(helper.borrow_mut().handle_key_down(
+                &key_event("enter", false, false, false),
+                &mut shapes.borrow_mut()
+            ));
+            assert!(!helper.borrow().is_placing());
+            assert_eq!(shapes.borrow().len(), len_before - 1);
+
+            // 3. Mid-draft set_tool removes draft cleanly.
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Polyline, &mut s);
+            }
+            window.pointer_down(point(px(160.0), px(260.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(160.0), px(260.0)), MouseButton::Left, cx);
+            assert_eq!(shapes.borrow().len(), len_before);
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Select, &mut s);
+            }
+            assert!(!helper.borrow().is_placing());
+            assert_eq!(shapes.borrow().len(), len_before - 1);
+
+            // 4. Double-clicking the second vertex commits a 2-vertex Polyline end-to-end.
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Polyline, &mut s);
+            }
+            window.click_with_options(
+                "shapes-v2-host",
+                ClickOptions::new()
+                    .with_offset(point(px(160.0), px(260.0)))
+                    .with_count(1),
+                cx,
+            );
+            window.click_with_options(
+                "shapes-v2-host",
+                ClickOptions::new()
+                    .with_offset(point(px(280.0), px(180.0)))
+                    .with_count(1),
+                cx,
+            );
+            window.click_with_options(
+                "shapes-v2-host",
+                ClickOptions::new()
+                    .with_offset(point(px(280.0), px(180.0)))
+                    .with_count(2),
+                cx,
+            );
+            assert!(!helper.borrow().is_placing());
+            let dbl_id = shapes.borrow().selected().unwrap();
+            let dbl_len = {
+                let s = shapes.borrow();
+                let ShapeKind::Polyline { points, .. } = &s.get(dbl_id).unwrap().kind else {
+                    panic!("expected Polyline");
+                };
+                points.len()
+            };
+            assert_eq!(dbl_len, 2);
+
+            // 5. Closed polyline hits on its closing segment.
+            shapes.borrow_mut().clear();
+            let closed_id = shapes
+                .borrow_mut()
+                .try_add(ShapeEntity::new(ShapeKind::Polyline {
+                    points: vec![
+                        ShapeAnchor::new(bars[10].timestamp, bars[10].low),
+                        ShapeAnchor::new(bars[10].timestamp, bars[30].high),
+                        ShapeAnchor::new(bars[35].timestamp, bars[30].high),
+                    ],
+                    closed: true,
+                }))
+                .unwrap();
+            chart.update(cx, |c, cx| {
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            seen_hits.borrow_mut().clear();
+            for y in (40..440).step_by(6) {
+                for x in (40..720).step_by(24) {
+                    window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+                }
+            }
+            assert!(seen_hits.borrow().contains(&ShapeHit::Body(closed_id)));
+
+            // 7. On Logarithmic scale, skipping unprojectable non-positive anchor 0 keeps handle index 1 intact.
+            shapes.borrow_mut().clear();
+            let log_id = shapes
+                .borrow_mut()
+                .try_add_selected(ShapeEntity::new(ShapeKind::TrendLine {
+                    start: ShapeAnchor::new(bars[10].timestamp, -5.0),
+                    end: ShapeAnchor::new(bars[30].timestamp, bars[30].close),
+                    extend_left: false,
+                    extend_right: false,
+                }))
+                .unwrap();
+            chart.update(cx, |c, cx| {
+                c.try_set_pane_scale_mode(&PaneId::Main, ValueScaleMode::Logarithmic, cx)
+                    .unwrap();
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            seen_hits.borrow_mut().clear();
+            for y in (20..440).step_by(4) {
+                for x in (20..760).step_by(4) {
+                    window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+                }
+            }
+            assert!(seen_hits.borrow().contains(&ShapeHit::Handle {
+                shape_id: log_id,
+                index: 1,
+            }));
+            assert!(!seen_hits.borrow().contains(&ShapeHit::Handle {
+                shape_id: log_id,
+                index: 0,
+            }));
         })
         .unwrap();
     }
@@ -961,6 +1257,14 @@ mod serde_v2_tests {
                 ShapeAnchor::new(20, 90.0),
             ),
             ShapeKind::arrow(ShapeAnchor::new(10, 100.0), ShapeAnchor::new(20, 115.0)),
+            ShapeKind::Polyline {
+                points: vec![
+                    ShapeAnchor::new(10, 100.0),
+                    ShapeAnchor::new(15, 105.0),
+                    ShapeAnchor::new(20, 102.0),
+                ],
+                closed: true,
+            },
             ShapeKind::polyline(vec![
                 ShapeAnchor::new(10, 100.0),
                 ShapeAnchor::new(15, 105.0),

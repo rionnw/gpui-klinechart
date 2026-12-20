@@ -661,19 +661,10 @@ impl ShapeKind {
                     .max(retracement.timestamp),
             )),
             Self::RiskReward {
-                entry,
-                stop_loss,
-                take_profit,
-                ..
+                entry, take_profit, ..
             } => Some((
-                entry
-                    .timestamp
-                    .min(stop_loss.timestamp)
-                    .min(take_profit.timestamp),
-                entry
-                    .timestamp
-                    .max(stop_loss.timestamp)
-                    .max(take_profit.timestamp),
+                entry.timestamp.min(take_profit.timestamp),
+                entry.timestamp.max(take_profit.timestamp),
             )),
             Self::Polyline { points, .. } => {
                 let first = points.first()?;
@@ -688,7 +679,7 @@ impl ShapeKind {
         }
     }
 
-    fn handle_points(&self, ctx: &PrimitivePaintContext<'_>) -> Vec<(f64, f64)> {
+    fn handle_points(&self, ctx: &PrimitivePaintContext<'_>) -> Vec<(usize, (f64, f64))> {
         let mut pts = Vec::with_capacity(3);
         let plot = ctx.plot_bounds();
         let mid_x = f32::from(plot.origin.x) as f64 + f32::from(plot.size.width) as f64 * 0.5;
@@ -703,12 +694,12 @@ impl ShapeKind {
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
                 if let (Some(x), Some(y)) =
                     (ctx.timestamp_to_x(end.timestamp), ctx.value_to_y(end.price))
                 {
-                    pts.push((x, y));
+                    pts.push((1, (x, y)));
                 }
             }
             Self::HorizontalRay { anchor } | Self::TextCallout { anchor, .. } => {
@@ -716,17 +707,17 @@ impl ShapeKind {
                     ctx.timestamp_to_x(anchor.timestamp),
                     ctx.value_to_y(anchor.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
             }
             Self::HorizontalLine { price } => {
                 if let Some(y) = ctx.value_to_y(*price) {
-                    pts.push((mid_x, y));
+                    pts.push((0, (mid_x, y)));
                 }
             }
             Self::VerticalLine { timestamp } => {
                 if let Some(x) = ctx.timestamp_to_x(*timestamp) {
-                    pts.push((x, mid_y));
+                    pts.push((0, (x, mid_y)));
                 }
             }
             Self::ParallelChannel {
@@ -739,18 +730,18 @@ impl ShapeKind {
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
                 if let (Some(x), Some(y)) =
                     (ctx.timestamp_to_x(end.timestamp), ctx.value_to_y(end.price))
                 {
-                    pts.push((x, y));
+                    pts.push((1, (x, y)));
                 }
                 if let (Some(x), Some(y)) = (
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price + *offset_price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((2, (x, y)));
                 }
             }
             Self::FibExtension {
@@ -759,12 +750,12 @@ impl ShapeKind {
                 retracement,
                 ..
             } => {
-                for anchor in [start, end, retracement] {
+                for (idx, anchor) in [start, end, retracement].into_iter().enumerate() {
                     if let (Some(x), Some(y)) = (
                         ctx.timestamp_to_x(anchor.timestamp),
                         ctx.value_to_y(anchor.price),
                     ) {
-                        pts.push((x, y));
+                        pts.push((idx, (x, y)));
                     }
                 }
             }
@@ -774,23 +765,24 @@ impl ShapeKind {
                 take_profit,
                 ..
             } => {
-                for anchor in [entry, stop_loss, take_profit] {
-                    if let (Some(x), Some(y)) = (
-                        ctx.timestamp_to_x(anchor.timestamp),
-                        ctx.value_to_y(anchor.price),
-                    ) {
-                        pts.push((x, y));
+                for (idx, ts, price) in [
+                    (0, entry.timestamp, entry.price),
+                    (1, entry.timestamp, stop_loss.price),
+                    (2, take_profit.timestamp, take_profit.price),
+                ] {
+                    if let (Some(x), Some(y)) = (ctx.timestamp_to_x(ts), ctx.value_to_y(price)) {
+                        pts.push((idx, (x, y)));
                     }
                 }
             }
             Self::Polyline { points, .. } => {
                 pts.reserve(points.len().saturating_sub(3));
-                for anchor in points {
+                for (idx, anchor) in points.iter().enumerate() {
                     if let (Some(x), Some(y)) = (
                         ctx.timestamp_to_x(anchor.timestamp),
                         ctx.value_to_y(anchor.price),
                     ) {
-                        pts.push((x, y));
+                        pts.push((idx, (x, y)));
                     }
                 }
             }
@@ -1132,10 +1124,7 @@ impl ShapesPrimitive {
             } => {
                 *entry = start;
                 *take_profit = end;
-                *stop_loss = ShapeAnchor::new(
-                    start.timestamp,
-                    start.price - (end.price - start.price) * 0.5,
-                );
+                *stop_loss = controller::default_risk_reward_stop_loss(start, end);
             }
             ShapeKind::Polyline { points, .. } => {
                 *points = vec![start, end];
@@ -1305,24 +1294,14 @@ impl ShapesPrimitive {
                     prices[2] = take_profit.price;
                     3
                 }
-                ShapeKind::Polyline { points, .. } if is_selected => {
-                    let mut emitted: Vec<f64> = Vec::with_capacity(points.len());
-                    for pt in points {
-                        if !pt.price.is_finite() {
-                            continue;
-                        }
-                        if emitted.iter().any(|prev| (prev - pt.price).abs() <= 1e-9) {
-                            continue;
-                        }
-                        if let Some(y) = ctx.value_to_y(pt.price)
-                            && y >= y0
-                            && y <= y1
-                        {
-                            emitted.push(pt.price);
-                            out.push((record.id, y, pt.price));
-                        }
+                ShapeKind::Polyline { .. } if is_selected => {
+                    if let Some((min_price, max_price)) = record.entity.kind.price_bounds() {
+                        prices[0] = min_price;
+                        prices[1] = max_price;
+                        2
+                    } else {
+                        0
                     }
-                    0
                 }
                 ShapeKind::ParallelChannel {
                     start,
@@ -1741,7 +1720,13 @@ impl Primitive for ShapesPrimitive {
                 .handle_fill_color
                 .map(|c| ctx.resolve_color(c))
                 .unwrap_or(ctx.palette().background);
-            let handles = record.entity.kind.handle_points(ctx);
+            let handles: Vec<(f64, f64)> = record
+                .entity
+                .kind
+                .handle_points(ctx)
+                .into_iter()
+                .map(|(_, coords)| coords)
+                .collect();
             paint_handles(
                 window,
                 &handles,
@@ -1864,14 +1849,7 @@ impl Primitive for ShapesPrimitive {
             && record.entity.visible
         {
             let hit_radius = f64::from(self.handle_radius).max(HANDLE_HIT_RADIUS);
-            for (idx, (hx, hy)) in record
-                .entity
-                .kind
-                .handle_points(ctx)
-                .into_iter()
-                .enumerate()
-                .rev()
-            {
+            for (idx, (hx, hy)) in record.entity.kind.handle_points(ctx).into_iter().rev() {
                 if (pt.0 - hx).hypot(pt.1 - hy) <= hit_radius {
                     return Some(PrimitiveHit::new(
                         Cow::Owned(format!(
