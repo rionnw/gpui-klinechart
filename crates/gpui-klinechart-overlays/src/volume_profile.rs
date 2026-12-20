@@ -125,7 +125,7 @@ impl Default for VolumeProfileStyle {
             value_area_line_width: 1.0,
             value_area_line_pattern: LinePattern::Dashed {
                 dash: 4.0,
-                gap: 3.0,
+                gap: 4.0,
             },
             value_area_alpha: 135,
             outside_area_alpha: 55,
@@ -209,6 +209,13 @@ impl VolumeProfileStyle {
     #[must_use]
     pub const fn with_poc_color(mut self, color: Color) -> Self {
         self.poc_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::value_area_line_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_value_area_line_color(mut self, color: Color) -> Self {
+        self.value_area_line_color = Some(color);
         self
     }
 

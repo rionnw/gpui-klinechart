@@ -459,6 +459,10 @@ fn timescale_bubble_metrics(radius: f64) -> (f64, f64) {
     (bottom_pad, cluster_gap)
 }
 
+fn timescale_bubble_font_size(radius: f32) -> f32 {
+    (radius * (9.5 / DEFAULT_TIMESCALE_BUBBLE_RADIUS)).clamp(7.0, 22.0)
+}
+
 /// Projects and clusters timescale marks in screen space inside the target
 /// pane's bottom strip `(primary_mark_idx, anchor_x, cy, cluster_count)`,
 /// clustering same-bar marks into compact stacks.
@@ -726,7 +730,7 @@ impl Primitive for MarksPrimitive {
                 let plot_x1 = plot_x0 + f32::from(plot.size.width) as f64;
                 let default_color = ctx.palette().text;
                 let d = self.timescale_bubble_radius * 2.0;
-                let font_size = 9.5_f32;
+                let font_size = timescale_bubble_font_size(self.timescale_bubble_radius);
                 let line_h = f64::from(font_size * 1.25);
 
                 for (idx, bx, by, _count) in clusters {
@@ -1086,5 +1090,13 @@ mod tests {
         assert!(f32::from(top_right.origin.x + top_right.size.width) <= 206.0);
         assert!(f32::from(top_right.origin.y) >= 24.0);
         assert!(f32::from(top_right.origin.y + top_right.size.height) <= 136.0);
+
+        // Cluster gap and bubble font size scale cleanly with radius.
+        assert_eq!(timescale_bubble_metrics(9.0), (12.0, 26.0));
+        assert_eq!(timescale_bubble_metrics(18.0), (21.0, 44.0));
+        assert!((timescale_bubble_font_size(9.0) - 9.5).abs() < 1e-6);
+        assert_eq!(timescale_bubble_font_size(5.0), 7.0);
+        assert!((timescale_bubble_font_size(18.0) - 19.0).abs() < 1e-6);
+        assert_eq!(timescale_bubble_font_size(32.0), 22.0);
     }
 }

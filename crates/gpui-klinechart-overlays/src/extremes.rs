@@ -14,7 +14,7 @@ use crate::error::{OverlayError, validate_pane, validate_positive, validate_rang
 const MAX_EXTREME_FONT_SIZE: f32 = 64.0;
 const MAX_STEM_LENGTH: f64 = 120.0;
 const DEFAULT_STEM_LENGTH: f64 = 14.0;
-const DEFAULT_STEM_WIDTH: f32 = 1.0;
+const DEFAULT_STEM_WIDTH: f32 = 1.25;
 const MAX_STEM_WIDTH: f32 = 16.0;
 const STEM_START_GAP: f64 = 2.0;
 const MIN_STEM_RISE: f64 = 7.0;

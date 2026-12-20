@@ -403,7 +403,7 @@ impl Render for VolumeProfileView {
                                                 s.value_area_line_width = 1.0;
                                                 s.value_area_line_pattern = LinePattern::Dashed {
                                                     dash: 4.0,
-                                                    gap: 3.0,
+                                                    gap: 4.0,
                                                 };
                                             }
                                         });

@@ -456,7 +456,7 @@ impl Render for AnnotationsAndBandsView {
                                     if self.thick_stems {
                                         "Stem: 2.5px"
                                     } else {
-                                        "Stem: 1px"
+                                        "Stem: 1.25px"
                                     }
                                     .to_owned(),
                                     self.thick_stems,
@@ -465,7 +465,7 @@ impl Render for AnnotationsAndBandsView {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.thick_stems = !this.thick_stems;
-                                        let w = if this.thick_stems { 2.5 } else { 1.0 };
+                                        let w = if this.thick_stems { 2.5 } else { 1.25 };
                                         this.extremes
                                             .borrow_mut()
                                             .try_set_stem_width(w)

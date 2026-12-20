@@ -79,9 +79,13 @@ mod serde_tests {
             serde_json::from_str::<OrderLine>(&serde_json::to_string(&order).unwrap()).unwrap(),
             order
         );
-        let min_order: OrderLine =
-            serde_json::from_str(r#"{"id":"o-min","side":"Buy","price":10.0}"#).unwrap();
-        assert_eq!(min_order, OrderLine::new("o-min", TradeSide::Buy, 10.0));
+        // Pre-0.2.0 JSON lacking the new optional fields still deserializes, while `{}` fails.
+        assert!(serde_json::from_str::<OrderLine>("{}").is_err());
+        let legacy_order: OrderLine = serde_json::from_str(
+            r#"{"id":"o-leg","side":"Buy","price":10.0,"quantity_text":"","label":"","color":null,"draggable":false,"cancellable":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_order, OrderLine::new("o-leg", TradeSide::Buy, 10.0));
 
         let pos = PositionLine::new("pos:1", TradeSide::Sell, 99.5)
             .with_quantity_text("1.0")
@@ -96,9 +100,15 @@ mod serde_tests {
             serde_json::from_str::<PositionLine>(&serde_json::to_string(&pos).unwrap()).unwrap(),
             pos
         );
-        let min_pos: PositionLine =
-            serde_json::from_str(r#"{"id":"p-min","side":"Sell","entry_price":20.0}"#).unwrap();
-        assert_eq!(min_pos, PositionLine::new("p-min", TradeSide::Sell, 20.0));
+        assert!(serde_json::from_str::<PositionLine>("{}").is_err());
+        let legacy_pos: PositionLine = serde_json::from_str(
+            r#"{"id":"p-leg","side":"Sell","entry_price":20.0,"quantity_text":"","pnl_text":"","color":null,"closable":false,"reversible":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_pos,
+            PositionLine::new("p-leg", TradeSide::Sell, 20.0)
+        );
 
         let exec = ExecutionMark::new("exec:1", 123_456, TradeSide::Buy, 100.0)
             .with_quantity_text("0.25")
@@ -107,13 +117,7 @@ mod serde_tests {
             serde_json::from_str::<ExecutionMark>(&serde_json::to_string(&exec).unwrap()).unwrap(),
             exec
         );
-        let min_exec: ExecutionMark =
-            serde_json::from_str(r#"{"id":"e-min","timestamp":5,"side":"Buy","price":50.0}"#)
-                .unwrap();
-        assert_eq!(
-            min_exec,
-            ExecutionMark::new("e-min", 5, TradeSide::Buy, 50.0)
-        );
+        assert!(serde_json::from_str::<ExecutionMark>("{}").is_err());
 
         assert_eq!(
             serde_json::from_str::<PriceLineLabelAlign>(
@@ -130,8 +134,15 @@ mod serde_tests {
             serde_json::from_str::<PriceLineSpec>(&serde_json::to_string(&pl).unwrap()).unwrap(),
             pl
         );
-        let min_pl: PriceLineSpec = serde_json::from_str(r#"{"price":42.5}"#).unwrap();
-        assert_eq!(min_pl, PriceLineSpec::new(42.5));
+        assert!(serde_json::from_str::<PriceLineSpec>("{}").is_err());
+        let legacy_pl: PriceLineSpec = serde_json::from_str(
+            r#"{"price":42.5,"color":null,"width":1.0,"pattern":"Solid","label":null,"show_axis_label":true,"include_in_autoscale":false,"visible":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_pl,
+            PriceLineSpec::new(42.5).with_pattern(LinePattern::Solid)
+        );
 
         let vp = VolumeProfileStyle::default()
             .with_poc_line_width(2.5)
@@ -197,6 +208,8 @@ mod trading_style_tests {
 
         let bad_cases = [
             baseline.clone().with_card_height(0.0),
+            baseline.clone().with_card_height(3.9),
+            baseline.clone().with_card_height(96.1),
             baseline.clone().with_card_height(f32::NAN),
             baseline.clone().with_card_corner_radius(-1.0),
             baseline.clone().with_card_font_size(0.0),
@@ -204,6 +217,10 @@ mod trading_style_tests {
             baseline.clone().with_card_font_size(f32::INFINITY),
             baseline.clone().with_card_margin(-0.1),
             baseline.clone().with_button_width(0.0),
+            baseline.clone().with_reverse_label(""),
+            baseline.clone().with_reverse_label("   "),
+            baseline.clone().with_close_label(""),
+            baseline.clone().with_cancel_label(" \t "),
             baseline.clone().with_order_line_width(-1.0),
             baseline
                 .clone()
@@ -225,6 +242,28 @@ mod trading_style_tests {
             assert!(trading.try_set_style(bad).is_err());
             assert_eq!(trading.style(), &baseline);
         }
+
+        // autoscale_margins tracks custom card_height.
+        trading.set_include_in_autoscale(true);
+        trading
+            .try_upsert_order(OrderLine::new("o-margin", TradeSide::Buy, 100.0))
+            .unwrap();
+        trading
+            .try_set_style(TradingStyle::default().with_card_height(32.0))
+            .unwrap();
+        assert_eq!(
+            gpui_klinechart::Primitive::autoscale_margins(
+                &trading,
+                &gpui_klinechart::core::ChartModel::default(),
+                0..10,
+                &ChartStyle::dark(),
+                false,
+            ),
+            (18.0, 18.0)
+        );
+        trading.remove_order("o-margin");
+        trading.set_include_in_autoscale(false);
+        trading.try_set_style(baseline.clone()).unwrap();
 
         // Per-item validation is atomic too.
         trading
@@ -525,18 +564,19 @@ mod trading_style_tests {
                         && (q.bounds.size.height.0 / sf - 3.0).abs() < 0.75
                 }));
 
-                // Verify order divider quad and exact hit parity on body & wider cancel button.
+                // Verify inset order divider quad (26px inside 28px card) and exact hit parity.
                 let order_dividers: Vec<f32> = window
                     .painted_quads()
                     .iter()
                     .filter(|q| {
+                        let qh = q.bounds.size.height.0 / sf;
                         q.background == order_bg
-                            && (q.bounds.size.height.0 / sf - 28.0).abs() < 1.0
+                            && (qh - 26.0).abs() < 1.5
                             && (q.bounds.size.width.0 / sf) <= 2.5
                     })
                     .map(|q| q.bounds.origin.x.0 / sf)
                     .collect();
-                assert_eq!(order_dividers.len(), 1, "expected 1 cancel divider");
+                assert_eq!(order_dividers.len(), 1, "expected 1 inset cancel divider");
                 let odiv = order_dividers[0];
                 let o_mid_y = oy + oh * 0.5;
                 assert!(
@@ -575,8 +615,9 @@ mod trading_style_tests {
                     .painted_quads()
                     .iter()
                     .filter(|q| {
+                        let qh = q.bounds.size.height.0 / sf;
                         q.background == pos_bg
-                            && (q.bounds.size.height.0 / sf - 28.0).abs() < 1.0
+                            && (qh - 26.0).abs() < 1.5
                             && (q.bounds.size.width.0 / sf) <= 2.5
                     })
                     .map(|q| q.bounds.origin.x.0 / sf)
@@ -697,6 +738,156 @@ mod trading_style_tests {
                     .any(|h| h == r#"PositionBody("pos:1")"#),
                 "expected pos:1 axis tag visible when show_axis_tags=true"
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trading_solid_alignments_have_hit_parity(cx: &mut TestAppContext) {
+        let bars: Vec<Bar> = (0..40)
+            .map(|i| {
+                let c = 100.0 + i as f64 * 0.25;
+                Bar::new(1_000_000 + i * 60_000, c, c + 4.0, c - 4.0, c, 500.0).unwrap()
+            })
+            .collect();
+        let order_color = Color::from_rgb_hex(0x38bdf8);
+        let pos_color = Color::from_rgb_hex(0xf59e0b);
+
+        let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
+        {
+            let mut t = trading.borrow_mut();
+            t.try_upsert_order(
+                OrderLine::new("ord:solid", TradeSide::Buy, 108.0)
+                    .with_quantity_text("0.50")
+                    .with_label("LMT")
+                    .with_color(order_color)
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
+            .unwrap();
+            t.try_upsert_position(
+                PositionLine::new("pos:solid", TradeSide::Sell, 102.0)
+                    .with_quantity_text("1.00")
+                    .with_pnl_text("+80.00")
+                    .with_color(pos_color)
+                    .with_closable(true)
+                    .with_reversible(true),
+            )
+            .unwrap();
+        }
+
+        let last_hit = Rc::new(RefCell::new(None::<String>));
+        let last_hit_cb = last_hit.clone();
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |c, cx| {
+                c.try_set_style(ChartStyle::dark(), cx).unwrap();
+                c.try_set_bars(&bars, 0.1, cx).unwrap();
+                c.try_add_primitive(Box::new(trading.clone()), cx).unwrap();
+                c.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.kind == PointerEventKind::Move {
+                        *last_hit_cb.borrow_mut() = ev.hit.as_ref().and_then(|(_, hit)| {
+                            TradingHit::parse(hit).map(|th| format!("{th:?}"))
+                        });
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(900.0), px(560.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+        win.update(cx, |_, window, cx| {
+            let sf = window.scale_factor();
+            let darkened_bg = |base: Color, factor: f32| -> Background {
+                let mut h = Hsla::from(rgba(base.to_rgba_u32()));
+                h.l = (h.l * factor).clamp(0.0, 1.0);
+                h.into()
+            };
+            let order_bg = bg_of(order_color);
+            let order_cancel_bg = darkened_bg(order_color, 0.72);
+            let pos_bg = bg_of(pos_color);
+            let pos_rev_bg = darkened_bg(pos_color, 0.82);
+            let pos_close_bg = darkened_bg(pos_color, 0.72);
+
+            let union_matching = |window: &Window, bg: Background| -> (f32, f32, f32, f32) {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for q in window.painted_quads() {
+                    let qx = q.bounds.origin.x.0 / sf;
+                    let qy = q.bounds.origin.y.0 / sf;
+                    let qw = q.bounds.size.width.0 / sf;
+                    let qh = q.bounds.size.height.0 / sf;
+                    if q.background == bg && qh >= 12.0 && qw < 700.0 {
+                        min_x = min_x.min(qx);
+                        min_y = min_y.min(qy);
+                        max_x = max_x.max(qx + qw);
+                        max_y = max_y.max(qy + qh);
+                    }
+                }
+                assert!(min_x.is_finite(), "expected painted solid card/button quad");
+                (min_x, min_y, max_x - min_x, max_y - min_y)
+            };
+
+            for align in [
+                TradingCardAlign::Left,
+                TradingCardAlign::Center,
+                TradingCardAlign::Right,
+            ] {
+                trading
+                    .borrow_mut()
+                    .try_set_style(
+                        TradingStyle::default()
+                            .with_card_style(TradingCardStyle::Solid)
+                            .with_card_align(align)
+                            .with_card_height(26.0)
+                            .with_card_margin(12.0)
+                            .with_button_width(22.0),
+                    )
+                    .unwrap();
+                chart.update(cx, |c, cx| {
+                    c.invalidate_primitives(cx);
+                });
+                window.render_frame(cx);
+
+                let (ox, oy, _ow, oh) = union_matching(window, order_bg);
+                let (ocx, ocy, ocw, och) = union_matching(window, order_cancel_bg);
+                let (px0, py0, _pw, ph) = union_matching(window, pos_bg);
+                let (prx, pry, prw, prh) = union_matching(window, pos_rev_bg);
+                let (pcx, pcy, pcw, pch) = union_matching(window, pos_close_bg);
+
+                window.pointer_move(point(px((ox + ocx) * 0.5), px(oy + oh * 0.5)), None, cx);
+                assert_eq!(
+                    last_hit.borrow().as_deref(),
+                    Some(r#"OrderBody("ord:solid")"#)
+                );
+                window.pointer_move(point(px(ocx + ocw * 0.5), px(ocy + och * 0.5)), None, cx);
+                assert_eq!(
+                    last_hit.borrow().as_deref(),
+                    Some(r#"OrderCancel("ord:solid")"#)
+                );
+                window.pointer_move(point(px((px0 + prx) * 0.5), px(py0 + ph * 0.5)), None, cx);
+                assert_eq!(
+                    last_hit.borrow().as_deref(),
+                    Some(r#"PositionBody("pos:solid")"#)
+                );
+                window.pointer_move(point(px(prx + prw * 0.5), px(pry + prh * 0.5)), None, cx);
+                assert_eq!(
+                    last_hit.borrow().as_deref(),
+                    Some(r#"PositionReverse("pos:solid")"#)
+                );
+                window.pointer_move(point(px(pcx + pcw * 0.5), px(pcy + pch * 0.5)), None, cx);
+                assert_eq!(
+                    last_hit.borrow().as_deref(),
+                    Some(r#"PositionClose("pos:solid")"#)
+                );
+            }
         })
         .unwrap();
     }
@@ -965,6 +1156,25 @@ mod marks_style_tests {
             .unwrap();
         let (_, bot) = marks.autoscale_margins(&model, 0..1, &ChartStyle::dark(), false);
         assert!(bot >= (18.0 + 3.0 + 18.0 + 4.0));
+
+        // Bar mark autoscale_margins tracks custom bar_mark_font_size.
+        marks
+            .try_set_bar_marks(vec![BarMark {
+                id: "bm:m".to_owned(),
+                timestamp: 100,
+                position: MarkPosition::AboveBar,
+                shape: MarkShape::ArrowDown,
+                color: None,
+                size: 10.0,
+                text: Some("TP".to_owned()),
+                tooltip: None,
+            }])
+            .unwrap();
+        let (top_14, _) = marks.autoscale_margins(&model, 0..1, &ChartStyle::dark(), false);
+        marks.try_set_bar_mark_font_size(Some(22.0)).unwrap();
+        let (top_22, _) = marks.autoscale_margins(&model, 0..1, &ChartStyle::dark(), false);
+        assert_eq!(top_14, 40.0);
+        assert_eq!(top_22, 50.0);
     }
 
     #[gpui_kit::test]
@@ -1099,6 +1309,75 @@ mod marks_style_tests {
 
             window.pointer_move(point(px(bx), px(by_small - 16.0)), None, cx);
             assert_eq!(last_hit.borrow().as_deref(), None);
+
+            // Adding a second mark ~2 bars away (~30px at bar_spacing): separate at r=9 (gap 26),
+            // clustered into a single bubble at r=18 (gap 44).
+            let evt_color_bg: gpui_kit::Background =
+                gpui_kit::Hsla::from(gpui_kit::rgba(evt_color.to_rgba_u32())).into();
+            marks
+                .borrow_mut()
+                .try_set_timescale_marks(vec![
+                    TimescaleMark {
+                        id: "evt:1".to_owned(),
+                        timestamp: bars[14].timestamp,
+                        label: "A".to_owned(),
+                        color: Some(evt_color),
+                        tooltip: None,
+                        priority: 5,
+                    },
+                    TimescaleMark {
+                        id: "evt:2".to_owned(),
+                        timestamp: bars[16].timestamp,
+                        label: "B".to_owned(),
+                        color: Some(evt_color),
+                        tooltip: None,
+                        priority: 3,
+                    },
+                ])
+                .unwrap();
+            let count_bubbles = |window: &Window, diam: f32| -> usize {
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|q| {
+                        let mut c = gpui_kit::Hsla::from(gpui_kit::rgba(evt_color.to_rgba_u32()));
+                        c.a *= 0.86;
+                        let bg: gpui_kit::Background = c.into();
+                        (q.background == evt_color_bg || q.background == bg)
+                            && (q.bounds.size.width.0 / sf - diam).abs() < 1.0
+                            && (q.bounds.size.height.0 / sf - diam).abs() < 1.0
+                    })
+                    .count()
+            };
+            // Ensure ~32px horizontal separation between bars[14] and bars[16].
+            marks
+                .borrow_mut()
+                .try_set_timescale_bubble_radius(9.0)
+                .unwrap();
+            chart.update(cx, |c, cx| {
+                c.try_set_bar_spacing(16.0, cx).unwrap();
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            let count_r9 = count_bubbles(window, 18.0);
+            assert!(
+                count_r9 >= 2,
+                "expected 2 distinct bubbles at r=9 with 32px spacing, got {count_r9}"
+            );
+
+            marks
+                .borrow_mut()
+                .try_set_timescale_bubble_radius(18.0)
+                .unwrap();
+            chart.update(cx, |c, cx| {
+                c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            let count_r18 = count_bubbles(window, 36.0);
+            assert!(
+                count_r18 < count_r9,
+                "expected enlarged cluster gap at r=18 to merge bubbles: {count_r18} vs {count_r9}"
+            );
         })
         .unwrap();
     }
@@ -1134,14 +1413,27 @@ mod extremes_style_tests {
 
     #[gpui_kit::test]
     fn extremes_stem_width_validates_atomically_and_renders(cx: &mut TestAppContext) {
+        use gpui_klinechart::ChartStyle;
+        use gpui_klinechart::Primitive as _;
+        use gpui_klinechart::core::ChartModel;
+
         let mut ext = ExtremesPrimitive::new();
-        assert_eq!(ext.stem_width(), 1.0);
+        assert_eq!(ext.stem_width(), 1.25);
         for bad in [0.0, -1.0, 16.1, f32::NAN, f32::INFINITY] {
             assert!(ext.try_set_stem_width(bad).is_err());
-            assert_eq!(ext.stem_width(), 1.0);
+            assert_eq!(ext.stem_width(), 1.25);
         }
+        let model = ChartModel::default();
+        let style = ChartStyle::dark();
+        let margins_default = ext.autoscale_margins(&model, 0..10, &style, false);
+        ext.try_set_stem_width(16.0).unwrap();
+        assert_eq!(ext.stem_width(), 16.0);
         ext.try_set_stem_width(4.0).unwrap();
         assert_eq!(ext.stem_width(), 4.0);
+        assert_eq!(
+            ext.autoscale_margins(&model, 0..10, &style, false),
+            margins_default
+        );
 
         let bars: Vec<Bar> = (0..25)
             .map(|i| {
@@ -1165,6 +1457,7 @@ mod extremes_style_tests {
         let win: gpui_kit::AnyWindowHandle = window.into();
         win.update(cx, |_, window, cx| {
             window.render_frame(cx);
+            assert!(!window.painted_quads().is_empty());
         })
         .unwrap();
     }
@@ -1213,7 +1506,7 @@ mod volume_profile_style_tests {
             orig.value_area_line_pattern,
             LinePattern::Dashed {
                 dash: 4.0,
-                gap: 3.0
+                gap: 4.0
             }
         );
 
@@ -1250,13 +1543,13 @@ mod volume_profile_style_tests {
         let va_c = Color::from_rgb_hex(0x38bdf8);
 
         let vp = Rc::new(RefCell::new(VolumeProfilePrimitive::new()));
-        let mut style = VolumeProfileStyle::default()
+        let style = VolumeProfileStyle::default()
             .with_poc_color(poc_c)
+            .with_value_area_line_color(va_c)
             .with_poc_line_width(3.0)
             .with_poc_line_pattern(LinePattern::Solid)
             .with_value_area_line_width(2.0)
             .with_value_area_line_pattern(LinePattern::Solid);
-        style.value_area_line_color = Some(va_c);
         vp.borrow_mut().try_set_style(style).unwrap();
 
         let plot_w = Rc::new(RefCell::new(None::<f32>));

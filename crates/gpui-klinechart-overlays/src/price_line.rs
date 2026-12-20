@@ -54,7 +54,6 @@ pub enum PriceLineLabelAlign {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct PriceLineSpec {
     /// Horizontal value in the target pane's data space.
@@ -68,9 +67,11 @@ pub struct PriceLineSpec {
     /// Optional inline title shown along the line according to [`Self::label_align`].
     pub label: Option<String>,
     /// Horizontal alignment of [`Self::label`] inside the plot area.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub label_align: PriceLineLabelAlign,
     /// Optional inline label font size (`None` uses `(label_font_size - 1.0).max(9.0)`;
     /// if `Some`, must be finite and `0.0 < size <= 64.0`).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub label_font_size: Option<f32>,
     /// Whether to draw a right-axis price pill tag.
     pub show_axis_label: bool,
@@ -316,7 +317,7 @@ fn visible_axis_y(price: f64, y0: f64, y1: f64, ctx: &PrimitivePaintContext<'_>)
 fn label_pill_x(plot_x0: f64, plot_x1: f64, box_w: f64, align: PriceLineLabelAlign) -> f64 {
     let edge_pad = 6.0_f64;
     match align {
-        PriceLineLabelAlign::Center => (plot_x0 + plot_x1 - box_w) * 0.5,
+        PriceLineLabelAlign::Center => ((plot_x0 + plot_x1 - box_w) * 0.5).max(plot_x0 + edge_pad),
         PriceLineLabelAlign::Right => (plot_x1 - edge_pad - box_w).max(plot_x0 + edge_pad),
         _ => plot_x0 + edge_pad,
     }
@@ -347,10 +348,12 @@ impl Primitive for PriceLinePrimitive {
             if !entry.spec.visible {
                 continue;
             }
+            let font_size = entry.spec.label_font_size.unwrap_or(default_font_size);
+            let cull_pad = (f64::from(font_size * 1.25) + 8.0).max(20.0);
             let Some(y) = ctx.value_to_y(entry.spec.price) else {
                 continue;
             };
-            if y < y0 - 20.0 || y > y1 + 20.0 {
+            if y < y0 - cull_pad || y > y1 + cull_pad {
                 continue;
             }
             let color = entry
@@ -371,7 +374,6 @@ impl Primitive for PriceLinePrimitive {
             if let Some(ref label) = entry.spec.label
                 && !label.is_empty()
             {
-                let font_size = entry.spec.label_font_size.unwrap_or(default_font_size);
                 let box_w = ctx.measure_text_width(label, font_size) + 12.0;
                 let tag_x = label_pill_x(x0, x1, box_w, entry.spec.label_align);
                 let fg = contrasting_text_color_over(color, ctx.palette().panel_background);
