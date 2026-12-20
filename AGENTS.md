@@ -1,0 +1,244 @@
+# AGENTS.md
+
+Guidance for coding agents working in `gpui-klinechart`.
+
+## Project
+
+Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
+
+- `gpui-klinechart-core`: pure model/math engine — `Bar`, columnar `BarStore`,
+  `ValueSeries`, `ValueScale` / `TimeScale` projections, and `ChartModel`.
+- `gpui-klinechart`: GPUI component layer and public styling — `KLineChart`
+  component, `render::paint_chart`, `ChartStyle`, `ChartStyleOverrides`,
+  `LineStyle`, `LineStyleOverrides`, `SeriesAppearance`, and `Primitive`.
+- `gpui-klinechart-indicators`: pure `Send` incremental `Indicator`
+  implementations (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`,
+  `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`), `IndicatorManager`,
+  and optional `chart`-gated `IndicatorOverlayController`.
+- `gpui-klinechart-overlays`: official `Primitive` overlays built exclusively
+  on `gpui-klinechart`'s public extension surface (`BackgroundBandsPrimitive`,
+  `WatermarkPrimitive`, `LegendPrimitive`, `PriceLinePrimitive`,
+  `MarksPrimitive`, `ExtremesPrimitive`, `BandFillPrimitive`,
+  `VolumeProfilePrimitive`, plus `ShapesPrimitive` / `DrawingTool` /
+  `ShapesInteractionHelper` and `TradingPrimitive`).
+- `crates/gpui-klinechart/examples/single_kline.rs`: minimal gpui-kit kernel
+  example rendering K-lines, series overlays, and incremental updates.
+- `crates/gpui-klinechart/examples/series_and_subpanes.rs`: `ValueSeries`,
+  `MainSeriesAppearance` switching, multi-series/pinned subpanes, and moving a
+  series between panes at runtime.
+- `crates/gpui-klinechart-indicators/examples/headless_indicators.rs`: zero-UI
+  (`--no-default-features`) incremental indicators on a background thread.
+- `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
+  showcase combining indicators, all 7 overlay primitives, interactive shapes,
+  trading lines, and dark/light theme switching.
+- `crates/gpui-klinechart-overlays/examples/pane_legend.rs`: interactive
+  multi-pane legend demo (`LegendPrimitive` / `LegendLayout`, live updates,
+  crosshair tracking, series titles, scale modes, and pane reordering).
+- `crates/gpui-klinechart-overlays/examples/multi_chart_sync.rs`: linked
+  multi-timeframe workspace (`5m` / `15m` / `1h`) with bidirectional crosshair,
+  legend, viewport time-range sync, host-side live aggregation, and theme sync.
+- `crates/gpui-klinechart-overlays/examples/history_pagination.rs`: lazy
+  left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
+  session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
+- `crates/gpui-klinechart-overlays/examples/overlays_playground.rs`: interactive
+  playground exercising the 6 interactive/annotation overlay primitives,
+  reusable `ShapesInteractionHelper` 1/2/3-click drawing creation (`TrendLine`,
+  `Ray`, `Rect`, `ParallelChannel`, `FibRetracement`, `FibExtension`,
+  `PriceDateRange`), draggable order lines, `on_key_down` shortcuts (`Esc` /
+  `Delete`), and hit-testing callbacks.
+- `crates/gpui-klinechart-overlays/examples/pro_features_showcase.rs`: full
+  showcase of `main_series_visible`, `BarColorOverride`, `LineType::Step`,
+  `last_price_subtitle` countdown, `ExtremesPrimitive`, `BandFillPrimitive`,
+  `MarksPrimitive` sub-toggles/hover tooltips, `HorizontalLine` /
+  `PriceDateRange` ruler + axis tags, `PriceLineSpec.visible`, and
+  `TradingPrimitive` category toggles.
+- `crates/gpui-klinechart-overlays/examples/subsecond_ticks.rs`: end-to-end
+  sub-second (`500ms` / `100ms`) live tick stream with `SuperTrend`,
+  `Ichimoku` + `BandFillPrimitive` cloud, `Donchian`, `Cci`, `Obv`,
+  `VolumeProfilePrimitive` (VPVR / Sessions / Left / Right / POC tag), and
+  reusable `ShapesInteractionHelper` drawing toolbar with `Stay Drawing`.
+
+Keep documentation minimal and practical; do not add governance/process files
+or long design docs unless explicitly requested.
+
+## Structure gate — required before adding a new struct/type
+
+Before introducing any new struct, enum, or trait, reason from first
+principles in the response and make the necessity explicit:
+
+1. **Core responsibility and invariant**: what single problem it owns, what
+   data it stores, what invariants it guarantees, and what it must not do.
+2. **Why it is needed now**: the recurring concept it models and why the need
+   is structural, not just a local convenience for one call site.
+3. **Alternatives without it and their costs**:
+   - flat function parameters / existing structs,
+   - enum, trait object, generic, closure, or configuration function,
+   - delaying the abstraction until repeated real use cases exist.
+4. **Decision**: only if the type is confirmed necessary, give its exact
+   fields/methods, error semantics, dependency boundaries (core vs UI vs
+   host), and performance impact.
+
+Do not introduce wrappers or "universal" structs for a single current need.
+Prefer reusing existing types and adding narrowly scoped data.
+
+## Architecture and dependency boundaries
+
+Enforced by `scripts/check-boundaries.py` (both 4-crate Cargo dependency
+allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
+
+- `gpui-klinechart-core`: no GPUI/UI dependency. The only allowed normal/build
+  dependency is `thiserror`.
+- `gpui-klinechart`: normal dependencies limited to `gpui-klinechart-core`,
+  `gpui-kit` (never the `component` feature / `gpui-component`), and
+  `thiserror`.
+- `gpui-klinechart-indicators`: default normal/build dependencies limited to
+  `gpui-klinechart-core` and `thiserror` (zero GPUI dependency); optional
+  `chart` feature may additionally enable `gpui-klinechart` and `gpui-kit`.
+- `gpui-klinechart-overlays`: normal/build dependencies limited to
+  `gpui-klinechart`, `gpui-kit`, and `thiserror` (no direct dependency on
+  `gpui-klinechart-core`; reuses `gpui_klinechart::core`).
+- `gpui-kit` features must stay `default-features = false`; enable only the
+  required engine feature (currently `gpui-pre`).
+- Never import `gpui_component`.
+- Non-goals: broker/order execution, market data transport, storage,
+  terminal chrome, general UI widgets, or product-specific business logic.
+- Price resampling/time-bucket aggregation is not a core/chart display
+  responsibility; it belongs to the host/data layer. Do not re-add it to core.
+- Display-index LOD bucketing (high-density conflation) is a UI render-layer
+  optimization in `gpui-klinechart` (`render/conflation.rs`), not core model
+  logic; core keeps pure calendar/math helpers such as `TimeTickWeight` and
+  `civil_time_parts`.
+- Built-in indicators compute in `gpui-klinechart-indicators` (pure `Send` math);
+  base rendering, panes, crosshair/magnet, styles, and interaction stay in
+  `gpui-klinechart`; optional rich overlays/legends live in
+  `gpui-klinechart-overlays` or the host; custom indicators implement the
+  public `Indicator` trait; host-specific analytics stay outside the library.
+
+### Crate responsibility & internal layering
+
+- **4-crate boundary rule**:
+  - `gpui-klinechart-core`: pure single-timeline data & coordinate math (no UI,
+    no pixel layout, no subpanes, no pointer state).
+  - `gpui-klinechart`: multi-pane interactive chart kernel (canvas base, axes,
+    6 base series renderers, crosshair & magnet snapping, `Primitive` extension
+    slot, pointer/modifier routing).
+  - `gpui-klinechart-indicators`: pure `Send` indicator formulas + optional
+    `chart` adapter.
+  - `gpui-klinechart-overlays`: official optional `Primitive` plugins built
+    solely on `gpui-klinechart`'s public API (backgrounds, watermarks, price
+    lines, marks, shapes, trading, future legends/profiles).
+- **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
+  layers depend on lower layers only):
+  1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
+     (including `format.rs`), `options.rs`, `callbacks.rs`, `primitive.rs`,
+     `pane.rs`, `layout.rs`, `error.rs` (zero mutable state, zero canvas
+     painting).
+  2. **Layer 2 — Stateful runtime / brain**: `runtime/` (`mod.rs`,
+     `viewport.rs`, `crosshair.rs`, `series.rs`, `overlay.rs`, `pane_layout.rs`,
+     `pane_policy.rs`, plus pure drag/kinetic helpers in `interaction.rs`) —
+     single source of truth for mutable state, hit-testing, and crosshair/magnet
+     resolution.
+  3. **Layer 3 — Read-only canvas renderer**: `render/` (`mod.rs`, `frame.rs`,
+     `context.rs`, `cache.rs`, `conflation.rs`, `series.rs`,
+     `candles/line/area/baseline/histogram.rs`, `axis.rs`, `crosshair.rs`,
+     `time_axis.rs`, `overlay.rs`, `draw.rs`) — strictly read-only, paints
+     already-resolved state without re-implementing interaction/magnet math.
+  4. **Layer 4 — GPUI component shell**: `chart.rs` — thin
+     `Entity<KLineChart>` wrapper bridging GPUI events, focus/modifiers,
+     `prepaint`/`paint`, and `cx.notify()`.
+
+## Data and update model
+
+- `BarStore` is columnar SoA (`timestamps/opens/highs/lows/closes/volumes`).
+- All `timestamp: i64` values across all 4 crates are **Unix milliseconds (`i64`)** (no `TimeUnit` enum); `ChartStyle::time_zone_offset_seconds: i64` stays in seconds and is converted internally via `i128::from(tz_offset_seconds) * 1_000`.
+- Fallible mutations are prefixed with `try_` and return `Result`:
+  - `try_replace_all(&[Bar])`: atomic full replacement, reuses column capacity,
+    bumps `revision` + `generation`.
+  - `try_append(Bar)` / `try_append_bars(&[Bar])`: strict append only, bumps
+    `revision` only.
+  - `try_prepend(Bar)` / `try_prepend_bars(&[Bar])`: strict older history,
+    bumps both counters.
+  - `try_upsert_last(Bar) -> Result<LastUpdate, _>`: same timestamp replaces
+    the tail, newer appends, older errors; bumps `revision` only.
+- Non-fallible container operations keep standard names: `pop`, `truncate`,
+  `clear`, `get`, `first`, `last`, `len`, `is_empty`, column slices, `iter`.
+- `revision` changes on every visible mutation; `generation` changes only on
+  structural resets (`try_replace_all`, `try_prepend*`, non-empty `clear`).
+  Indicators/caches use `generation` for full rebuild and `revision` for O(1)
+  tail updates.
+- `ChartModel` combines `BarStore` + `TimeScale` (vertical `ValueScale` lives
+  per-pane in `gpui-klinechart`'s `PaneAxis`); projections (`ValueProjection`,
+  `TimeProjection`) are built once per frame/pane from current plot bounds and
+  bar count. They are ephemeral: rebuild after resize, pane layout change, or
+  scale mutation.
+- Optional view time ranges (`&[(start, end)]`, half-open union) filter a
+  derived view without copying or mutating source `BarStore` data. Projections,
+  renderers, mounted series display, crosshairs, latest-price marks, and
+  autoscale use view indices; indicators still compute on the full source store.
+  Surface APIs distinguish source counts (`bar_count`) from view counts
+  (`view_bar_count`).
+- Background shading (`BackgroundBandsPrimitive`) is generic timestamp-range
+  styling (`[start, end)`, color) implemented as a `Primitive` in
+  `gpui-klinechart-overlays`; night-session or trading-calendar semantics
+  belong to the host, never `gpui-klinechart-core`.
+
+## Styling
+
+- All styling is explicit data in `gpui-klinechart::style`; never read host or
+  global themes inside the library or paint code.
+- Colors are platform-independent `Color` values; convert to GPUI types at the
+  rendering boundary, not in `gpui-klinechart-core`.
+- K-line/background/axis colors come from `ChartStyle`; any line plot
+  (indicator line, price line, custom polyline) uses `LineStyle` /
+  `LineStyleOverrides` (color, width, solid/dashed pattern, point markers).
+- Keep chart-level defaults (`ChartStyle`, `line_palette`, `default_line`)
+  separate from per-series overrides (`SeriesAppearance`).
+
+## Error handling
+
+- Library public APIs return concrete error enums derived with `thiserror`.
+- Do not expose `anyhow::Error` in library APIs; `anyhow` is at most for
+  examples/apps/tests.
+- Error messages: specific, lowercase, no trailing period, include offending
+  values where useful.
+- Failed mutations must not partially mutate state or bump counters.
+
+## Performance
+
+- Hot paths are per-bar coordinate conversion, indicator tail sync, and paint
+  loops. Keep them O(1)/O(visible bars) with no per-frame allocations or full
+  history scans unless a full rebuild is genuinely triggered.
+- Linear/Percentage/Indexed price conversion should stay a single FMA per bar;
+  logarithmic adds one `ln`/`exp`. Use `ValueProjection` / `TimeProjection`
+  in loops rather than calling one-shot scale methods repeatedly.
+- Paint must be read-only: never mutate stores/styles or recompute full
+  indicators inside `canvas` paint callbacks. Mutate state in entity update,
+  then call `cx.notify()`.
+- Avoid per-frame `Vec` clones and repeated color conversions; parsed GPUI
+  style caches should be keyed by style revision once a renderer exists.
+- Headless entity interaction tests live in `src/chart_entity_tests.rs` and use
+  the dev-only `gpui-kit` `test-support` feature; keep `test-support` out of
+  normal dependencies and never enable `component`.
+- Performance smoke tests are `#[ignore]` and run in release:
+
+```bash
+cargo test --release -p gpui-klinechart-core --lib value_projection_hot_path_performance -- --ignored --nocapture
+cargo test --release -p gpui-klinechart-core --lib time_projection_hot_path_performance -- --ignored --nocapture
+cargo test --release -p gpui-klinechart-indicators --lib indicator_tail_and_rebuild_hot_path_performance -- --ignored --nocapture
+```
+
+## Verification before finishing
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-targets --all-features
+cargo test --workspace --doc --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+python3 scripts/check-boundaries.py
+```
+
+- Add unit tests for new behavior, error paths, and incremental-vs-rebuild
+  parity where applicable.
+- Keep work on feature branches; do not commit directly to `main` unless asked.
+- Commit messages use Conventional Commits and DCO sign-off (`git commit -s`).

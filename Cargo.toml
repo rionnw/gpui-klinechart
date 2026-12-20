@@ -8,16 +8,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/rionnw/gpui-klinechart"
 readme = "README.md"
 
 [workspace.dependencies]
-gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.1.0-alpha.1" }
-gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.1.0-alpha.1" }
-gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.1.0-alpha.1" }
+gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.2.0" }
+gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.2.0" }
+gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.2.0" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 thiserror = "2"
 

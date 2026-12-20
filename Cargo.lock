@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart-core",
@@ -2754,14 +2754,14 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-core"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "gpui-klinechart-indicators"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-overlays"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",
