@@ -3,7 +3,7 @@ use gpui_kit::{
     px, size,
 };
 
-use crate::style::{LineStyle, PointShape};
+use crate::style::{LinePattern, LineStyle, PointShape};
 
 use super::context::RenderContext;
 
@@ -51,6 +51,73 @@ pub(super) fn paint_text_aligned(
         window,
         cx,
     );
+}
+
+/// Paints a horizontal or vertical line with explicit logical width and
+/// [`LinePattern`]. When `width` is `1.0` and `pattern` is `Solid`, uses a
+/// crisp single physical pixel (`hairline`) matching the 0.1.0 defaults.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_styled_line(
+    window: &mut Window,
+    start: (f64, f64),
+    end: (f64, f64),
+    width: f32,
+    pattern: LinePattern,
+    color: Hsla,
+    hairline: f64,
+) {
+    let is_default_width = (width - 1.0).abs() <= f32::EPSILON;
+    match pattern {
+        LinePattern::Solid => {
+            let thickness = if is_default_width {
+                hairline
+            } else {
+                hairline.max(f64::from(width))
+            };
+            let is_horizontal = (end.1 - start.1).abs() <= (end.0 - start.0).abs();
+            let (x, y, w, h) = if is_horizontal {
+                let x = start.0.min(end.0);
+                let w = (end.0 - start.0).abs().max(thickness);
+                let y = start.1.min(end.1)
+                    - if is_default_width {
+                        0.0
+                    } else {
+                        thickness * 0.5
+                    };
+                (x, y, w, thickness)
+            } else {
+                let y = start.1.min(end.1);
+                let h = (end.1 - start.1).abs().max(thickness);
+                let x = start.0.min(end.0)
+                    - if is_default_width {
+                        0.0
+                    } else {
+                        thickness * 0.5
+                    };
+                (x, y, thickness, h)
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x as f32), px(y as f32)),
+                    size(px(w as f32), px(h as f32)),
+                ),
+                color,
+            ));
+        }
+        LinePattern::Dashed { dash, gap } => {
+            let stroke_w = if is_default_width {
+                hairline.max(1.0) as f32
+            } else {
+                width.max(hairline as f32)
+            };
+            let mut builder = PathBuilder::stroke(px(stroke_w)).dash_array(&[px(dash), px(gap)]);
+            builder.move_to(point(px(start.0 as f32), px(start.1 as f32)));
+            builder.line_to(point(px(end.0 as f32), px(end.1 as f32)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
 }
 
 pub(super) fn paint_point_marker(

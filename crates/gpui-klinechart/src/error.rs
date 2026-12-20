@@ -5,7 +5,7 @@ use gpui_klinechart_core::{
 };
 use thiserror::Error;
 
-use crate::pane::{PaneId, SeriesId};
+use crate::pane::{PaneId, SeriesId, ValueScaleId};
 use crate::primitive::PrimitiveId;
 use crate::style::StyleError;
 
@@ -33,6 +33,17 @@ pub enum ChartError {
     /// A subpane identifier must be non-empty.
     #[error("pane id must not be empty")]
     InvalidPaneId,
+    /// A value scale identifier must be non-empty.
+    #[error("value scale id must not be empty")]
+    InvalidScaleId,
+    /// The requested vertical value scale is not registered on the target pane.
+    #[error("value scale {scale} is not registered on pane {pane}")]
+    ValueScaleNotFound {
+        /// Target pane identifier.
+        pane: PaneId,
+        /// Requested value scale identifier.
+        scale: ValueScaleId,
+    },
     /// Time-scale configuration failed.
     #[error(transparent)]
     TimeScale(#[from] gpui_klinechart_core::TimeScaleError),

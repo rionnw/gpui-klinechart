@@ -28,6 +28,8 @@ pub enum ChartHitRegion {
     Plot,
     /// Inside a pane's right vertical value axis.
     ValueAxis,
+    /// Inside a pane's left vertical value axis.
+    LeftValueAxis,
     /// Inside the bottom time axis (including any reserved marks band).
     TimeAxis,
     /// Near a horizontal separator between panes.
@@ -101,8 +103,9 @@ pub struct ChartPointerEvent {
     pub modifiers: Modifiers,
     /// Chart region under `window_position`.
     pub region: ChartHitRegion,
-    /// Target pane for [`ChartHitRegion::Plot`] and [`ChartHitRegion::ValueAxis`]
-    /// (`O(1)` clone via `Arc<str>`); `None` for other regions.
+    /// Target pane for [`ChartHitRegion::Plot`], [`ChartHitRegion::ValueAxis`],
+    /// and [`ChartHitRegion::LeftValueAxis`] (`O(1)` clone via `Arc<str>`);
+    /// `None` for other regions.
     pub pane: Option<PaneId>,
     /// Pointer position in GPUI window coordinates.
     pub window_position: Point<Pixels>,

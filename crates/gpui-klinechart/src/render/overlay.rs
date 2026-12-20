@@ -41,6 +41,19 @@ fn build_fullstack_context<'a>(
             px((ctx.stack_bottom - ctx.layout.plot_y).max(0.0) as f32),
         ),
     );
+    let full_left_axis_bounds = (ctx.layout.left_axis_w > 0.0).then(|| {
+        Bounds::new(
+            point(px(ctx.layout.x0 as f32), px(ctx.layout.plot_y as f32)),
+            size(
+                px(ctx.layout.left_axis_w as f32),
+                px((ctx.stack_bottom - ctx.layout.plot_y).max(0.0) as f32),
+            ),
+        )
+    });
+    let primary_extra_scales = ctx
+        .pane_axes
+        .get(primary_slot)
+        .map_or(&[][..], |axis| axis.extra_scales.as_slice());
     Some(PrimitivePaintContext::from_spec(PrimitiveContextSpec {
         model: ctx.model,
         time_projection: ctx.time_projection,
@@ -52,6 +65,10 @@ fn build_fullstack_context<'a>(
         stack_bounds: ctx.stack_bounds,
         pane_bounds: ctx.pane_bounds,
         value_axis_bounds: full_axis_bounds,
+        left_value_axis_bounds: full_left_axis_bounds,
+        extra_scales: primary_extra_scales,
+        pane_rect_top: primary.rect.top,
+        pane_rect_height: primary.rect.height,
         time_axis_bounds: ctx.time_axis_bounds,
         visible_range: visible,
         scale_factor: ctx.sf,
@@ -81,6 +98,10 @@ fn build_pane_context<'a>(
         .pane_axes
         .get(pane_slot)
         .and_then(|axis| axis.value_format.as_ref());
+    let extra_scales = ctx
+        .pane_axes
+        .get(pane_slot)
+        .map_or(&[][..], |axis| axis.extra_scales.as_slice());
     Some(PrimitivePaintContext::from_spec(PrimitiveContextSpec {
         model: ctx.model,
         time_projection: ctx.time_projection,
@@ -92,6 +113,10 @@ fn build_pane_context<'a>(
         stack_bounds: ctx.stack_bounds,
         pane_bounds: ctx.pane_bounds,
         value_axis_bounds: resolved.axis_bounds,
+        left_value_axis_bounds: resolved.left_axis_bounds,
+        extra_scales,
+        pane_rect_top: resolved.rect.top,
+        pane_rect_height: resolved.rect.height,
         time_axis_bounds: ctx.time_axis_bounds,
         visible_range: visible,
         scale_factor: ctx.sf,
@@ -221,6 +246,10 @@ pub(super) fn paint_overlay_axes(
         tag_scratch.clear();
         ctx.primitives
             .for_each_in_pane(pane_slot, ctx.pane_axes, |pane, primitive| {
+                let extra_scales = ctx
+                    .pane_axes
+                    .get(pane_slot)
+                    .map_or(&[][..], |axis| axis.extra_scales.as_slice());
                 let base_ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
                     model: ctx.model,
                     time_projection: ctx.time_projection,
@@ -232,6 +261,10 @@ pub(super) fn paint_overlay_axes(
                     stack_bounds: ctx.stack_bounds,
                     pane_bounds: ctx.pane_bounds,
                     value_axis_bounds: resolved.axis_bounds,
+                    left_value_axis_bounds: resolved.left_axis_bounds,
+                    extra_scales,
+                    pane_rect_top: resolved.rect.top,
+                    pane_rect_height: resolved.rect.height,
                     time_axis_bounds: ctx.time_axis_bounds,
                     visible_range: visible.clone(),
                     scale_factor: ctx.sf,

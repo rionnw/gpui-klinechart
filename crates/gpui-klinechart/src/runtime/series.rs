@@ -6,8 +6,8 @@ use gpui_klinechart_core::{
 };
 
 use crate::error::ChartError;
-use crate::pane::PaneId;
 pub(crate) use crate::pane::SeriesId;
+use crate::pane::{PaneAxis, PaneId, ValueScaleId};
 use crate::primitive::{SeriesFrame, SeriesList};
 use crate::style::{Color, MainSeriesAppearance, MainSeriesStyle, SeriesAppearance, SeriesStyle};
 
@@ -17,6 +17,7 @@ pub(crate) struct ExternalSeriesEntry {
     pub(crate) id: SeriesId,
     pub(crate) title: Option<String>,
     pub(crate) pane: PaneId,
+    pub(crate) value_scale: ValueScaleId,
     pub(crate) series: ValueSeries,
     pub(crate) appearance: SeriesAppearance,
     pub(crate) style: SeriesStyle,
@@ -34,6 +35,7 @@ impl ExternalSeriesEntry {
             id: Some(self.id),
             title: self.title.as_deref(),
             pane: &self.pane,
+            value_scale: &self.value_scale,
             constraint: self.series.constraint(),
             values: self.series.values(),
             index_map: &self.index_map,
@@ -183,7 +185,7 @@ impl ChartRuntime {
             return Ok(false);
         }
         entry.visible = visible;
-        self.axis_width_sig = None;
+        self.invalidate_axis_width_sigs();
         self.refresh_pane_policies();
         self.refit_auto_panes();
         Ok(true)
@@ -253,12 +255,15 @@ impl ChartRuntime {
         self.main_series_style = MainSeriesStyle::Scalar(style);
         for axis in &mut self.panes {
             axis.auto_scale = true;
+            for sec in &mut axis.extra_scales {
+                sec.auto_scale = true;
+            }
         }
         self.panes[main_slot].padding_fraction = None;
         self.value_padding = padding_fraction;
         self.bar_colors.clear();
         self.style_revision = self.style_revision.wrapping_add(1);
-        self.axis_width_sig = None;
+        self.invalidate_axis_width_sigs();
         self.refresh_pane_policies();
         self.sync_external_series_alignments();
         let range = self.autoscale_bar_range();
@@ -370,8 +375,19 @@ impl ChartRuntime {
         pane: PaneId,
         appearance: impl Into<SeriesAppearance>,
     ) -> Result<SeriesId, ChartError> {
+        self.try_add_series_on_scale(pane, ValueScaleId::Right, series, appearance)
+    }
+
+    pub(crate) fn try_add_series_on_scale(
+        &mut self,
+        pane: PaneId,
+        scale: ValueScaleId,
+        series: ValueSeries,
+        appearance: impl Into<SeriesAppearance>,
+    ) -> Result<SeriesId, ChartError> {
         let appearance = appearance.into();
         Self::validate_pane(&pane)?;
+        PaneAxis::validate_scale_id(&scale)?;
         let style = appearance.try_resolve(&self.style, series.constraint())?;
 
         let id = SeriesId::new(self.next_series_id);
@@ -380,6 +396,7 @@ impl ChartRuntime {
             id,
             title: None,
             pane,
+            value_scale: scale,
             series,
             appearance,
             style,
@@ -392,6 +409,7 @@ impl ChartRuntime {
         entry.sync_alignment(&self.model);
         self.external_series.push(entry);
         self.style_revision = self.style_revision.wrapping_add(1);
+        self.invalidate_axis_width_sigs();
         self.sync_panes();
         self.refit_auto_panes();
         Ok(id)
@@ -426,13 +444,10 @@ impl ChartRuntime {
             .try_upsert_last(timestamp, value)?;
         self.external_series[index].sync_alignment(&self.model);
         let pane_slot = self.external_series[index].pane_slot;
+        let scale_id = self.external_series[index].value_scale.clone();
         let visible = self.external_series[index].visible;
-        if visible
-            && self
-                .panes
-                .get(pane_slot)
-                .is_some_and(|axis| axis.auto_scale)
-        {
+        let is_auto = self.is_pane_scale_auto_enabled(pane_slot, &scale_id);
+        if visible && is_auto {
             let range = self.autoscale_bar_range();
             let view_len = self.model.view_len();
             let view_idx = self.model.view_lower_bound_timestamp(timestamp);
@@ -440,8 +455,8 @@ impl ChartRuntime {
                 && self.model.view_timestamp(view_idx) == Some(timestamp)
                 && range.contains(&view_idx);
             if !range.is_empty() && point_in_view {
-                let padding = self.pane_padding(pane_slot);
-                let _ = self.fit_pane_slot(pane_slot, padding);
+                let padding = self.pane_scale_padding(pane_slot, &scale_id);
+                let _ = self.fit_pane_scale(pane_slot, &scale_id, padding);
             }
         }
         Ok(update)
@@ -518,6 +533,13 @@ impl ChartRuntime {
             .map(|e| e.pane.clone())
     }
 
+    pub(crate) fn series_scale(&self, id: SeriesId) -> Option<&ValueScaleId> {
+        self.external_series
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| &e.value_scale)
+    }
+
     pub(crate) fn try_set_series_pane(
         &mut self,
         id: SeriesId,
@@ -528,6 +550,26 @@ impl ChartRuntime {
             return Err(ChartError::SeriesNotFound { series_id: id });
         };
         entry.pane = pane;
+        self.invalidate_axis_width_sigs();
+        self.sync_panes();
+        self.refit_auto_panes();
+        Ok(())
+    }
+
+    pub(crate) fn try_set_series_scale(
+        &mut self,
+        id: SeriesId,
+        scale: ValueScaleId,
+    ) -> Result<(), ChartError> {
+        PaneAxis::validate_scale_id(&scale)?;
+        let Some(entry) = self.external_series.iter_mut().find(|e| e.id == id) else {
+            return Err(ChartError::SeriesNotFound { series_id: id });
+        };
+        if entry.value_scale == scale {
+            return Ok(());
+        }
+        entry.value_scale = scale;
+        self.invalidate_axis_width_sigs();
         self.sync_panes();
         self.refit_auto_panes();
         Ok(())
@@ -538,6 +580,7 @@ impl ChartRuntime {
             return Err(ChartError::SeriesNotFound { series_id: id });
         };
         self.external_series.remove(index);
+        self.invalidate_axis_width_sigs();
         self.sync_panes();
         self.style_revision = self.style_revision.wrapping_add(1);
         self.refit_auto_panes();
@@ -549,6 +592,7 @@ impl ChartRuntime {
             return false;
         }
         self.external_series.clear();
+        self.invalidate_axis_width_sigs();
         self.sync_panes();
         self.style_revision = self.style_revision.wrapping_add(1);
         self.refit_auto_panes();

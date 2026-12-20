@@ -34,6 +34,14 @@ pub(super) fn check_positive(field: &'static str, value: f32) -> Result<(), Styl
     }
 }
 
+pub(super) fn check_non_negative(field: &'static str, value: f32) -> Result<(), StyleError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(StyleError::InvalidNonNegativeValue { field, value })
+    }
+}
+
 #[cfg(feature = "serde")]
 pub(super) mod double_option {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};

@@ -3413,6 +3413,7 @@ fn runtime_reordering_named_pane_above_main_preserves_interaction_and_primitives
     let rsi_snap = runtime.pane_drag_snapshot(0, rsi_mid_y).unwrap();
     assert!(runtime.scale_pane_value_to(
         0,
+        &crate::pane::ValueScaleId::Right,
         rsi_mid_y,
         rsi_snap.min,
         rsi_snap.max,
@@ -3427,6 +3428,7 @@ fn runtime_reordering_named_pane_above_main_preserves_interaction_and_primitives
     let main_snap = runtime.pane_drag_snapshot(1, main_mid_y).unwrap();
     assert!(runtime.scale_pane_value_to(
         1,
+        &crate::pane::ValueScaleId::Right,
         main_mid_y,
         main_snap.min,
         main_snap.max,

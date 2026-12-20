@@ -12,6 +12,7 @@ use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
 use crate::layout::pane_effective_height;
 use crate::options::CrosshairMode;
+use crate::pane::{PaneId, ValueScaleId};
 use crate::primitive::{PrimitiveHit, PrimitiveId};
 
 impl ChartRuntime {
@@ -46,6 +47,29 @@ impl ChartRuntime {
         }
         let old_plot_w = self.plot_area().map(|(_, _, plot_w, _)| plot_w);
         self.value_axis_width = width;
+        if self.bounds.is_some()
+            && !self.fit_content_pending
+            && let Some((_, _, new_plot_w, _)) = self.plot_area()
+        {
+            let total = self.model.view_len();
+            self.model.time_scale_mut().handle_resize(
+                old_plot_w.unwrap_or(0.0),
+                new_plot_w,
+                total,
+                self.options.lock_visible_time_range_on_resize,
+            );
+            self.refit_auto_panes();
+        }
+        true
+    }
+
+    pub(crate) fn set_left_value_axis_width(&mut self, width: f64) -> bool {
+        if !width.is_finite() || width <= 0.0 || (width - self.left_value_axis_width).abs() <= 1e-6
+        {
+            return false;
+        }
+        let old_plot_w = self.plot_area().map(|(_, _, plot_w, _)| plot_w);
+        self.left_value_axis_width = width;
         if self.bounds.is_some()
             && !self.fit_content_pending
             && let Some((_, _, new_plot_w, _)) = self.plot_area()
@@ -98,7 +122,10 @@ impl ChartRuntime {
         };
         if self.point_in_time_axis(local) {
             CursorStyle::ResizeLeftRight
-        } else if self.separator_at(local).is_some() || self.axis_pane_at(local).is_some() {
+        } else if self.separator_at(local).is_some()
+            || self.axis_pane_at(local).is_some()
+            || self.left_axis_pane_at(local).is_some()
+        {
             CursorStyle::ResizeUpDown
         } else if self.point_in_bounds(local) {
             CursorStyle::Crosshair
@@ -126,6 +153,8 @@ impl ChartRuntime {
                     (ChartHitRegion::TimeAxis, None)
                 } else if self.separator_at(pt).is_some() {
                     (ChartHitRegion::Separator, None)
+                } else if let Some(pane) = self.left_axis_pane_at(pt) {
+                    (ChartHitRegion::LeftValueAxis, Some(pane))
                 } else if let Some(pane) = self.axis_pane_at(pt) {
                     (ChartHitRegion::ValueAxis, Some(pane))
                 } else if let Some((plot_x, plot_y, plot_w, plot_h)) = self.plot_area()
@@ -162,21 +191,26 @@ impl ChartRuntime {
             let axis = self.panes.get(idx)?;
             let origin_y = f32::from(bounds.origin.y) as f64;
             let wy = f32::from(window_position.y) as f64;
-            let non_negative = axis.is_non_negative(
-                &self.model,
-                self.main_series_style,
-                self.main_series_visible,
-            );
+            let (scale, non_negative) = if region == ChartHitRegion::LeftValueAxis {
+                let sec = axis.secondary_scale(&ValueScaleId::Left)?;
+                (&sec.scale, sec.all_non_negative)
+            } else {
+                let non_neg = axis.is_non_negative(
+                    &self.model,
+                    self.main_series_style,
+                    self.main_series_visible,
+                );
+                (&axis.scale, non_neg)
+            };
             let (proj_h, _) = pane_effective_height(
                 rect.height,
                 non_negative,
-                axis.scale.is_inverted(),
-                axis.scale.mode(),
-                axis.scale.min(),
+                scale.is_inverted(),
+                scale.mode(),
+                scale.min(),
                 self.style.label_font_size,
             );
-            let v = axis
-                .scale
+            let v = scale
                 .projection(origin_y + rect.top, proj_h)?
                 .y_to_value(wy)?;
             Some(if non_negative { v.max(0.0) } else { v })
@@ -548,50 +582,80 @@ impl ChartRuntime {
         self.logical_to_timestamp(self.x_to_logical(window_x)?)
     }
 
-    pub(crate) fn value_to_y(&self, pane: &crate::pane::PaneId, value: f64) -> Option<f64> {
+    pub(crate) fn value_to_y(&self, pane: &PaneId, value: f64) -> Option<f64> {
+        self.value_to_y_for(pane, &ValueScaleId::Right, value)
+    }
+
+    pub(crate) fn value_to_y_for(
+        &self,
+        pane: &PaneId,
+        scale_id: &ValueScaleId,
+        value: f64,
+    ) -> Option<f64> {
         let bounds = self.bounds?;
         let slot = self.pane_slot(pane)?;
         let rect = self.pane_rect(slot)?;
         let axis = self.panes.get(slot)?;
         let origin_y = f32::from(bounds.origin.y) as f64;
-        let non_negative = axis.is_non_negative(
-            &self.model,
-            self.main_series_style,
-            self.main_series_visible,
-        );
+        let (scale, non_negative) = if scale_id.is_right() {
+            let non_neg = axis.is_non_negative(
+                &self.model,
+                self.main_series_style,
+                self.main_series_visible,
+            );
+            (&axis.scale, non_neg)
+        } else {
+            let sec = axis.secondary_scale(scale_id)?;
+            (&sec.scale, sec.all_non_negative)
+        };
         let (proj_h, _) = pane_effective_height(
             rect.height,
             non_negative,
-            axis.scale.is_inverted(),
-            axis.scale.mode(),
-            axis.scale.min(),
+            scale.is_inverted(),
+            scale.mode(),
+            scale.min(),
             self.style.label_font_size,
         );
-        axis.scale
+        scale
             .projection(origin_y + rect.top, proj_h)?
             .value_to_y(value)
     }
 
-    pub(crate) fn y_to_value(&self, pane: &crate::pane::PaneId, window_y: f64) -> Option<f64> {
+    pub(crate) fn y_to_value(&self, pane: &PaneId, window_y: f64) -> Option<f64> {
+        self.y_to_value_for(pane, &ValueScaleId::Right, window_y)
+    }
+
+    pub(crate) fn y_to_value_for(
+        &self,
+        pane: &PaneId,
+        scale_id: &ValueScaleId,
+        window_y: f64,
+    ) -> Option<f64> {
         let bounds = self.bounds?;
         let slot = self.pane_slot(pane)?;
         let rect = self.pane_rect(slot)?;
         let axis = self.panes.get(slot)?;
         let origin_y = f32::from(bounds.origin.y) as f64;
-        let non_negative = axis.is_non_negative(
-            &self.model,
-            self.main_series_style,
-            self.main_series_visible,
-        );
+        let (scale, non_negative) = if scale_id.is_right() {
+            let non_neg = axis.is_non_negative(
+                &self.model,
+                self.main_series_style,
+                self.main_series_visible,
+            );
+            (&axis.scale, non_neg)
+        } else {
+            let sec = axis.secondary_scale(scale_id)?;
+            (&sec.scale, sec.all_non_negative)
+        };
         let (proj_h, _) = pane_effective_height(
             rect.height,
             non_negative,
-            axis.scale.is_inverted(),
-            axis.scale.mode(),
-            axis.scale.min(),
+            scale.is_inverted(),
+            scale.mode(),
+            scale.min(),
             self.style.label_font_size,
         );
-        axis.scale
+        scale
             .projection(origin_y + rect.top, proj_h)?
             .y_to_value(window_y)
     }
@@ -664,6 +728,90 @@ impl ChartRuntime {
         range
     }
 
+    pub(crate) fn pan_by_bars(&mut self, delta_bars: f64) -> bool {
+        if !delta_bars.is_finite() || delta_bars == 0.0 {
+            return false;
+        }
+        self.pointer.kinetic.reset();
+        let current_offset = self.model.time_scale().right_offset();
+        let candidate = current_offset + delta_bars;
+        if !candidate.is_finite() {
+            return false;
+        }
+        let _ = self.model.time_scale_mut().try_set_right_offset(candidate);
+        self.correct_time_offset();
+        let actual = self.model.time_scale().right_offset();
+        if (actual - current_offset).abs() <= 1e-12 {
+            return false;
+        }
+        self.refit_auto_panes();
+        true
+    }
+
+    pub(crate) fn scroll_to_oldest(&mut self) -> bool {
+        self.pointer.kinetic.reset();
+        let total = self.model.view_len();
+        if total == 0 {
+            return false;
+        }
+        let Some((_, _, plot_w, _)) = self.plot_area() else {
+            return false;
+        };
+        let spacing = self.model.time_scale().bar_spacing();
+        if !spacing.is_finite() || spacing <= 0.0 {
+            return false;
+        }
+        let current_offset = self.model.time_scale().right_offset();
+        let target = (plot_w / spacing) - total as f64;
+        if !target.is_finite() {
+            return false;
+        }
+        let _ = self.model.time_scale_mut().try_set_right_offset(target);
+        self.correct_time_offset();
+        let changed = (self.model.time_scale().right_offset() - current_offset).abs() > 1e-12;
+        if changed {
+            self.refit_auto_panes();
+        }
+        changed
+    }
+
+    /// Dispatches built-in keyboard navigation when enabled. Returns `true`
+    /// when `key` matched a navigation shortcut (so callers stop propagation),
+    /// regardless of whether the viewport hit an edge clamp.
+    pub(crate) fn handle_key_navigation(&mut self, key: &str, shift: bool) -> bool {
+        if !self.options.enable_keyboard_navigation {
+            return false;
+        }
+        let pan_bars = if shift {
+            1.0
+        } else {
+            self.options.keyboard_pan_bars
+        };
+        if key.eq_ignore_ascii_case("left") || key.eq_ignore_ascii_case("arrowleft") {
+            let _ = self.pan_by_bars(-pan_bars);
+            true
+        } else if key.eq_ignore_ascii_case("right") || key.eq_ignore_ascii_case("arrowright") {
+            let _ = self.pan_by_bars(pan_bars);
+            true
+        } else if key == "+" || key == "=" {
+            let factor = self.options.keyboard_zoom_factor;
+            let _ = self.try_zoom_by(factor, None);
+            true
+        } else if key == "-" {
+            let factor = 1.0 / self.options.keyboard_zoom_factor;
+            let _ = self.try_zoom_by(factor, None);
+            true
+        } else if key.eq_ignore_ascii_case("home") {
+            let _ = self.scroll_to_oldest();
+            true
+        } else if key.eq_ignore_ascii_case("end") {
+            self.scroll_to_realtime();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn pan_by_pixels(&mut self, dx: f64) -> bool {
         if !dx.is_finite() || dx == 0.0 {
             return false;
@@ -729,6 +877,9 @@ impl ChartRuntime {
         self.pointer.kinetic.reset();
         for axis in &mut self.panes {
             axis.auto_scale = true;
+            for sec in &mut axis.extra_scales {
+                sec.auto_scale = true;
+            }
         }
         let total = self.model.view_len();
         if total == 0 {
@@ -798,6 +949,18 @@ impl ChartRuntime {
                 {
                     changed |= c;
                 }
+                let sec_count = self.panes[slot].extra_scales.len();
+                for sec_idx in 0..sec_count {
+                    let (scale_id, auto_scale) = {
+                        let sec = &self.panes[slot].extra_scales[sec_idx];
+                        (sec.id.clone(), sec.auto_scale)
+                    };
+                    if auto_scale
+                        && let Ok(c) = self.fit_pane_scale(slot, &scale_id, padding_fraction)
+                    {
+                        changed |= c;
+                    }
+                }
             }
         }
         Ok(changed)
@@ -859,6 +1022,8 @@ impl ChartRuntime {
                 self.restore_default_time_scale();
             } else if self.separator_at(local).is_some() {
                 // Double-clicking a separator keeps pane sizes unchanged.
+            } else if let Some(pane) = self.left_axis_pane_at(local) {
+                self.reset_pane_scale_for(pane, &ValueScaleId::Left);
             } else if let Some(pane) = self.axis_pane_at(local) {
                 self.reset_pane_scale(pane);
             } else {
@@ -886,9 +1051,22 @@ impl ChartRuntime {
                 upper_weight,
                 lower_weight,
             };
+        } else if let Some(pane) = self.left_axis_pane_at(local) {
+            if let Some(snapshot) = self.pane_drag_snapshot_for(pane, &ValueScaleId::Left, local.1)
+            {
+                self.pointer.drag = ActiveDrag::ScaleValue {
+                    pane,
+                    is_left: true,
+                    snapshot,
+                };
+            }
         } else if let Some(pane) = self.axis_pane_at(local) {
             if let Some(snapshot) = self.pane_drag_snapshot(pane, local.1) {
-                self.pointer.drag = ActiveDrag::ScaleValue { pane, snapshot };
+                self.pointer.drag = ActiveDrag::ScaleValue {
+                    pane,
+                    is_left: false,
+                    snapshot,
+                };
             }
         } else {
             let pane = self.pane_at_y(local.1).unwrap_or(self.main_pane_slot);
@@ -942,9 +1120,19 @@ impl ChartRuntime {
                     value_scroll,
                 };
             }
-            ActiveDrag::ScaleValue { pane, snapshot } => {
+            ActiveDrag::ScaleValue {
+                pane,
+                is_left,
+                snapshot,
+            } => {
+                let scale = if is_left {
+                    &ValueScaleId::Left
+                } else {
+                    &ValueScaleId::Right
+                };
                 if self.scale_pane_value_to(
                     pane,
+                    scale,
                     snapshot.start_y,
                     snapshot.min,
                     snapshot.max,
@@ -1028,6 +1216,17 @@ impl ChartRuntime {
             if scale_delta.abs() > 0.1 {
                 let steps = (scale_delta / self.options.time_axis_wheel_step_px).clamp(-3.0, 3.0);
                 if self.zoom_time_around(local.0, steps) {
+                    changed = true;
+                }
+            }
+        } else if let Some(pane) = self.left_axis_pane_at(local) {
+            if dy.abs() > 0.1 {
+                let clamped = dy.clamp(
+                    -self.options.value_wheel_max_pixels,
+                    self.options.value_wheel_max_pixels,
+                );
+                let factor = (-clamped * self.options.value_wheel_zoom_per_pixel).exp();
+                if self.zoom_pane_scale(pane, &ValueScaleId::Left, factor) {
                     changed = true;
                 }
             }

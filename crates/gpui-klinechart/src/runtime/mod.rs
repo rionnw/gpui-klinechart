@@ -23,9 +23,11 @@ use self::overlay::PrimitiveEntry;
 use self::series::ExternalSeriesEntry;
 use crate::error::ChartError;
 use crate::interaction::PointerState;
-use crate::layout::{DEFAULT_VALUE_AXIS_WIDTH, PaneRect, plot_area_for_layout, time_axis_height};
+use crate::layout::{
+    DEFAULT_VALUE_AXIS_WIDTH, PaneRect, plot_area_for_dual_layout, time_axis_height,
+};
 use crate::options::ChartOptions;
-use crate::pane::{PaneAxis, PaneId, main_pane_is_non_negative};
+use crate::pane::{PaneAxis, PaneId, ValueScaleId, main_pane_is_non_negative};
 use crate::primitive::{RenderPalette, ValueAxisTagScratch};
 use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, MainSeriesAppearance, MainSeriesStyle,
@@ -62,6 +64,8 @@ pub(crate) struct ChartRuntime {
     pub(crate) value_padding: f64,
     pub(crate) value_axis_width: f64,
     pub(crate) axis_width_sig: Option<u64>,
+    pub(crate) left_value_axis_width: f64,
+    pub(crate) left_axis_width_sig: Option<u64>,
     pub(crate) fit_bounds: Vec<(f64, f64)>,
     pub(crate) fit_margins: Vec<(f64, f64)>,
     pub(crate) fit_rects: Vec<PaneRect>,
@@ -113,6 +117,8 @@ impl ChartRuntime {
             value_padding: default_value_padding,
             value_axis_width: DEFAULT_VALUE_AXIS_WIDTH,
             axis_width_sig: None,
+            left_value_axis_width: DEFAULT_VALUE_AXIS_WIDTH,
+            left_axis_width_sig: None,
             fit_bounds: Vec::new(),
             fit_margins: Vec::new(),
             fit_rects: Vec::new(),
@@ -154,6 +160,18 @@ impl ChartRuntime {
         Some((x, y))
     }
 
+    pub(crate) fn has_left_value_axis(&self) -> bool {
+        self.style.show_value_axis && self.panes.iter().any(PaneAxis::has_left_scale)
+    }
+
+    pub(crate) fn effective_left_axis_width(&self) -> f64 {
+        if self.has_left_value_axis() {
+            self.left_value_axis_width
+        } else {
+            0.0
+        }
+    }
+
     pub(crate) fn effective_value_axis_width(&self) -> f64 {
         if self.style.show_value_axis {
             self.value_axis_width
@@ -174,9 +192,10 @@ impl ChartRuntime {
         let bounds = self.bounds?;
         let width = f32::from(bounds.size.width) as f64;
         let height = f32::from(bounds.size.height) as f64;
-        plot_area_for_layout(
+        plot_area_for_dual_layout(
             width,
             height,
+            self.effective_left_axis_width(),
             self.effective_value_axis_width(),
             self.effective_time_axis_height(),
         )
@@ -230,34 +249,7 @@ impl ChartRuntime {
             axis.scale.min().to_bits().hash(&mut hasher);
             axis.scale.max().to_bits().hash(&mut hasher);
             axis.scale.base().to_bits().hash(&mut hasher);
-            match &axis.value_format {
-                None => 0u8.hash(&mut hasher),
-                Some(ValueFormat::Decimal {
-                    precision,
-                    min_move,
-                }) => {
-                    (1u8, *precision, min_move.to_bits()).hash(&mut hasher);
-                }
-                Some(ValueFormat::Compact {
-                    precision,
-                    min_move,
-                }) => {
-                    (2u8, *precision, min_move.to_bits()).hash(&mut hasher);
-                }
-                Some(ValueFormat::Percent {
-                    precision,
-                    min_move,
-                }) => {
-                    (3u8, *precision, min_move.to_bits()).hash(&mut hasher);
-                }
-                Some(ValueFormat::Custom {
-                    min_move,
-                    formatter,
-                }) => {
-                    let addr = Arc::as_ptr(formatter) as *const () as usize;
-                    (4u8, min_move.to_bits(), addr).hash(&mut hasher);
-                }
-            }
+            hash_value_format(&axis.value_format, &mut hasher);
         }
         let last_val = match self.main_series_style {
             MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
@@ -300,6 +292,40 @@ impl ChartRuntime {
         Some(hasher.finish())
     }
 
+    pub(crate) fn left_axis_width_signature(&self) -> Option<u64> {
+        if !self.has_left_value_axis() {
+            return None;
+        }
+        let (_, _, _, stack_height) = self.plot_area()?;
+        let mut hasher = DefaultHasher::new();
+        stack_height.to_bits().hash(&mut hasher);
+        self.scale_factor.to_bits().hash(&mut hasher);
+        self.style_revision.hash(&mut hasher);
+        self.panes.len().hash(&mut hasher);
+        for axis in &self.panes {
+            let Some(sec) = axis.secondary_scale(&ValueScaleId::Left) else {
+                0u8.hash(&mut hasher);
+                continue;
+            };
+            1u8.hash(&mut hasher);
+            axis.weight.to_bits().hash(&mut hasher);
+            sec.all_non_negative.hash(&mut hasher);
+            sec.has_histogram.hash(&mut hasher);
+            sec.scale.is_inverted().hash(&mut hasher);
+            std::mem::discriminant(&sec.scale.mode()).hash(&mut hasher);
+            sec.scale.min().to_bits().hash(&mut hasher);
+            sec.scale.max().to_bits().hash(&mut hasher);
+            sec.scale.base().to_bits().hash(&mut hasher);
+            hash_value_format(&sec.value_format, &mut hasher);
+        }
+        Some(hasher.finish())
+    }
+
+    pub(crate) fn invalidate_axis_width_sigs(&mut self) {
+        self.axis_width_sig = None;
+        self.left_axis_width_sig = None;
+    }
+
     pub(crate) fn try_set_bars(
         &mut self,
         bars: &[Bar],
@@ -323,11 +349,14 @@ impl ChartRuntime {
             })?;
         for axis in &mut self.panes {
             axis.auto_scale = true;
+            for sec in &mut axis.extra_scales {
+                sec.auto_scale = true;
+            }
         }
         self.panes[main_slot].padding_fraction = None;
         self.value_padding = padding_fraction;
         self.bar_colors.clear();
-        self.axis_width_sig = None;
+        self.invalidate_axis_width_sigs();
         self.refresh_pane_policies();
         self.sync_external_series_alignments();
         if self.model.view_len() > 0 {
@@ -448,7 +477,7 @@ impl ChartRuntime {
             self.style_revision = self.style_revision.wrapping_add(1);
         }
         self.bar_colors.clear();
-        self.axis_width_sig = None;
+        self.invalidate_axis_width_sigs();
         self.refresh_pane_policies();
         self.sync_external_series_alignments();
         let _ = self.refit_auto_panes();
@@ -557,7 +586,7 @@ impl ChartRuntime {
             entry.style = resolved;
         }
         self.style_revision = self.style_revision.wrapping_add(1);
-        self.axis_width_sig = None;
+        self.invalidate_axis_width_sigs();
         if self.bounds.is_some()
             && !self.fit_content_pending
             && let Some((_, _, new_plot_w, _)) = self.plot_area()
@@ -582,6 +611,37 @@ impl ChartRuntime {
     ) -> Result<(), ChartError> {
         let merged = self.style.try_with_overrides(overrides)?;
         self.try_set_style(merged)
+    }
+}
+
+fn hash_value_format(format: &Option<ValueFormat>, hasher: &mut DefaultHasher) {
+    match format {
+        None => 0u8.hash(hasher),
+        Some(ValueFormat::Decimal {
+            precision,
+            min_move,
+        }) => {
+            (1u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Compact {
+            precision,
+            min_move,
+        }) => {
+            (2u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Percent {
+            precision,
+            min_move,
+        }) => {
+            (3u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Custom {
+            min_move,
+            formatter,
+        }) => {
+            let addr = Arc::as_ptr(formatter) as *const () as usize;
+            (4u8, min_move.to_bits(), addr).hash(hasher);
+        }
     }
 }
 

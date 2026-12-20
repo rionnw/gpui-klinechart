@@ -14,6 +14,14 @@ pub enum StyleError {
         /// Rejected value.
         value: f32,
     },
+    /// A radius/inset field must be finite and non-negative.
+    #[error("style field {field} must be finite and non-negative, got {value}")]
+    InvalidNonNegativeValue {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+    },
     /// A font family configuration string is empty.
     #[error("style field font_family must not be empty")]
     EmptyFontFamily,

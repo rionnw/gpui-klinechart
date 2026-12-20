@@ -9,7 +9,7 @@ pub use crate::chart::KLineChart;
 pub use crate::core::{Bar, BarStore, ChartModel, ValueConstraint, ValueScaleMode, ValueSeries};
 pub use crate::error::ChartError;
 pub use crate::options::{ChartOptions, CrosshairMode};
-pub use crate::pane::{PaneId, SeriesId};
+pub use crate::pane::{PaneId, SeriesId, ValueScaleId};
 pub use crate::primitive::{Primitive, PrimitiveId, PrimitiveLayer, PrimitiveScope};
 pub use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, Color, HistogramStyle,

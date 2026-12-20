@@ -13,6 +13,7 @@ use gpui_klinechart_core::{
     ChartModel, ValueConstraint, ValueScale, ValueScaleMode, fitted_value_range,
 };
 
+use crate::error::ChartError;
 use crate::style::{MainSeriesStyle, ValueFormat};
 
 /// Opaque stable identifier assigned to each mounted external
@@ -23,6 +24,16 @@ pub struct SeriesId(u64);
 impl SeriesId {
     #[must_use]
     pub(crate) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Reconstructs a [`SeriesId`] from a raw identifier returned by
+    /// [`SeriesId::get`] (for example when parsing [`crate::PrimitiveHit`] part
+    /// identifiers or loading persisted host state). Unknown identifiers still
+    /// fail cleanly with [`crate::ChartError::SeriesNotFound`] or `None` on chart
+    /// lookups.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
@@ -127,18 +138,182 @@ impl<'de> serde::Deserialize<'de> for PaneId {
     }
 }
 
+/// Position-neutral identifier for one vertical value scale inside a pane.
+///
+/// Every pane always owns a [`ValueScaleId::Right`] scale stored directly on
+/// [`PaneAxis::scale`]. Optional [`ValueScaleId::Left`] scales render an
+/// independent left-hand axis strip, while [`ValueScaleId::Overlay`] scales
+/// fit independently without drawing axis strips or ticks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ValueScaleId {
+    /// Primary right-side vertical value scale (default).
+    #[default]
+    Right,
+    /// Optional left-side vertical value scale with its own axis strip and ticks.
+    Left,
+    /// Named invisible overlay vertical value scale sharing the pane plot area.
+    ///
+    /// Uses `Arc<str>` so cloning stays an O(1) reference-count bump with no
+    /// heap allocation.
+    Overlay(Arc<str>),
+}
+
+impl ValueScaleId {
+    /// Creates a [`ValueScaleId::Overlay`] from any string-like identifier.
+    #[must_use]
+    pub fn overlay(id: impl Into<Arc<str>>) -> Self {
+        Self::Overlay(id.into())
+    }
+
+    /// Returns `true` when this identifier targets the primary right scale.
+    #[must_use]
+    pub const fn is_right(&self) -> bool {
+        matches!(self, Self::Right)
+    }
+
+    /// Returns `true` when this identifier targets the optional left scale.
+    #[must_use]
+    pub const fn is_left(&self) -> bool {
+        matches!(self, Self::Left)
+    }
+
+    /// Returns `true` when this identifier targets an overlay scale.
+    #[must_use]
+    pub const fn is_overlay(&self) -> bool {
+        matches!(self, Self::Overlay(_))
+    }
+
+    /// Returns the overlay scale name for [`ValueScaleId::Overlay`], or `None`
+    /// for [`ValueScaleId::Right`] and [`ValueScaleId::Left`].
+    #[must_use]
+    pub fn overlay_id(&self) -> Option<&str> {
+        match self {
+            Self::Overlay(id) => Some(id.as_ref()),
+            Self::Right | Self::Left => None,
+        }
+    }
+}
+
+impl fmt::Display for ValueScaleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Right => f.write_str("right"),
+            Self::Left => f.write_str("left"),
+            Self::Overlay(id) => f.write_str(id.as_ref()),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for ValueScaleId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Right => serializer.serialize_unit_variant("ValueScaleId", 0, "Right"),
+            Self::Left => serializer.serialize_unit_variant("ValueScaleId", 1, "Left"),
+            Self::Overlay(id) => {
+                serializer.serialize_newtype_variant("ValueScaleId", 2, "Overlay", id.as_ref())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ValueScaleId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        enum ValueScaleIdRepr {
+            Right,
+            Left,
+            Overlay(String),
+        }
+        match ValueScaleIdRepr::deserialize(deserializer)? {
+            ValueScaleIdRepr::Right => Ok(Self::Right),
+            ValueScaleIdRepr::Left => Ok(Self::Left),
+            ValueScaleIdRepr::Overlay(id) => {
+                if id.trim().is_empty() {
+                    return Err(serde::de::Error::custom("value scale id must not be blank"));
+                }
+                Ok(Self::overlay(id))
+            }
+        }
+    }
+}
+
+/// Internal axis state for one non-`Right` scale (`Left` or `Overlay`) owned
+/// by a [`PaneAxis`].
+#[derive(Debug, Clone)]
+pub(crate) struct SecondaryScaleAxis {
+    pub(crate) id: ValueScaleId,
+    pub(crate) scale: ValueScale,
+    pub(crate) value_format: Option<ValueFormat>,
+    pub(crate) auto_scale: bool,
+    pub(crate) padding_fraction: Option<f64>,
+    pub(crate) base_explicit: bool,
+    pub(crate) has_histogram: bool,
+    pub(crate) all_non_negative: bool,
+    pub(crate) baseline: f64,
+    pub(crate) baseline_low: f64,
+    pub(crate) baseline_high: f64,
+}
+
+impl SecondaryScaleAxis {
+    pub(crate) fn new(id: ValueScaleId, scale: ValueScale) -> Self {
+        Self {
+            id,
+            scale,
+            value_format: None,
+            auto_scale: true,
+            padding_fraction: None,
+            base_explicit: false,
+            has_histogram: false,
+            all_non_negative: false,
+            baseline: 0.0,
+            baseline_low: f64::INFINITY,
+            baseline_high: f64::NEG_INFINITY,
+        }
+    }
+
+    pub(crate) fn default_auto(id: ValueScaleId) -> Self {
+        Self::new(
+            id,
+            ValueScale::new(ValueScaleMode::Linear, 0.0, 1.0)
+                .expect("static default linear axis range is valid"),
+        )
+    }
+
+    pub(crate) fn min_move(&self, configured_min_move: f64) -> f64 {
+        if let Some(format) = &self.value_format {
+            return format.min_move();
+        }
+        if self.all_non_negative && self.has_histogram {
+            1.0
+        } else {
+            configured_min_move
+        }
+    }
+}
+
 /// Homogeneous vertical-axis and layout state for one chart pane.
 ///
 /// Both the primary pane and every named pane share this single type inside
 /// `ChartRuntime` and [`crate::ChartFrame`]. `id` stays stable across series
 /// updates and pane reordering; `weight` controls the vertical height share;
-/// `scale` owns the visible value range and transformation mode.
+/// `scale` owns the visible value range and transformation mode for the
+/// primary [`ValueScaleId::Right`] scale, while optional `Left` and `Overlay`
+/// scales live alongside it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PaneAxis {
     /// Stable pane identifier.
     pub id: PaneId,
-    /// Vertical value scale for this pane.
+    /// Vertical value scale for this pane's primary [`ValueScaleId::Right`] axis.
     pub scale: ValueScale,
     /// Positive height weight relative to sibling panes; invalid values are
     /// treated as `1.0` by layout code.
@@ -156,6 +331,7 @@ pub struct PaneAxis {
     pub(crate) baseline: f64,
     pub(crate) baseline_low: f64,
     pub(crate) baseline_high: f64,
+    pub(crate) extra_scales: Vec<SecondaryScaleAxis>,
 }
 
 impl PaneAxis {
@@ -178,6 +354,7 @@ impl PaneAxis {
             baseline: 0.0,
             baseline_low: f64::INFINITY,
             baseline_high: f64::NEG_INFINITY,
+            extra_scales: Vec::new(),
         }
     }
 
@@ -185,6 +362,87 @@ impl PaneAxis {
     #[must_use]
     pub fn main(scale: ValueScale) -> Self {
         Self::new(PaneId::Main, scale, 1.0)
+    }
+
+    /// Returns this pane's optional [`ValueScaleId::Left`] scale.
+    #[must_use]
+    pub fn left_scale(&self) -> Option<&ValueScale> {
+        self.extra_scales
+            .iter()
+            .find(|sec| sec.id.is_left())
+            .map(|sec| &sec.scale)
+    }
+
+    /// Returns the [`ValueScale`] registered under `id` on this pane, if any.
+    #[must_use]
+    pub fn scale_for(&self, id: &ValueScaleId) -> Option<&ValueScale> {
+        if id.is_right() {
+            Some(&self.scale)
+        } else {
+            self.extra_scales
+                .iter()
+                .find(|sec| sec.id == *id)
+                .map(|sec| &sec.scale)
+        }
+    }
+
+    /// Attaches or replaces this pane's [`ValueScaleId::Left`] scale and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_left_scale(mut self, scale: ValueScale) -> Self {
+        if let Some(sec) = self.extra_scales.iter_mut().find(|sec| sec.id.is_left()) {
+            sec.scale = scale;
+        } else {
+            self.extra_scales
+                .push(SecondaryScaleAxis::new(ValueScaleId::Left, scale));
+        }
+        self
+    }
+
+    /// Attaches or replaces a named [`ValueScaleId::Overlay`] scale on this
+    /// pane after validating that `id` is not blank.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`] when `id` is empty or whitespace.
+    pub fn try_with_overlay_scale(
+        mut self,
+        id: impl Into<Arc<str>>,
+        scale: ValueScale,
+    ) -> Result<Self, ChartError> {
+        let scale_id = ValueScaleId::overlay(id);
+        Self::validate_scale_id(&scale_id)?;
+        if let Some(sec) = self.extra_scales.iter_mut().find(|sec| sec.id == scale_id) {
+            sec.scale = scale;
+        } else {
+            self.extra_scales
+                .push(SecondaryScaleAxis::new(scale_id, scale));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn validate_scale_id(id: &ValueScaleId) -> Result<(), ChartError> {
+        if let ValueScaleId::Overlay(name) = id
+            && name.trim().is_empty()
+        {
+            return Err(ChartError::InvalidScaleId);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_left_scale(&self) -> bool {
+        self.extra_scales.iter().any(|sec| sec.id.is_left())
+    }
+
+    pub(crate) fn secondary_scale(&self, id: &ValueScaleId) -> Option<&SecondaryScaleAxis> {
+        self.extra_scales.iter().find(|sec| sec.id == *id)
+    }
+
+    pub(crate) fn secondary_scale_mut(
+        &mut self,
+        id: &ValueScaleId,
+    ) -> Option<&mut SecondaryScaleAxis> {
+        self.extra_scales.iter_mut().find(|sec| sec.id == *id)
     }
 
     pub(crate) fn default_main() -> Self {
@@ -286,5 +544,56 @@ pub(crate) fn fitted_pane_range(
         )
     } else {
         fitted_value_range(min, max, None, padding_fraction, ValueConstraint::Any)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaneAxis, PaneId, SeriesId, ValueScaleId};
+    use crate::error::ChartError;
+    use gpui_klinechart_core::{ValueScale, ValueScaleMode};
+
+    #[test]
+    fn series_id_from_raw_roundtrips_identifier() {
+        let id = SeriesId::new(42);
+        assert_eq!(SeriesId::from_raw(id.get()), id);
+        assert_eq!(SeriesId::from_raw(0).get(), 0);
+    }
+
+    #[test]
+    fn value_scale_id_helpers_and_pane_axis_secondary_scales() {
+        let right = ValueScaleId::default();
+        assert!(right.is_right());
+        assert!(!right.is_left());
+        assert!(!right.is_overlay());
+        assert_eq!(right.overlay_id(), None);
+        assert_eq!(right.to_string(), "right");
+
+        let left = ValueScaleId::Left;
+        assert!(left.is_left());
+        assert_eq!(left.to_string(), "left");
+
+        let ovr = ValueScaleId::overlay("vol");
+        assert!(ovr.is_overlay());
+        assert_eq!(ovr.overlay_id(), Some("vol"));
+        assert_eq!(ovr.to_string(), "vol");
+
+        let right_scale = ValueScale::new(ValueScaleMode::Linear, 100.0, 200.0).unwrap();
+        let left_scale = ValueScale::new(ValueScaleMode::Linear, 0.0, 50.0).unwrap();
+        let ovr_scale = ValueScale::new(ValueScaleMode::Linear, -10.0, 10.0).unwrap();
+        let axis = PaneAxis::new(PaneId::Main, right_scale.clone(), 1.0)
+            .with_left_scale(left_scale.clone())
+            .try_with_overlay_scale("vol", ovr_scale.clone())
+            .unwrap();
+        assert_eq!(axis.scale_for(&right), Some(&right_scale));
+        assert_eq!(axis.left_scale(), Some(&left_scale));
+        assert_eq!(axis.scale_for(&left), Some(&left_scale));
+        assert_eq!(axis.scale_for(&ovr), Some(&ovr_scale));
+        assert_eq!(axis.scale_for(&ValueScaleId::overlay("missing")), None);
+
+        let err = axis
+            .try_with_overlay_scale("   ", ovr_scale)
+            .expect_err("blank overlay scale id must fail");
+        assert_eq!(err, ChartError::InvalidScaleId);
     }
 }

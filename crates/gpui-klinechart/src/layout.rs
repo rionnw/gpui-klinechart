@@ -105,8 +105,6 @@ pub(crate) const VALUE_AXIS_SHRINK_HYSTERESIS: f64 = VALUE_AXIS_WIDTH_STEP * 2.0
 pub(crate) const VALUE_AXIS_HORIZONTAL_PAD: f64 = 18.0;
 /// Pointer hit radius around a pane separator (logical pixels, total 16px band).
 pub(crate) const PANE_SEPARATOR_HIT_RADIUS: f64 = 8.0;
-/// Rendered logical height of an inter-pane separator bar.
-pub(crate) const PANE_SEPARATOR_THICKNESS: f64 = 3.0;
 /// Rendered logical height of a hovered or actively dragged inter-pane separator.
 pub(crate) const PANE_SEPARATOR_HOVER_THICKNESS: f64 = 4.0;
 /// Default weight of a subpane relative to the main pane.
@@ -167,31 +165,47 @@ pub(crate) fn time_axis_height(font_size: f32) -> f64 {
     (fs + 14.5).round().clamp(22.0, 32.0)
 }
 
+/// Computes the total plot stack `(x, y, width, height)` with optional left
+/// and right value-axis strips filling the canvas bounds with no outer
+/// dead-zone padding.
+pub(crate) fn plot_area_for_dual_layout(
+    width: f64,
+    height: f64,
+    left_axis_width: f64,
+    right_axis_width: f64,
+    time_height: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || !left_axis_width.is_finite()
+        || !right_axis_width.is_finite()
+        || !time_height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || left_axis_width < 0.0
+        || right_axis_width < 0.0
+        || time_height < 0.0
+    {
+        return None;
+    }
+    let plot_w = width - left_axis_width - right_axis_width;
+    let plot_h = height - time_height;
+    if plot_w <= 0.0 || plot_h <= 0.0 {
+        return None;
+    }
+    Some((left_axis_width, 0.0, plot_w, plot_h))
+}
+
 /// Computes the total plot stack `(x, y, width, height)` filling the canvas
-/// bounds with no outer dead-zone padding.
+/// bounds with no left axis and no outer dead-zone padding.
+#[cfg(test)]
 pub(crate) fn plot_area_for_layout(
     width: f64,
     height: f64,
     axis_width: f64,
     time_height: f64,
 ) -> Option<(f64, f64, f64, f64)> {
-    if !width.is_finite()
-        || !height.is_finite()
-        || !axis_width.is_finite()
-        || !time_height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || axis_width < 0.0
-        || time_height < 0.0
-    {
-        return None;
-    }
-    let plot_w = width - axis_width;
-    let plot_h = height - time_height;
-    if plot_w <= 0.0 || plot_h <= 0.0 {
-        return None;
-    }
-    Some((0.0, 0.0, plot_w, plot_h))
+    plot_area_for_dual_layout(width, height, 0.0, axis_width, time_height)
 }
 
 /// Computes the plot stack using default axis dimensions.

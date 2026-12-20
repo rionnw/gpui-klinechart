@@ -4875,3 +4875,461 @@ fn symmetric_accessors_clear_bars_pane_padding_and_time_axis_tag_bounds_parity(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn entity_multi_value_scales_layout_autofit_projection_and_left_axis_interaction(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        ChartHitRegion, ChartPointerEvent, PointerAction, Primitive, PrimitivePaintContext,
+        PrimitiveScope, ValueFormat, ValueScaleId,
+    };
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    let left_bounds_seen: Rc<RefCell<Option<gpui_kit::Bounds<Pixels>>>> =
+        Rc::new(RefCell::new(None));
+    let left_y_seen: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+    let ovr_y_seen: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+    type LeftHit = (ChartHitRegion, Option<PaneId>, Option<f64>);
+    let left_region_seen: Rc<RefCell<Option<LeftHit>>> = Rc::new(RefCell::new(None));
+
+    struct ScaleProbe {
+        left_bounds: Rc<RefCell<Option<gpui_kit::Bounds<Pixels>>>>,
+        left_y: Rc<RefCell<Option<f64>>>,
+        ovr_y: Rc<RefCell<Option<f64>>>,
+    }
+
+    impl Primitive for ScaleProbe {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+
+        fn paint_plot(
+            &self,
+            ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            *self.left_bounds.borrow_mut() = ctx.left_value_axis_bounds();
+            *self.left_y.borrow_mut() = ctx.value_to_y_on(&ValueScaleId::Left, 5_000.0);
+            *self.ovr_y.borrow_mut() = ctx.value_to_y_on(&ValueScaleId::overlay("custom"), 50.0);
+        }
+    }
+
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        let initial_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        assert_eq!(f32::from(initial_rect.origin.x), 0.0);
+        let initial_right_range = chart.read(cx).pane_scale_range(&PaneId::Main).unwrap();
+
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(4_000.0 + i as f64 * 20.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(i as f64)))
+            .collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+
+        let ovr_id = ValueScaleId::overlay("custom");
+        let (left_sid, ovr_sid) = chart.update(cx, |c, cx| {
+            // Blank overlay scale id fails atomically.
+            let before_count = c.series_count();
+            assert_eq!(
+                c.try_add_series_on_scale(
+                    PaneId::Main,
+                    ValueScaleId::overlay("   "),
+                    left_series.clone(),
+                    theme_line(0),
+                    cx
+                ),
+                Err(ChartError::InvalidScaleId)
+            );
+            assert_eq!(c.series_count(), before_count);
+
+            // Unregistered scale query returns ValueScaleNotFound.
+            assert_eq!(
+                c.try_set_pane_scale_mode_for(
+                    &PaneId::Main,
+                    &ValueScaleId::Left,
+                    ValueScaleMode::Logarithmic,
+                    cx
+                ),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ValueScaleId::Left,
+                })
+            );
+
+            let left_sid = c
+                .try_add_series_on_scale(
+                    PaneId::Main,
+                    ValueScaleId::Left,
+                    left_series,
+                    theme_line(1),
+                    cx,
+                )
+                .unwrap();
+            let ovr_sid = c
+                .try_add_series_on_scale(
+                    PaneId::Main,
+                    ovr_id.clone(),
+                    ovr_series,
+                    theme_line(2),
+                    cx,
+                )
+                .unwrap();
+            assert_eq!(c.series_scale(left_sid), Some(ValueScaleId::Left));
+            assert_eq!(c.series_scale(ovr_sid), Some(ovr_id.clone()));
+
+            // Independent per-scale configuration does not disturb Right scale.
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Logarithmic,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_inverted_for(&PaneId::Main, &ValueScaleId::Left, true, cx)
+                .unwrap();
+            c.try_set_pane_value_format_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                Some(ValueFormat::volume()),
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_padding_for(&PaneId::Main, &ovr_id, Some(0.1), cx)
+                .unwrap();
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr_id, 0.0, 100.0, cx)
+                .unwrap();
+
+            let left_scale = c
+                .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                .unwrap();
+            assert_eq!(left_scale.mode(), ValueScaleMode::Logarithmic);
+            assert!(left_scale.is_inverted());
+
+            let ovr_scale = c.pane_scale_for(&PaneId::Main, &ovr_id).unwrap();
+            assert_eq!((ovr_scale.min(), ovr_scale.max()), (0.0, 100.0));
+
+            let region_seen = left_region_seen.clone();
+            c.set_on_pointer_event(Some(Rc::new(move |ev: &ChartPointerEvent| {
+                *region_seen.borrow_mut() = Some((ev.region, ev.pane.clone(), ev.value));
+                PointerAction::Propagate
+            })));
+            c.try_add_primitive(
+                Box::new(ScaleProbe {
+                    left_bounds: left_bounds_seen.clone(),
+                    left_y: left_y_seen.clone(),
+                    ovr_y: ovr_y_seen.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+            (left_sid, ovr_sid)
+        });
+
+        window.render_frame(cx);
+        let dual_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        let left_w = f32::from(dual_rect.origin.x) as f64;
+        assert!(
+            left_w > 0.0,
+            "expected active left axis strip, got {left_w}"
+        );
+        assert!(
+            f32::from(dual_rect.size.width) < f32::from(initial_rect.size.width),
+            "plot width should shrink when left axis appears"
+        );
+        // Right scale range must remain isolated from Left/Overlay series.
+        assert_eq!(
+            chart.read(cx).pane_scale_range(&PaneId::Main).unwrap(),
+            initial_right_range
+        );
+        let left_axis_bounds = left_bounds_seen.borrow().expect("left axis bounds");
+        assert!((f32::from(left_axis_bounds.size.width) as f64 - left_w).abs() < 1e-3);
+        let ctx_left_y = left_y_seen.borrow().expect("left value_to_y_on");
+        let ctx_ovr_y = ovr_y_seen.borrow().expect("overlay value_to_y_on");
+        let chart_left_y = chart
+            .read(cx)
+            .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 5_000.0)
+            .unwrap();
+        let chart_ovr_y = chart
+            .read(cx)
+            .value_to_y_for(&PaneId::Main, &ovr_id, 50.0)
+            .unwrap();
+        assert!((ctx_left_y - chart_left_y).abs() < 1e-6);
+        assert!((ctx_ovr_y - chart_ovr_y).abs() < 1e-6);
+        let roundtrip_ovr = chart
+            .read(cx)
+            .y_to_value_for(&PaneId::Main, &ovr_id, chart_ovr_y)
+            .unwrap();
+        assert!((roundtrip_ovr - 50.0).abs() < 1e-6);
+
+        // Hit-test & drag on LeftValueAxis scales Left independently of Right.
+        let left_mid_x = (left_w * 0.5) as f32;
+        let mid_y = 200.0_f32;
+        let before_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        window.pointer_down(point(px(left_mid_x), px(mid_y)), MouseButton::Left, cx);
+        assert_eq!(
+            left_region_seen.borrow().as_ref().map(|t| t.0),
+            Some(ChartHitRegion::LeftValueAxis)
+        );
+        window.pointer_move(
+            point(px(left_mid_x), px(mid_y + 80.0)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            point(px(left_mid_x), px(mid_y + 80.0)),
+            MouseButton::Left,
+            cx,
+        );
+        let after_drag_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        assert_ne!(
+            (before_left.min(), before_left.max()),
+            (after_drag_left.min(), after_drag_left.max())
+        );
+        assert_eq!(
+            chart.read(cx).is_pane_auto_scale_enabled(&PaneId::Main),
+            Some(true),
+            "dragging left axis must not disable right scale auto-fit"
+        );
+
+        // Double-click left axis resets Left scale back to auto-scale.
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(left_mid_x), px(mid_y)))
+                .with_count(2),
+            cx,
+        );
+        let reset_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        assert!((reset_left.min() - before_left.min()).abs() < 1e-6);
+        assert!((reset_left.max() - before_left.max()).abs() < 1e-6);
+
+        // Moving left series to Overlay removes the Left axis strip cleanly.
+        chart.update(cx, |c, cx| {
+            c.try_set_series_scale(left_sid, ovr_id.clone(), cx)
+                .unwrap();
+            assert_eq!(c.series_scale(left_sid), Some(ovr_id.clone()));
+            assert_eq!(c.series_scale(ovr_sid), Some(ovr_id.clone()));
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left), None);
+        });
+        window.render_frame(cx);
+        let restored_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        assert_eq!(f32::from(restored_rect.origin.x), 0.0);
+        assert!(left_bounds_seen.borrow().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_keyboard_navigation_respects_shift_modifiers_host_callback_and_option(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Modifiers;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+    let viewport_events = Rc::new(RefCell::new(Vec::<(f64, f64)>::new()));
+    let vp_cb = viewport_events.clone();
+    let consume_escape = Rc::new(RefCell::new(true));
+    let host_key_calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let host_calls_cb = host_key_calls.clone();
+    let consume_cb = consume_escape.clone();
+
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(10.0, cx).unwrap();
+            c.scroll_to_realtime(cx);
+            c.set_on_viewport_change(Some(Rc::new(move |s, o| {
+                vp_cb.borrow_mut().push((s, o));
+            })));
+            c.set_on_key_down(Some(Rc::new(move |ev| {
+                host_calls_cb.borrow_mut().push(ev.keystroke.key.clone());
+                *consume_cb.borrow() && ev.keystroke.key == "left"
+            })));
+        });
+        let send_key =
+            |window: &mut Window, key: &str, modifiers: Modifiers, cx: &mut gpui_kit::App| {
+                window.dispatch_event(
+                    gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke {
+                            modifiers,
+                            key: key.to_owned(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+
+        // Focus chart by clicking inside the plot.
+        window.pointer_down(point(px(300.0), px(200.0)), MouseButton::Left, cx);
+        window.pointer_up(point(px(300.0), px(200.0)), MouseButton::Left, cx);
+        window.render_frame(cx);
+
+        let before = chart.read(cx).visible_logical_range().unwrap();
+        let before_events = viewport_events.borrow().len();
+
+        // Host callback consumes "left" -> built-in pan must not run.
+        send_key(window, "left", Modifiers::default(), cx);
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before);
+        assert_eq!(
+            host_key_calls.borrow().last().map(String::as_str),
+            Some("left")
+        );
+
+        // Release host capture -> "left" pans left by 5 bars (default).
+        *consume_escape.borrow_mut() = false;
+        send_key(window, "left", Modifiers::default(), cx);
+        let after_left = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_left.1 - (before.1 - 5.0)).abs() < 1e-6);
+        assert!(viewport_events.borrow().len() > before_events);
+
+        // Shift+right pans right by exactly 1 bar.
+        send_key(
+            window,
+            "right",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let after_shift_right = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_shift_right.1 - (after_left.1 + 1.0)).abs() < 1e-6);
+
+        // ArrowRight pans right by 5 bars (clamped near realtime).
+        send_key(window, "arrowright", Modifiers::default(), cx);
+        let after_arrow_right = chart.read(cx).visible_logical_range().unwrap();
+        assert!(after_arrow_right.1 > after_shift_right.1);
+
+        // Ctrl/Cmd/Alt modifiers bypass built-in navigation.
+        let before_mod = chart.read(cx).visible_logical_range().unwrap();
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+
+        // "+" zooms in, "-" zooms out.
+        let spacing_before = chart.read(cx).visible_logical_range().unwrap();
+        let width_before = spacing_before.1 - spacing_before.0;
+        send_key(window, "=", Modifiers::default(), cx);
+        let after_zoom_in = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_zoom_in.1 - after_zoom_in.0) < width_before);
+        send_key(window, "-", Modifiers::default(), cx);
+        let after_zoom_out = chart.read(cx).visible_logical_range().unwrap();
+        assert!(((after_zoom_out.1 - after_zoom_out.0) - width_before).abs() < 1e-6);
+
+        // "home" scrolls to oldest bar (logical 0 at left edge), "end" returns to realtime.
+        send_key(window, "home", Modifiers::default(), cx);
+        let at_home = chart.read(cx).visible_logical_range().unwrap();
+        assert!(
+            at_home.0.abs() < 1e-6,
+            "expected bar 0 at left edge, got {at_home:?}"
+        );
+        send_key(window, "end", Modifiers::default(), cx);
+        let at_end = chart.read(cx).visible_logical_range().unwrap();
+        assert!((at_end.1 - before.1).abs() < 1e-6);
+
+        // Disabling enable_keyboard_navigation ignores navigation keys.
+        chart.update(cx, |c, cx| {
+            let opts = c.options().with_enable_keyboard_navigation(false);
+            c.try_set_options(opts, cx).unwrap();
+        });
+        send_key(window, "home", Modifiers::default(), cx);
+        let still_end = chart.read(cx).visible_logical_range().unwrap();
+        assert!((still_end.1 - at_end.1).abs() < 1e-6);
+    })
+    .unwrap();
+}
+
+#[test]
+fn scroll_delta_lines_calibration_clamps_high_line_heights() {
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, 2.0)), px(48.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, 40.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, 100.0)), px(20.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, 120.0);
+
+    let (dx, dy) =
+        super::scroll_delta_pixels(ScrollDelta::Pixels(point(px(12.5), px(-7.5))), px(48.0));
+    assert_eq!((dx, dy), (12.5, -7.5));
+}

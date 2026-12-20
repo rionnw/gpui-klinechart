@@ -121,6 +121,17 @@ pub struct ChartOptions {
     /// Base crosshair visibility and magnet snapping mode (default
     /// [`CrosshairMode::Normal`]).
     pub crosshair_mode: CrosshairMode,
+    /// Enables built-in keyboard navigation (`Left`/`Right` pan, `Shift` for
+    /// single-bar pan, `+`/`=`/`-` zoom, `Home`/`End` scroll) when the chart
+    /// is focused and no host `on_key_down` callback consumes the event
+    /// (default `true`).
+    pub enable_keyboard_navigation: bool,
+    /// Number of bars panned per `Left`/`Right` arrow keypress (default `5.0`,
+    /// finite and strictly positive).
+    pub keyboard_pan_bars: f64,
+    /// Multiplicative zoom factor applied on `+`/`=` (and its reciprocal on
+    /// `-`, default `1.2`, finite and strictly greater than `1.0`).
+    pub keyboard_zoom_factor: f64,
 }
 
 impl Default for ChartOptions {
@@ -143,6 +154,9 @@ impl Default for ChartOptions {
             value_wheel_zoom_per_pixel: 0.0045,
             value_wheel_max_pixels: 120.0,
             crosshair_mode: CrosshairMode::Normal,
+            enable_keyboard_navigation: true,
+            keyboard_pan_bars: 5.0,
+            keyboard_zoom_factor: 1.2,
         }
     }
 }
@@ -232,6 +246,27 @@ impl ChartOptions {
         self
     }
 
+    /// Sets [`Self::enable_keyboard_navigation`] and returns `self`.
+    #[must_use]
+    pub const fn with_enable_keyboard_navigation(mut self, enabled: bool) -> Self {
+        self.enable_keyboard_navigation = enabled;
+        self
+    }
+
+    /// Sets [`Self::keyboard_pan_bars`] and returns `self`.
+    #[must_use]
+    pub const fn with_keyboard_pan_bars(mut self, bars: f64) -> Self {
+        self.keyboard_pan_bars = bars;
+        self
+    }
+
+    /// Sets [`Self::keyboard_zoom_factor`] and returns `self`.
+    #[must_use]
+    pub const fn with_keyboard_zoom_factor(mut self, factor: f64) -> Self {
+        self.keyboard_zoom_factor = factor;
+        self
+    }
+
     /// Validates finite, non-negative or strictly positive thresholds.
     pub(crate) fn validate(&self) -> Result<(), ChartError> {
         if !self.default_right_offset.is_finite() {
@@ -259,10 +294,17 @@ impl ChartOptions {
                 self.value_wheel_zoom_per_pixel,
             ),
             ("value_wheel_max_pixels", self.value_wheel_max_pixels),
+            ("keyboard_pan_bars", self.keyboard_pan_bars),
         ] {
             if !value.is_finite() || value <= 0.0 {
                 return Err(ChartError::InvalidOption { field, value });
             }
+        }
+        if !self.keyboard_zoom_factor.is_finite() || self.keyboard_zoom_factor <= 1.0 {
+            return Err(ChartError::InvalidOption {
+                field: "keyboard_zoom_factor",
+                value: self.keyboard_zoom_factor,
+            });
         }
         if self.default_bar_spacing < self.min_bar_spacing {
             return Err(ChartError::InvalidOption {

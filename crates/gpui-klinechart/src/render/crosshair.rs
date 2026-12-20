@@ -2,46 +2,14 @@
 //! badges. All magnet snapping and coordinate resolution lives in
 //! `runtime::crosshair`.
 
-use gpui_kit::{App, Bounds, FontWeight, PathBuilder, TextAlign, Window, fill, point, px, size};
+use gpui_kit::{App, Bounds, Corners, FontWeight, TextAlign, Window, fill, point, px, size};
 
 use crate::runtime::crosshair::ResolvedCrosshair;
-use crate::style::{LinePattern, format_pane_label, format_time_label};
+use crate::style::{format_pane_label, format_time_label};
 
 use super::axis::{centered_text_y, paint_value_tag};
 use super::context::RenderContext;
-
-fn paint_crosshair_line(
-    window: &mut Window,
-    start: (f64, f64),
-    end: (f64, f64),
-    color: gpui_kit::Hsla,
-    ctx: &RenderContext<'_>,
-) {
-    match ctx.style.crosshair_pattern {
-        LinePattern::Solid => {
-            let x = start.0.min(end.0);
-            let y = start.1.min(end.1);
-            let w = (end.0 - start.0).abs().max(ctx.hairline);
-            let h = (end.1 - start.1).abs().max(ctx.hairline);
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x as f32), px(y as f32)),
-                    size(px(w as f32), px(h as f32)),
-                ),
-                color,
-            ));
-        }
-        LinePattern::Dashed { dash, gap } => {
-            let mut builder = PathBuilder::stroke(px(ctx.hairline.max(1.0) as f32))
-                .dash_array(&[px(dash), px(gap)]);
-            builder.move_to(point(px(start.0 as f32), px(start.1 as f32)));
-            builder.line_to(point(px(end.0 as f32), px(end.1 as f32)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-    }
-}
+use super::draw::paint_styled_line;
 
 pub(super) fn paint_crosshair(
     window: &mut Window,
@@ -60,25 +28,32 @@ pub(super) fn paint_crosshair(
     let layout = ctx.layout;
     let line_color = ctx.crosshair_color;
     let sx = ctx.snap(resolved.x);
+    let badge_bg = ctx.crosshair_label_background;
+    let badge_fg = ctx.crosshair_label_text;
+    let badge_radius = ctx.style.crosshair_label_corner_radius;
 
     if show_vertical && resolved.in_plot_x {
-        paint_crosshair_line(
+        paint_styled_line(
             window,
             (sx, layout.plot_y),
             (sx, ctx.stack_bottom),
+            ctx.style.crosshair_width,
+            ctx.style.crosshair_pattern,
             line_color,
-            ctx,
+            ctx.hairline,
         );
     }
 
     if show_horizontal && resolved.show_horizontal {
         let sy = ctx.snap(resolved.y);
-        paint_crosshair_line(
+        paint_styled_line(
             window,
             (layout.plot_x, sy),
             (layout.plot_right, sy),
+            ctx.style.crosshair_width,
+            ctx.style.crosshair_pattern,
             line_color,
-            ctx,
+            ctx.hairline,
         );
 
         if ctx.style.show_value_axis
@@ -105,8 +80,9 @@ pub(super) fn paint_crosshair(
                 &label,
                 sy,
                 pane.axis_bounds,
-                ctx.palette.border,
-                ctx.palette.text,
+                badge_bg,
+                badge_fg,
+                badge_radius,
                 ctx,
             );
         }
@@ -123,7 +99,7 @@ pub(super) fn paint_crosshair(
             window,
             &label,
             small_font,
-            ctx.palette.text,
+            badge_fg,
             FontWeight::NORMAL,
             &ctx.style.font_family,
         );
@@ -133,13 +109,17 @@ pub(super) fn paint_crosshair(
         let badge_x =
             (resolved.x - badge_w * 0.5).clamp(layout.plot_x, layout.plot_right - badge_w);
         let badge_y = ctx.stack_bottom + (time_h - badge_h) * 0.5;
-        window.paint_quad(fill(
+        let mut quad = fill(
             Bounds::new(
                 point(px(badge_x as f32), px(badge_y as f32)),
                 size(px(badge_w as f32), px(badge_h as f32)),
             ),
-            ctx.palette.border,
-        ));
+            badge_bg,
+        );
+        if badge_radius > 0.0 {
+            quad.corner_radii = Corners::all(px(badge_radius));
+        }
+        window.paint_quad(quad);
         let text_y = centered_text_y(badge_y, badge_h, small_font);
         let text_x = badge_x + (badge_w - text_w) * 0.5;
         let _ = shaped.paint(

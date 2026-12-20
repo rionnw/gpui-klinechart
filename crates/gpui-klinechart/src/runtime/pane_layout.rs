@@ -2,7 +2,7 @@
 //! formatting, and lifecycle management.
 
 use gpui_kit::{Bounds, Pixels, point, px, size};
-use gpui_klinechart_core::ValueScaleMode;
+use gpui_klinechart_core::{ValueScale, ValueScaleMode};
 
 use crate::error::ChartError;
 use crate::layout::{
@@ -10,7 +10,7 @@ use crate::layout::{
     pane_rects, separator_index_at_y,
 };
 use crate::options::validate_padding;
-use crate::pane::{PaneAxis, PaneId};
+use crate::pane::{PaneAxis, PaneId, ValueScaleId};
 use crate::style::ValueFormat;
 
 use super::ChartRuntime;
@@ -56,6 +56,22 @@ impl ChartRuntime {
         )
     }
 
+    /// Returns the pane slot whose left-side value axis contains `local`.
+    pub(crate) fn left_axis_pane_at(&self, local: (f64, f64)) -> Option<usize> {
+        if !self.has_left_value_axis() {
+            return None;
+        }
+        let (plot_x, _, _, _) = self.plot_area()?;
+        if local.0 < 0.0 || local.0 >= plot_x {
+            return None;
+        }
+        let slot = self.pane_at_y(local.1)?;
+        self.panes
+            .get(slot)
+            .is_some_and(PaneAxis::has_left_scale)
+            .then_some(slot)
+    }
+
     /// Returns the pane slot whose right-side value axis contains `local`.
     pub(crate) fn axis_pane_at(&self, local: (f64, f64)) -> Option<usize> {
         if !self.style.show_value_axis {
@@ -74,9 +90,9 @@ impl ChartRuntime {
     /// Returns the pane boundary index (upper pane slot) near `local`.
     pub(crate) fn separator_at(&self, local: (f64, f64)) -> Option<usize> {
         let bounds = self.bounds?;
-        let (plot_x, plot_y, _, plot_h) = self.plot_area()?;
+        let (_, plot_y, _, plot_h) = self.plot_area()?;
         let width = f32::from(bounds.size.width) as f64;
-        if local.0 < plot_x || local.0 > width {
+        if local.0 < 0.0 || local.0 > width {
             return None;
         }
         separator_index_at_y(
@@ -112,6 +128,27 @@ impl ChartRuntime {
         }
         if next.len() == 1 {
             next[0].weight = 1.0;
+        }
+        for axis in &mut next {
+            axis.extra_scales.retain(|sec| {
+                self.external_series
+                    .iter()
+                    .any(|e| e.pane == axis.id && e.value_scale == sec.id)
+            });
+            for entry in &self.external_series {
+                if entry.pane == axis.id
+                    && !entry.value_scale.is_right()
+                    && !axis
+                        .extra_scales
+                        .iter()
+                        .any(|sec| sec.id == entry.value_scale)
+                {
+                    axis.extra_scales
+                        .push(crate::pane::SecondaryScaleAxis::default_auto(
+                            entry.value_scale.clone(),
+                        ));
+                }
+            }
         }
         self.panes = next;
         self.rebind_pane_slots();
@@ -157,6 +194,14 @@ impl ChartRuntime {
 
     pub(crate) fn pane_ids(&self) -> Vec<PaneId> {
         self.panes.iter().map(|axis| axis.id.clone()).collect()
+    }
+
+    pub(crate) fn pane_scale_for(
+        &self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+    ) -> Option<&ValueScale> {
+        self.pane_by_id(pane).and_then(|axis| axis.scale_for(scale))
     }
 
     pub(crate) fn pane_scale_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
@@ -259,11 +304,37 @@ impl ChartRuntime {
         min: f64,
         max: f64,
     ) -> Result<(), ChartError> {
+        self.try_set_pane_scale_range_for(pane, &ValueScaleId::Right, min, max)
+    }
+
+    pub(crate) fn try_set_pane_scale_range_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        min: f64,
+        max: f64,
+    ) -> Result<(), ChartError> {
+        PaneAxis::validate_scale_id(scale)?;
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        axis.scale.try_set_range(min, max)?;
-        axis.auto_scale = false;
+        if scale.is_right() {
+            axis.scale.try_set_range(min, max)?;
+            axis.auto_scale = false;
+            self.axis_width_sig = None;
+        } else {
+            let Some(sec) = axis.secondary_scale_mut(scale) else {
+                return Err(ChartError::ValueScaleNotFound {
+                    pane: pane.clone(),
+                    scale: scale.clone(),
+                });
+            };
+            sec.scale.try_set_range(min, max)?;
+            sec.auto_scale = false;
+            if scale.is_left() {
+                self.left_axis_width_sig = None;
+            }
+        }
         Ok(())
     }
 
@@ -290,18 +361,40 @@ impl ChartRuntime {
         pane: &PaneId,
         padding_fraction: Option<f64>,
     ) -> Result<(), ChartError> {
+        self.try_set_pane_scale_padding_for(pane, &ValueScaleId::Right, padding_fraction)
+    }
+
+    pub(crate) fn try_set_pane_scale_padding_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        padding_fraction: Option<f64>,
+    ) -> Result<(), ChartError> {
+        PaneAxis::validate_scale_id(scale)?;
         if let Some(padding) = padding_fraction {
             validate_padding(padding)?;
         }
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        self.panes[slot].padding_fraction = padding_fraction;
-        if self.panes[slot].auto_scale {
+        let auto_scale = if scale.is_right() {
+            self.panes[slot].padding_fraction = padding_fraction;
+            self.panes[slot].auto_scale
+        } else {
+            let Some(sec) = self.panes[slot].secondary_scale_mut(scale) else {
+                return Err(ChartError::ValueScaleNotFound {
+                    pane: pane.clone(),
+                    scale: scale.clone(),
+                });
+            };
+            sec.padding_fraction = padding_fraction;
+            sec.auto_scale
+        };
+        if auto_scale {
             let range = self.autoscale_bar_range();
             if !range.is_empty() {
-                let padding = self.pane_padding(slot);
-                let _ = self.fit_pane_slot(slot, padding);
+                let padding = self.pane_scale_padding(slot, scale);
+                let _ = self.fit_pane_scale(slot, scale, padding);
             }
         }
         Ok(())
@@ -322,12 +415,12 @@ impl ChartRuntime {
         Ok(())
     }
 
-    fn first_visible_positive_value(&self, slot: usize) -> Option<f64> {
+    fn first_visible_positive_value(&self, slot: usize, scale: &ValueScaleId) -> Option<f64> {
         let range = self.current_view_range();
         if range.is_empty() {
             return None;
         }
-        if slot == self.main_pane_slot {
+        if slot == self.main_pane_slot && scale.is_right() {
             if let Some(series) = self.model.main_series() {
                 let values = series.values();
                 let mut found = None;
@@ -355,7 +448,7 @@ impl ChartRuntime {
             }
         } else {
             for entry in &self.external_series {
-                if !entry.visible || entry.pane_slot != slot {
+                if !entry.visible || entry.pane_slot != slot || entry.value_scale != *scale {
                     continue;
                 }
                 let values = entry.series.values();
@@ -386,74 +479,145 @@ impl ChartRuntime {
         pane: &PaneId,
         mode: ValueScaleMode,
     ) -> Result<(), ChartError> {
+        self.try_set_pane_scale_mode_for(pane, &ValueScaleId::Right, mode)
+    }
+
+    pub(crate) fn try_set_pane_scale_mode_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        mode: ValueScaleMode,
+    ) -> Result<(), ChartError> {
+        PaneAxis::validate_scale_id(scale)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        let prev_mode = self.panes[slot].scale.mode();
-        let prev_min = self.panes[slot].scale.min();
-        let prev_max = self.panes[slot].scale.max();
-        let prev_base = self.panes[slot].scale.base();
-        let prev_base_explicit = self.panes[slot].base_explicit;
-        let auto_scale = self.panes[slot].auto_scale;
-        let padding = self.pane_padding(slot);
-
+        let (
+            prev_mode,
+            prev_min,
+            prev_max,
+            prev_base,
+            prev_base_explicit,
+            auto_scale,
+            all_nn,
+            has_hist,
+        ) = if scale.is_right() {
+            let axis = &self.panes[slot];
+            (
+                axis.scale.mode(),
+                axis.scale.min(),
+                axis.scale.max(),
+                axis.scale.base(),
+                axis.base_explicit,
+                axis.auto_scale,
+                axis.all_non_negative,
+                axis.has_histogram,
+            )
+        } else {
+            let Some(sec) = self.panes[slot].secondary_scale(scale) else {
+                return Err(ChartError::ValueScaleNotFound {
+                    pane: pane.clone(),
+                    scale: scale.clone(),
+                });
+            };
+            (
+                sec.scale.mode(),
+                sec.scale.min(),
+                sec.scale.max(),
+                sec.scale.base(),
+                sec.base_explicit,
+                sec.auto_scale,
+                sec.all_non_negative,
+                sec.has_histogram,
+            )
+        };
+        let padding = self.pane_scale_padding(slot, scale);
         let rollback = |axis: &mut PaneAxis| {
-            let _ = axis.scale.try_set_mode(prev_mode);
-            let _ = axis.scale.try_set_base(prev_base);
-            let _ = axis.scale.try_set_range(prev_min, prev_max);
-            axis.base_explicit = prev_base_explicit;
+            let (s, be) = if scale.is_right() {
+                (&mut axis.scale, &mut axis.base_explicit)
+            } else if let Some(sec) = axis.secondary_scale_mut(scale) {
+                (&mut sec.scale, &mut sec.base_explicit)
+            } else {
+                return;
+            };
+            let _ = s.try_set_mode(prev_mode);
+            let _ = s.try_set_base(prev_base);
+            let _ = s.try_set_range(prev_min, prev_max);
+            *be = prev_base_explicit;
         };
 
         if mode == ValueScaleMode::Logarithmic {
-            if self.panes[slot].all_non_negative && self.panes[slot].has_histogram {
+            if all_nn && has_hist {
                 return Err(ChartError::UnsupportedPaneScaleMode { mode });
             }
             let will_refit = auto_scale
                 && self.model.view_len() > 0
-                && (slot == self.main_pane_slot || {
+                && ((slot == self.main_pane_slot && scale.is_right()) || {
                     let range = self.current_view_range();
-                    !range.is_empty() && self.collect_pane_bounds(slot, &range).0.is_finite()
+                    !range.is_empty()
+                        && self.collect_scale_bounds(slot, scale, &range).0.is_finite()
                 });
             if will_refit {
                 if prev_min <= 0.0
-                    && let Err(err) = self.panes[slot].scale.try_set_range(1.0, 2.0)
+                    && let Err(err) = self
+                        .pane_scale_mut(slot, scale)
+                        .expect("scale exists")
+                        .try_set_range(1.0, 2.0)
                 {
                     rollback(&mut self.panes[slot]);
                     return Err(err.into());
                 }
-                if let Err(err) = self.panes[slot].scale.try_set_mode(mode) {
+                if let Err(err) = self
+                    .pane_scale_mut(slot, scale)
+                    .expect("scale exists")
+                    .try_set_mode(mode)
+                {
                     rollback(&mut self.panes[slot]);
                     return Err(err.into());
                 }
-                if let Err(err) = self.fit_pane_slot(slot, padding) {
+                if let Err(err) = self.fit_pane_scale(slot, scale, padding) {
                     rollback(&mut self.panes[slot]);
                     return Err(err);
                 }
             } else {
-                self.panes[slot].scale.try_set_mode(mode)?;
+                self.pane_scale_mut(slot, scale)
+                    .expect("scale exists")
+                    .try_set_mode(mode)?;
             }
         } else {
             if matches!(
                 mode,
                 ValueScaleMode::Percentage | ValueScaleMode::IndexedTo100
             ) && !prev_base_explicit
-                && let Some(auto_base) = self.first_visible_positive_value(slot)
-                && let Err(err) = self.panes[slot].scale.try_set_base(auto_base)
+                && let Some(auto_base) = self.first_visible_positive_value(slot, scale)
+                && let Err(err) = self
+                    .pane_scale_mut(slot, scale)
+                    .expect("scale exists")
+                    .try_set_base(auto_base)
             {
                 rollback(&mut self.panes[slot]);
                 return Err(err.into());
             }
-            if let Err(err) = self.panes[slot].scale.try_set_mode(mode) {
+            if let Err(err) = self
+                .pane_scale_mut(slot, scale)
+                .expect("scale exists")
+                .try_set_mode(mode)
+            {
                 rollback(&mut self.panes[slot]);
                 return Err(err.into());
             }
             if auto_scale
                 && self.model.view_len() > 0
-                && let Err(err) = self.fit_pane_slot(slot, padding)
+                && let Err(err) = self.fit_pane_scale(slot, scale, padding)
             {
                 rollback(&mut self.panes[slot]);
                 return Err(err);
             }
+        }
+        if scale.is_right() {
+            self.axis_width_sig = None;
+        } else if scale.is_left() {
+            self.left_axis_width_sig = None;
         }
         Ok(())
     }
@@ -462,19 +626,49 @@ impl ChartRuntime {
         let mut changed = false;
         for slot in 0..self.panes.len() {
             let mode = self.panes[slot].scale.mode();
-            if !matches!(
+            if matches!(
                 mode,
                 ValueScaleMode::Percentage | ValueScaleMode::IndexedTo100
-            ) || self.panes[slot].base_explicit
+            ) && !self.panes[slot].base_explicit
+                && let Some(auto_base) =
+                    self.first_visible_positive_value(slot, &ValueScaleId::Right)
             {
-                continue;
-            }
-            if let Some(auto_base) = self.first_visible_positive_value(slot) {
                 let prev = self.panes[slot].scale.base();
                 if (auto_base - prev).abs() > 1e-12
                     && self.panes[slot].scale.try_set_base(auto_base).is_ok()
                 {
                     self.axis_width_sig = None;
+                    changed = true;
+                }
+            }
+            let extra_count = self.panes[slot].extra_scales.len();
+            for sec_idx in 0..extra_count {
+                let (sec_id, sec_mode, sec_explicit, prev) = {
+                    let sec = &self.panes[slot].extra_scales[sec_idx];
+                    (
+                        sec.id.clone(),
+                        sec.scale.mode(),
+                        sec.base_explicit,
+                        sec.scale.base(),
+                    )
+                };
+                if !matches!(
+                    sec_mode,
+                    ValueScaleMode::Percentage | ValueScaleMode::IndexedTo100
+                ) || sec_explicit
+                {
+                    continue;
+                }
+                if let Some(auto_base) = self.first_visible_positive_value(slot, &sec_id)
+                    && (auto_base - prev).abs() > 1e-12
+                    && self.panes[slot].extra_scales[sec_idx]
+                        .scale
+                        .try_set_base(auto_base)
+                        .is_ok()
+                {
+                    if sec_id.is_left() {
+                        self.left_axis_width_sig = None;
+                    }
                     changed = true;
                 }
             }
@@ -499,14 +693,39 @@ impl ChartRuntime {
         pane: &PaneId,
         inverted: bool,
     ) -> Result<bool, ChartError> {
+        self.try_set_pane_scale_inverted_for(pane, &ValueScaleId::Right, inverted)
+    }
+
+    pub(crate) fn try_set_pane_scale_inverted_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        inverted: bool,
+    ) -> Result<bool, ChartError> {
+        PaneAxis::validate_scale_id(scale)?;
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        if axis.scale.is_inverted() == inverted {
+        let target = if scale.is_right() {
+            &mut axis.scale
+        } else {
+            let Some(sec) = axis.secondary_scale_mut(scale) else {
+                return Err(ChartError::ValueScaleNotFound {
+                    pane: pane.clone(),
+                    scale: scale.clone(),
+                });
+            };
+            &mut sec.scale
+        };
+        if target.is_inverted() == inverted {
             return Ok(false);
         }
-        axis.scale.set_inverted(inverted);
-        self.axis_width_sig = None;
+        target.set_inverted(inverted);
+        if scale.is_right() {
+            self.axis_width_sig = None;
+        } else if scale.is_left() {
+            self.left_axis_width_sig = None;
+        }
         let _ = self.refit_auto_panes();
         Ok(true)
     }
@@ -530,7 +749,8 @@ impl ChartRuntime {
                 if matches!(
                     mode,
                     ValueScaleMode::Percentage | ValueScaleMode::IndexedTo100
-                ) && let Some(auto_base) = self.first_visible_positive_value(slot)
+                ) && let Some(auto_base) =
+                    self.first_visible_positive_value(slot, &ValueScaleId::Right)
                 {
                     let _ = self.panes[slot].scale.try_set_base(auto_base);
                 }
@@ -559,15 +779,38 @@ impl ChartRuntime {
         pane: &PaneId,
         format: Option<ValueFormat>,
     ) -> Result<(), ChartError> {
+        self.try_set_pane_value_format_for(pane, &ValueScaleId::Right, format)
+    }
+
+    pub(crate) fn try_set_pane_value_format_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        format: Option<ValueFormat>,
+    ) -> Result<(), ChartError> {
         Self::validate_pane(pane)?;
+        PaneAxis::validate_scale_id(scale)?;
         if let Some(ref fmt) = format {
             fmt.validate()?;
         }
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        axis.value_format = format;
-        self.axis_width_sig = None;
+        if scale.is_right() {
+            axis.value_format = format;
+            self.axis_width_sig = None;
+        } else {
+            let Some(sec) = axis.secondary_scale_mut(scale) else {
+                return Err(ChartError::ValueScaleNotFound {
+                    pane: pane.clone(),
+                    scale: scale.clone(),
+                });
+            };
+            sec.value_format = format;
+            if scale.is_left() {
+                self.left_axis_width_sig = None;
+            }
+        }
         Ok(())
     }
 }

@@ -33,6 +33,7 @@ pub struct ChartFrame<'a> {
     pub(super) primitives: &'a [PrimitiveFrame<'a>],
     pub(super) enable_conflation: bool,
     pub(super) value_axis_width: Option<f64>,
+    pub(super) left_value_axis_width: Option<f64>,
     pub(super) crosshair_mode: CrosshairMode,
 }
 
@@ -58,6 +59,7 @@ impl<'a> ChartFrame<'a> {
             primitives: &[],
             enable_conflation: true,
             value_axis_width: None,
+            left_value_axis_width: None,
             crosshair_mode: CrosshairMode::Normal,
         }
     }
@@ -162,6 +164,14 @@ impl<'a> ChartFrame<'a> {
     #[must_use]
     pub(crate) fn with_value_axis_width(mut self, width: f64) -> Self {
         self.value_axis_width = Some(width);
+        self
+    }
+
+    /// Sets a pre-measured left value-axis width to avoid re-measuring inside
+    /// `paint`.
+    #[must_use]
+    pub(crate) fn with_left_value_axis_width(mut self, width: f64) -> Self {
+        self.left_value_axis_width = Some(width);
         self
     }
 }

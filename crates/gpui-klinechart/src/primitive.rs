@@ -20,7 +20,8 @@ use gpui_klinechart_core::{
     ChartModel, TimeProjection, ValueConstraint, ValueProjection, ValueScaleMode, ValueSeries,
 };
 
-use crate::pane::{PaneId, SeriesId};
+use crate::layout::pane_effective_height;
+use crate::pane::{PaneId, SecondaryScaleAxis, SeriesId, ValueScaleId};
 use crate::style::{
     ChartStyle, Color, MainSeriesStyle, SeriesStyle, ValueFormat, format_pane_label,
     format_time_label,
@@ -366,6 +367,8 @@ pub struct SeriesFrame<'a> {
     pub title: Option<&'a str>,
     /// Target pane ([`PaneId::Main`] or [`PaneId::Named`]).
     pub pane: &'a PaneId,
+    /// Target vertical scale within `pane` (defaults to [`ValueScaleId::Right`]).
+    pub value_scale: &'a ValueScaleId,
     /// Value constraint for vertical scaling/clipping.
     pub constraint: ValueConstraint,
     /// Scalar point values indexed by the series's own timeline.
@@ -396,6 +399,7 @@ impl<'a> SeriesFrame<'a> {
             id: None,
             title: None,
             pane,
+            value_scale: &ValueScaleId::Right,
             constraint: series.constraint(),
             values: series.values(),
             index_map,
@@ -423,6 +427,13 @@ impl<'a> SeriesFrame<'a> {
     #[must_use]
     pub const fn with_title(mut self, title: &'a str) -> Self {
         self.title = Some(title);
+        self
+    }
+
+    /// Targets a specific vertical value scale within [`Self::pane`].
+    #[must_use]
+    pub const fn with_value_scale(mut self, scale: &'a ValueScaleId) -> Self {
+        self.value_scale = scale;
         self
     }
 
@@ -705,6 +716,10 @@ pub struct PrimitivePaintContext<'a> {
     stack_bounds: Bounds<Pixels>,
     pane_bounds: &'a [Bounds<Pixels>],
     value_axis_bounds: Bounds<Pixels>,
+    left_value_axis_bounds: Option<Bounds<Pixels>>,
+    extra_scales: &'a [SecondaryScaleAxis],
+    pane_rect_top: f64,
+    pane_rect_height: f64,
     time_axis_bounds: Bounds<Pixels>,
     visible_range: (usize, usize),
     scale_factor: f64,
@@ -732,6 +747,10 @@ pub(crate) struct PrimitiveContextSpec<'a> {
     pub(crate) stack_bounds: Bounds<Pixels>,
     pub(crate) pane_bounds: &'a [Bounds<Pixels>],
     pub(crate) value_axis_bounds: Bounds<Pixels>,
+    pub(crate) left_value_axis_bounds: Option<Bounds<Pixels>>,
+    pub(crate) extra_scales: &'a [SecondaryScaleAxis],
+    pub(crate) pane_rect_top: f64,
+    pub(crate) pane_rect_height: f64,
     pub(crate) time_axis_bounds: Bounds<Pixels>,
     pub(crate) visible_range: Range<usize>,
     pub(crate) scale_factor: f64,
@@ -761,6 +780,10 @@ impl<'a> PrimitivePaintContext<'a> {
             stack_bounds: spec.stack_bounds,
             pane_bounds: spec.pane_bounds,
             value_axis_bounds: spec.value_axis_bounds,
+            left_value_axis_bounds: spec.left_value_axis_bounds,
+            extra_scales: spec.extra_scales,
+            pane_rect_top: spec.pane_rect_top,
+            pane_rect_height: spec.pane_rect_height,
             time_axis_bounds: spec.time_axis_bounds,
             visible_range: (spec.visible_range.start, spec.visible_range.end),
             scale_factor: spec.scale_factor,
@@ -887,6 +910,13 @@ impl<'a> PrimitivePaintContext<'a> {
         self.value_axis_bounds
     }
 
+    /// Window bounds of the target pane's optional left value axis (or full
+    /// left axis strip when `FullStack`), or `None` when inactive.
+    #[must_use]
+    pub fn left_value_axis_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.left_value_axis_bounds
+    }
+
     /// Window bounds of the bottom time axis.
     #[must_use]
     pub fn time_axis_bounds(&self) -> Bounds<Pixels> {
@@ -969,6 +999,36 @@ impl<'a> PrimitivePaintContext<'a> {
     #[must_use]
     pub fn y_to_value(&self, y: f64) -> Option<f64> {
         self.value_projection.y_to_value(y)
+    }
+
+    fn projection_for_scale(&self, scale: &ValueScaleId) -> Option<ValueProjection> {
+        if scale.is_right() {
+            return Some(*self.value_projection);
+        }
+        let sec = self.extra_scales.iter().find(|sec| sec.id == *scale)?;
+        let (proj_h, _) = pane_effective_height(
+            self.pane_rect_height,
+            sec.all_non_negative,
+            sec.scale.is_inverted(),
+            sec.scale.mode(),
+            sec.scale.min(),
+            self.style.label_font_size,
+        );
+        sec.scale.projection(self.pane_rect_top, proj_h)
+    }
+
+    /// Projects a value onto vertical window space using `scale` on THIS pane
+    /// (falling back to `None` when `scale` is not registered).
+    #[must_use]
+    pub fn value_to_y_on(&self, scale: &ValueScaleId, value: f64) -> Option<f64> {
+        self.projection_for_scale(scale)?.value_to_y(value)
+    }
+
+    /// Converts a vertical window coordinate to a raw value in `scale` on THIS
+    /// pane (falling back to `None` when `scale` is not registered).
+    #[must_use]
+    pub fn y_to_value_on(&self, scale: &ValueScaleId, y: f64) -> Option<f64> {
+        self.projection_for_scale(scale)?.y_to_value(y)
     }
 
     /// Formats a value using THIS pane's active [`ValueFormat`] and
@@ -1686,5 +1746,28 @@ mod tests {
 
         assert_eq!(super::add_f64_offset_i64(i64::MIN, -1e100), i64::MIN);
         assert_eq!(super::add_f64_offset_i64(i64::MAX, 1e100), i64::MAX);
+    }
+
+    #[test]
+    fn series_frame_remains_copy_and_defaults_to_right_scale() {
+        use super::SeriesFrame;
+        use crate::pane::{PaneId, ValueScaleId};
+        use crate::style::{LineStyle, SeriesStyle};
+        use gpui_klinechart_core::ValueSeries;
+
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<SeriesFrame<'_>>();
+
+        let mut series = ValueSeries::new();
+        series.try_replace_all(&[(0, Some(1.0))]).unwrap();
+        let pane = PaneId::Main;
+        let idx = [Some(0)];
+        let colors = [None];
+        let style = SeriesStyle::Line(LineStyle::default());
+        let frame = SeriesFrame::from_aligned(&pane, &series, &idx, style, &colors);
+        let copied = frame;
+        assert_eq!(copied.value_scale, &ValueScaleId::Right);
+        let left_frame = frame.with_value_scale(&ValueScaleId::Left);
+        assert_eq!(left_frame.value_scale, &ValueScaleId::Left);
     }
 }

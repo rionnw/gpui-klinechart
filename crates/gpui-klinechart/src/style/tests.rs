@@ -1020,4 +1020,251 @@ fn serde_round_trips_style_options_and_skips_formatters() {
         serde_json::from_str::<super::BarColorOverride>(&bar_ov_json).unwrap(),
         bar_ov
     );
+
+    // ValueScaleId round-trip and blank Overlay rejection.
+    use crate::ValueScaleId;
+    for scale in [
+        ValueScaleId::Right,
+        ValueScaleId::Left,
+        ValueScaleId::overlay("vol-ovr"),
+    ] {
+        let json = serde_json::to_string(&scale).unwrap();
+        assert_eq!(serde_json::from_str::<ValueScaleId>(&json).unwrap(), scale);
+    }
+    assert!(serde_json::from_str::<ValueScaleId>(r#"{"Overlay":""}"#).is_err());
+    assert!(serde_json::from_str::<ValueScaleId>(r#"{"Overlay":"   "}"#).is_err());
+
+    // All 5 new double-option fields on ChartStyleOverrides preserve None / Some(None) / Some(Some(c)).
+    let sep = Color::from_rgb_hex(0x111213);
+    let flat = Color::from_rgb_hex(0x212223);
+    let xbg = Color::from_rgb_hex(0x313233);
+    let xfg = Color::from_rgb_hex(0x414243);
+    let lpl = Color::from_rgb_hex(0x515253);
+    let new_tri = ChartStyleOverrides {
+        pane_separator_color: None,
+        flat_candle: Some(None),
+        crosshair_label_background: Some(Some(xbg)),
+        crosshair_label_text: Some(None),
+        last_price_line_color: Some(Some(lpl)),
+        grid_line_pattern: Some(LinePattern::Dashed {
+            dash: 2.0,
+            gap: 4.0,
+        }),
+        pane_separator_thickness: Some(2.5),
+        crosshair_width: Some(1.5),
+        crosshair_label_corner_radius: Some(4.0),
+        last_price_line_width: Some(2.0),
+        last_price_line_pattern: Some(LinePattern::Dashed {
+            dash: 6.0,
+            gap: 3.0,
+        }),
+        ..Default::default()
+    };
+    let new_tri_json = serde_json::to_string(&new_tri).unwrap();
+    assert!(!new_tri_json.contains("\"pane_separator_color\""));
+    assert!(new_tri_json.contains("\"flat_candle\":null"));
+    assert!(new_tri_json.contains("\"crosshair_label_text\":null"));
+    let new_tri_decoded: ChartStyleOverrides = serde_json::from_str(&new_tri_json).unwrap();
+    assert_eq!(new_tri_decoded, new_tri);
+
+    let full_style = ChartStyle::dark()
+        .try_with_overrides(
+            &ChartStyleOverrides::default()
+                .with_pane_separator_color(Some(sep))
+                .with_flat_candle(Some(flat))
+                .with_crosshair_label_background(Some(xbg))
+                .with_crosshair_label_text(Some(xfg))
+                .with_last_price_line_color(Some(lpl))
+                .with_grid_line_pattern(LinePattern::Dashed {
+                    dash: 3.0,
+                    gap: 3.0,
+                })
+                .with_pane_separator_thickness(2.0)
+                .with_crosshair_width(1.75)
+                .with_crosshair_label_corner_radius(3.0)
+                .with_last_price_line_width(2.0)
+                .with_last_price_line_pattern(LinePattern::Dashed {
+                    dash: 5.0,
+                    gap: 2.0,
+                }),
+        )
+        .unwrap();
+    let full_json = serde_json::to_string(&full_style).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChartStyle>(&full_json).unwrap(),
+        full_style
+    );
+
+    // ChartOptions keyboard navigation defaults and round-trip.
+    let kb_opts = ChartOptions::default()
+        .with_enable_keyboard_navigation(false)
+        .with_keyboard_pan_bars(10.0)
+        .with_keyboard_zoom_factor(1.5);
+    let kb_json = serde_json::to_string(&kb_opts).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChartOptions>(&kb_json).unwrap(),
+        kb_opts
+    );
+}
+
+#[test]
+fn new_style_fields_and_keyboard_options_validate_and_clear() {
+    use crate::{ChartError, ChartOptions};
+
+    let dark = ChartStyle::dark();
+    assert_eq!(dark.grid_line_pattern, LinePattern::Solid);
+    assert_eq!(dark.pane_separator_color, None);
+    assert_eq!(dark.pane_separator_thickness, 3.0);
+    assert_eq!(dark.flat_candle, None);
+    assert_eq!(dark.crosshair_width, 1.0);
+    assert_eq!(dark.crosshair_label_background, None);
+    assert_eq!(dark.crosshair_label_text, None);
+    assert_eq!(dark.crosshair_label_corner_radius, 0.0);
+    assert_eq!(dark.last_price_line_color, None);
+    assert_eq!(dark.last_price_line_width, 1.0);
+    assert_eq!(dark.last_price_line_pattern, LinePattern::Solid);
+
+    let c1 = Color::from_rgb_hex(0x112233);
+    let c2 = Color::from_rgb_hex(0x445566);
+    let c3 = Color::from_rgb_hex(0x778899);
+    let c4 = Color::from_rgb_hex(0xaabbcc);
+    let c5 = Color::from_rgb_hex(0xddeeff);
+    let ov = ChartStyleOverrides::default()
+        .with_grid_line_pattern(LinePattern::Dashed {
+            dash: 2.0,
+            gap: 4.0,
+        })
+        .with_pane_separator_color(Some(c1))
+        .with_pane_separator_thickness(2.0)
+        .with_flat_candle(Some(c2))
+        .with_crosshair_width(1.5)
+        .with_crosshair_label_background(Some(c3))
+        .with_crosshair_label_text(Some(c4))
+        .with_crosshair_label_corner_radius(3.5)
+        .with_last_price_line_color(Some(c5))
+        .with_last_price_line_width(2.0)
+        .with_last_price_line_pattern(LinePattern::Dashed {
+            dash: 6.0,
+            gap: 2.0,
+        });
+    assert!(format!("{ov:?}").contains("pane_separator_color"));
+    assert!(format!("{ov:?}").contains("last_price_line_pattern"));
+    let styled = dark.try_with_overrides(&ov).unwrap();
+    assert_eq!(styled.pane_separator_color, Some(c1));
+    assert_eq!(styled.flat_candle, Some(c2));
+    assert_eq!(styled.crosshair_label_background, Some(c3));
+    assert_eq!(styled.crosshair_label_text, Some(c4));
+    assert_eq!(styled.last_price_line_color, Some(c5));
+    assert_eq!(styled.crosshair_label_corner_radius, 3.5);
+    assert!(format!("{styled:?}").contains("flat_candle"));
+    assert_ne!(styled, dark);
+
+    let cleared = styled
+        .try_with_overrides(
+            &ChartStyleOverrides::default()
+                .with_pane_separator_color(None)
+                .with_flat_candle(None)
+                .with_crosshair_label_background(None)
+                .with_crosshair_label_text(None)
+                .with_last_price_line_color(None),
+        )
+        .unwrap();
+    assert_eq!(cleared.pane_separator_color, None);
+    assert_eq!(cleared.flat_candle, None);
+    assert_eq!(cleared.crosshair_label_background, None);
+    assert_eq!(cleared.crosshair_label_text, None);
+    assert_eq!(cleared.last_price_line_color, None);
+
+    // Validation errors for every new numeric/pattern field.
+    assert_eq!(
+        dark.try_with_overrides(&ChartStyleOverrides::default().with_grid_line_pattern(
+            LinePattern::Dashed {
+                dash: 0.0,
+                gap: 2.0
+            }
+        )),
+        Err(StyleError::InvalidPositiveValue {
+            field: "grid_line_dash",
+            value: 0.0
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(&ChartStyleOverrides::default().with_grid_line_pattern(
+            LinePattern::Dashed {
+                dash: 2.0,
+                gap: -1.0
+            }
+        )),
+        Err(StyleError::InvalidPositiveValue {
+            field: "grid_line_gap",
+            value: -1.0
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(&ChartStyleOverrides::default().with_pane_separator_thickness(0.0)),
+        Err(StyleError::InvalidPositiveValue {
+            field: "pane_separator_thickness",
+            value: 0.0
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(&ChartStyleOverrides::default().with_crosshair_width(-2.0)),
+        Err(StyleError::InvalidPositiveValue {
+            field: "crosshair_width",
+            value: -2.0
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(
+            &ChartStyleOverrides::default().with_crosshair_label_corner_radius(-0.5)
+        ),
+        Err(StyleError::InvalidNonNegativeValue {
+            field: "crosshair_label_corner_radius",
+            value: -0.5
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(&ChartStyleOverrides::default().with_last_price_line_width(0.0)),
+        Err(StyleError::InvalidPositiveValue {
+            field: "last_price_line_width",
+            value: 0.0
+        })
+    );
+    assert_eq!(
+        dark.try_with_overrides(
+            &ChartStyleOverrides::default().with_last_price_line_pattern(LinePattern::Dashed {
+                dash: 3.0,
+                gap: 0.0
+            })
+        ),
+        Err(StyleError::InvalidPositiveValue {
+            field: "last_price_line_gap",
+            value: 0.0
+        })
+    );
+
+    // ChartOptions keyboard navigation validation.
+    let opts = ChartOptions::default();
+    assert!(opts.enable_keyboard_navigation);
+    assert_eq!(opts.keyboard_pan_bars, 5.0);
+    assert_eq!(opts.keyboard_zoom_factor, 1.2);
+    assert!(opts.validate().is_ok());
+    assert_eq!(
+        opts.clone().with_keyboard_pan_bars(0.0).validate(),
+        Err(ChartError::InvalidOption {
+            field: "keyboard_pan_bars",
+            value: 0.0
+        })
+    );
+    assert_eq!(
+        opts.clone().with_keyboard_zoom_factor(1.0).validate(),
+        Err(ChartError::InvalidOption {
+            field: "keyboard_zoom_factor",
+            value: 1.0
+        })
+    );
+    assert!(matches!(
+        opts.with_keyboard_zoom_factor(f64::NAN).validate(),
+        Err(ChartError::InvalidOption { field: "keyboard_zoom_factor", value }) if value.is_nan()
+    ));
 }

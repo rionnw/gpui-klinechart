@@ -13,7 +13,7 @@ use super::area::paint_area_series;
 use super::baseline::paint_baseline_series;
 use super::cache::ResolvedSeriesColors;
 use super::candles::{paint_candles, paint_ohlc_bars};
-use super::context::{RenderContext, ScalarSlice, to_hsla};
+use super::context::{RenderContext, ResolvedPane, ScalarSlice, to_hsla};
 use super::histogram::paint_histogram_series;
 use super::line::paint_line_series;
 use super::overlay::paint_pane_overlays;
@@ -54,7 +54,7 @@ pub(super) fn paint_series(
                         window,
                         pane_slot,
                         pane_bottom,
-                        projection,
+                        resolved,
                         visible.clone(),
                         ctx,
                     );
@@ -214,14 +214,30 @@ fn paint_pane_external_series(
     window: &mut Window,
     pane_slot: usize,
     pane_bottom: f64,
-    projection: &ValueProjection,
+    resolved: &ResolvedPane,
     visible: Range<usize>,
     ctx: &RenderContext<'_>,
 ) {
+    let extra_axes = ctx
+        .pane_axes
+        .get(pane_slot)
+        .map_or(&[][..], |axis| axis.extra_scales.as_slice());
     ctx.external_series.for_each_in_pane(
         pane_slot,
         ctx.pane_axes,
-        |series_index, domain, values, style, point_colors| {
+        |series_index, value_scale, domain, values, style, point_colors| {
+            let projection = if value_scale.is_right() {
+                resolved.projection.as_ref()
+            } else {
+                extra_axes
+                    .iter()
+                    .position(|sec| sec.id == *value_scale)
+                    .and_then(|idx| ctx.extra_scales.get(resolved.extra_scale_start + idx))
+                    .and_then(|extra| extra.projection.as_ref())
+            };
+            let Some(projection) = projection else {
+                return;
+            };
             let cached_colors = ctx
                 .series_colors
                 .and_then(|colors| colors.get(series_index))

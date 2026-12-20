@@ -6,10 +6,10 @@ use std::rc::Rc;
 use gpui_kit::{
     Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, InteractiveElement, IntoElement,
     KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas,
-    div,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    Window, canvas, div,
 };
-use gpui_klinechart_core::{Bar, BarStore, LastUpdate, ValueScaleMode, ValueSeries};
+use gpui_klinechart_core::{Bar, BarStore, LastUpdate, ValueScale, ValueScaleMode, ValueSeries};
 
 use crate::callbacks::{
     ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction, PointerCallback,
@@ -18,7 +18,7 @@ use crate::callbacks::{
 use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
 use crate::options::{ChartOptions, CrosshairMode};
-use crate::pane::{PaneId, SeriesId};
+use crate::pane::{PaneId, SeriesId, ValueScaleId};
 use crate::primitive::{Primitive, PrimitiveId, TextShapeCache};
 use crate::render::{RenderCache, paint_runtime};
 use crate::runtime::ChartRuntime;
@@ -751,6 +751,25 @@ impl KLineChart {
         self.state.borrow().y_to_value(pane, window_y)
     }
 
+    /// Projects a raw value onto vertical window coordinates in `scale` on
+    /// `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn value_to_y_for(&self, pane: &PaneId, scale: &ValueScaleId, value: f64) -> Option<f64> {
+        self.state.borrow().value_to_y_for(pane, scale, value)
+    }
+
+    /// Converts a window-space vertical coordinate into a raw value in `scale`
+    /// on `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn y_to_value_for(
+        &self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        window_y: f64,
+    ) -> Option<f64> {
+        self.state.borrow().y_to_value_for(pane, scale, window_y)
+    }
+
     /// Returns the pane occupying window vertical coordinate `window_y`.
     #[must_use]
     pub fn pane_at_y(&self, window_y: f64) -> Option<PaneId> {
@@ -789,6 +808,110 @@ impl KLineChart {
     #[must_use]
     pub fn pane_scale_mode(&self, pane: &PaneId) -> Option<ValueScaleMode> {
         self.state.borrow().pane_scale_mode(pane)
+    }
+
+    /// Returns a snapshot clone of the [`ValueScale`] registered under `scale`
+    /// on `pane`, or `None` when the pane or scale is unregistered.
+    #[must_use]
+    pub fn pane_scale_for(&self, pane: &PaneId, scale: &ValueScaleId) -> Option<ValueScale> {
+        self.state.borrow().pane_scale_for(pane, scale).cloned()
+    }
+
+    /// Switches the vertical scale mode of `scale` on `pane` while preserving
+    /// raw bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`],
+    /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
+    pub fn try_set_pane_scale_mode_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        mode: ValueScaleMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_mode_for(pane, scale, mode)
+        })
+    }
+
+    /// Inverts or restores `scale` on `pane` and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_scale_inverted_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        inverted: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_inverted_for(pane, scale, inverted)
+        })
+    }
+
+    /// Sets or clears the explicit [`ValueFormat`] for `scale` on `pane` and
+    /// repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`], or
+    /// [`ChartError::Style`].
+    pub fn try_set_pane_value_format_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        format: Option<ValueFormat>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_value_format_for(pane, scale, format)
+        })
+    }
+
+    /// Sets or clears the vertical auto-scale padding fraction for `scale` on
+    /// `pane`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::Model`],
+    /// [`ChartError::PaneNotFound`], or [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_scale_padding_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        padding: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_padding_for(pane, scale, padding)
+        })
+    }
+
+    /// Sets an explicit vertical range on `scale` of `pane` and disables
+    /// auto-scaling for that scale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`].
+    pub fn try_set_pane_scale_range_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        min: f64,
+        max: f64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_range_for(pane, scale, min, max)
+        })
     }
 
     /// Switches the vertical scale mode of `pane` while preserving raw bounds.
@@ -1089,6 +1212,13 @@ impl KLineChart {
         self.state.borrow().series_pane(id)
     }
 
+    /// Returns the vertical value scale bound to external series `id`, or
+    /// `None` when absent.
+    #[must_use]
+    pub fn series_scale(&self, series_id: SeriesId) -> Option<ValueScaleId> {
+        self.state.borrow().series_scale(series_id).cloned()
+    }
+
     /// Returns the resolved [`SeriesStyle`] of external series `id`, or `None`
     /// when absent.
     #[must_use]
@@ -1130,6 +1260,27 @@ impl KLineChart {
         let appearance = appearance.into();
         self.mutate_result(cx, |runtime| {
             runtime.try_add_series(series, pane, appearance)
+        })
+    }
+
+    /// Mounts an external timestamped [`ValueSeries`] onto `pane` bound to an
+    /// explicit vertical `scale` (`Right`, `Left`, or `Overlay`) and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// or [`ChartError::Style`].
+    pub fn try_add_series_on_scale(
+        &mut self,
+        pane: PaneId,
+        scale: ValueScaleId,
+        series: ValueSeries,
+        appearance: impl Into<SeriesAppearance>,
+        cx: &mut Context<Self>,
+    ) -> Result<SeriesId, ChartError> {
+        let appearance = appearance.into();
+        self.mutate_result(cx, |runtime| {
+            runtime.try_add_series_on_scale(pane, scale, series, appearance)
         })
     }
 
@@ -1286,6 +1437,22 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_set_series_pane(id, pane))
+    }
+
+    /// Rebinds a mounted external series to a different vertical `scale` within
+    /// its current pane, synchronizes secondary scales, refits auto axes, and
+    /// repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`] or [`ChartError::SeriesNotFound`].
+    pub fn try_set_series_scale(
+        &mut self,
+        series_id: SeriesId,
+        scale: ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_set_series_scale(series_id, scale))
     }
 
     /// Shows or hides external series `id` on canvas, legends, magnet snapping,
@@ -1562,9 +1729,11 @@ impl KLineChart {
     /// focus and receives a [`gpui_kit::KeyDownEvent`].
     ///
     /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. The chart implements no built-in
-    /// keyboard shortcuts; returning `true` stops propagation, refreshes
-    /// auto-scaled panes, and repaints in the same frame.
+    /// previously registered listener. Returning `true` stops propagation,
+    /// refreshes auto-scaled panes, and repaints in the same frame. When unset
+    /// or returning `false`, built-in keyboard navigation runs if
+    /// [`ChartOptions::enable_keyboard_navigation`] is `true` and no
+    /// Ctrl/Cmd/Alt modifier is held.
     pub fn set_on_key_down(&mut self, callback: Option<KeyCallback>) {
         self.on_key_down = callback;
     }
@@ -1594,12 +1763,24 @@ impl KLineChart {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(callback) = self.on_key_down.clone() else {
-            return;
-        };
-        if callback(event) {
+        if let Some(callback) = self.on_key_down.clone()
+            && callback(event)
+        {
             cx.stop_propagation();
             let _ = self.state.borrow_mut().refit_auto_panes();
+            self.notify_after_change(cx);
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        let handled = self
+            .state
+            .borrow_mut()
+            .handle_key_navigation(event.keystroke.key.as_str(), modifiers.shift);
+        if handled {
+            cx.stop_propagation();
             self.notify_after_change(cx);
         }
     }
@@ -2098,9 +2279,7 @@ impl KLineChart {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(window.line_height());
-        let dx = f32::from(delta.x) as f64;
-        let dy = f32::from(delta.y) as f64;
+        let (dx, dy) = scroll_delta_pixels(event.delta, window.line_height());
         let mut force_notify = self
             .state
             .borrow_mut()
@@ -2140,6 +2319,37 @@ impl KLineChart {
         };
         if changed || force_notify {
             self.notify_after_change(cx);
+        }
+    }
+}
+
+/// Normalizes `ScrollDelta` into logical pixels, calibrating discrete wheel
+/// notches (`ScrollDelta::Lines` on Windows/Linux) so high line heights do not
+/// overshoot zoom while leaving trackpad pixel deltas untouched.
+fn scroll_delta_pixels(delta: ScrollDelta, line_height: Pixels) -> (f64, f64) {
+    match delta {
+        ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) as f64, f32::from(pixels.y) as f64),
+        ScrollDelta::Lines(lines) => {
+            let raw_line_h = f32::from(line_height) as f64;
+            let line_px = if raw_line_h.is_finite() {
+                raw_line_h.clamp(16.0, 20.0)
+            } else {
+                18.0
+            };
+            let dx = lines.x as f64 * line_px;
+            let dy = lines.y as f64 * line_px;
+            (
+                if dx.is_finite() {
+                    dx.clamp(-120.0, 120.0)
+                } else {
+                    0.0
+                },
+                if dy.is_finite() {
+                    dy.clamp(-120.0, 120.0)
+                } else {
+                    0.0
+                },
+            )
         }
     }
 }
@@ -2207,6 +2417,27 @@ impl Render for KLineChart {
                         state.set_bounds(bounds);
                         if sf_changed && state.options.enable_conflation {
                             let _ = state.refit_auto_panes();
+                        }
+                        if state.has_left_value_axis() && state.pointer.drag.is_none() {
+                            let sig = state.left_axis_width_signature();
+                            if sig != state.left_axis_width_sig {
+                                let had_prev = state.left_axis_width_sig.is_some();
+                                let measured = crate::render::measure_runtime_left_value_axis_width(
+                                    &state,
+                                    &text_cache_prepaint,
+                                    window,
+                                );
+                                let target = if had_prev {
+                                    crate::layout::stabilize_value_axis_width(
+                                        state.left_value_axis_width,
+                                        measured,
+                                    )
+                                } else {
+                                    measured
+                                };
+                                state.set_left_value_axis_width(target);
+                                state.left_axis_width_sig = state.left_axis_width_signature();
+                            }
                         }
                         if state.style.show_value_axis && state.pointer.drag.is_none() {
                             let sig = state.axis_width_signature();
