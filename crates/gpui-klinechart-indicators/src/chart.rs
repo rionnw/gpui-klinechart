@@ -158,6 +158,16 @@ impl IndicatorOverlayController {
             .map(|b| b.series_id)
     }
 
+    /// Returns the owning [`IndicatorId`] for a mounted [`SeriesId`], or
+    /// `None` if `series_id` is not managed by this controller.
+    #[must_use]
+    pub fn indicator_id_for_series(&self, series_id: SeriesId) -> Option<IndicatorId> {
+        self.bindings
+            .iter()
+            .find(|b| b.series_id == series_id)
+            .map(|b| b.indicator_id)
+    }
+
     /// Returns whether all mounted plots for `id` are currently visible, or
     /// `None` when `id` is not registered or has no live series on `chart`.
     #[must_use]
@@ -768,7 +778,9 @@ mod tests {
         AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, Window, div, px, size,
     };
-    use gpui_klinechart::{ChartError, ChartStyle, KLineChart, LineStyle, PaneId, SeriesStyle};
+    use gpui_klinechart::{
+        ChartError, ChartStyle, KLineChart, LineStyle, PaneId, SeriesAppearance, SeriesStyle,
+    };
     use gpui_klinechart_core::{Bar, ValueSeries};
 
     use super::{IndicatorChartError, IndicatorOverlayController};
@@ -1478,5 +1490,44 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn indicator_id_for_series_maps_all_boll_plots_and_clears_on_remove(cx: &mut TestAppContext) {
+        let bars = sample_bars(30);
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |chart, cx| {
+            chart.try_set_bars(&bars, 0.05, cx).unwrap();
+            let mut controller = IndicatorOverlayController::new();
+            let boll_id = controller
+                .try_add_indicator(
+                    chart,
+                    Box::new(crate::Boll::new(20, 2.0).unwrap()),
+                    PaneId::Main,
+                    cx,
+                )
+                .unwrap();
+
+            let mut external = ValueSeries::new();
+            let pts: Vec<(i64, Option<f64>)> =
+                bars.iter().map(|b| (b.timestamp, Some(b.close))).collect();
+            external.try_replace_all(&pts).unwrap();
+            let ext_id = chart
+                .try_add_series(external, PaneId::Main, SeriesAppearance::ThemeArea, cx)
+                .unwrap();
+
+            let basis_id = controller.series_id(boll_id, "basis").unwrap();
+            let upper_id = controller.series_id(boll_id, "upper").unwrap();
+            let lower_id = controller.series_id(boll_id, "lower").unwrap();
+            assert_eq!(controller.indicator_id_for_series(basis_id), Some(boll_id));
+            assert_eq!(controller.indicator_id_for_series(upper_id), Some(boll_id));
+            assert_eq!(controller.indicator_id_for_series(lower_id), Some(boll_id));
+            assert_eq!(controller.indicator_id_for_series(ext_id), None);
+
+            controller.try_remove_indicator(chart, boll_id, cx).unwrap();
+            assert_eq!(controller.indicator_id_for_series(basis_id), None);
+            assert_eq!(controller.indicator_id_for_series(upper_id), None);
+            assert_eq!(controller.indicator_id_for_series(lower_id), None);
+        });
     }
 }

@@ -8,7 +8,6 @@
 //! `cargo run -p gpui-klinechart-overlays --example pane_legend`
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,9 +17,7 @@ use gpui_klinechart::{
     ChartStyle, Color, CrosshairMode, KLineChart, LinePattern, LineStyleOverrides,
     MainSeriesAppearance, PaneId, PointerAction, PointerEventKind, SeriesAppearance, SeriesId,
 };
-use gpui_klinechart_indicators::{
-    Boll, Ema, IndicatorId, IndicatorOverlayController, Rsi, Sma, Volume,
-};
+use gpui_klinechart_indicators::{Boll, Ema, IndicatorOverlayController, Rsi, Sma, Volume};
 use gpui_klinechart_overlays::{
     LegendAnchor, LegendHit, LegendLayout, LegendPrimitive, LegendStyle,
 };
@@ -30,7 +27,6 @@ struct PaneLegendView {
     indicators: IndicatorOverlayController,
     legends: Vec<Rc<RefCell<LegendPrimitive>>>,
     pending_hit: Rc<RefCell<Option<LegendHit>>>,
-    series_to_indicator: HashMap<SeriesId, IndicatorId>,
     rsi_midline_id: SeriesId,
     dark: bool,
     stacked: bool,
@@ -71,7 +67,6 @@ impl PaneLegendView {
         let mut indicators = IndicatorOverlayController::new();
         let chart = cx.new(|_| KLineChart::new());
         let mut rsi_midline_id = None;
-        let mut series_to_indicator: HashMap<SeriesId, IndicatorId> = HashMap::new();
         let pending_hit: Rc<RefCell<Option<LegendHit>>> = Rc::new(RefCell::new(None));
 
         chart.update(cx, |chart, cx| {
@@ -79,7 +74,7 @@ impl PaneLegendView {
                 .try_set_bars(&bars, 0.08, cx)
                 .expect("demo bars are valid");
 
-            let sma = indicators
+            indicators
                 .try_add_indicator(
                     chart,
                     Box::new(Sma::new(10).expect("valid sma")),
@@ -87,7 +82,7 @@ impl PaneLegendView {
                     cx,
                 )
                 .expect("add sma");
-            let ema = indicators
+            indicators
                 .try_add_indicator(
                     chart,
                     Box::new(Ema::new(20).expect("valid ema")),
@@ -95,7 +90,7 @@ impl PaneLegendView {
                     cx,
                 )
                 .expect("add ema");
-            let boll = indicators
+            indicators
                 .try_add_indicator(
                     chart,
                     Box::new(Boll::new(20, 2.0).expect("valid boll")),
@@ -103,10 +98,10 @@ impl PaneLegendView {
                     cx,
                 )
                 .expect("add boll");
-            let vol = indicators
+            indicators
                 .try_add_indicator(chart, Box::new(Volume::new()), PaneId::named("volume"), cx)
                 .expect("add volume");
-            let rsi = indicators
+            indicators
                 .try_add_indicator(
                     chart,
                     Box::new(Rsi::new(14).expect("valid rsi")),
@@ -114,19 +109,6 @@ impl PaneLegendView {
                     cx,
                 )
                 .expect("add rsi");
-            for (ind_id, plots) in [
-                (sma, &["sma"][..]),
-                (ema, &["ema"][..]),
-                (boll, &["upper", "middle", "lower"][..]),
-                (vol, &["volume"][..]),
-                (rsi, &["rsi"][..]),
-            ] {
-                for plot in plots {
-                    if let Some(sid) = indicators.series_id(ind_id, plot) {
-                        series_to_indicator.insert(sid, ind_id);
-                    }
-                }
-            }
             chart
                 .try_set_pane_range(&PaneId::named("rsi"), 0.0, 100.0, cx)
                 .expect("fix rsi 0..100");
@@ -207,7 +189,6 @@ impl PaneLegendView {
             indicators,
             legends,
             pending_hit,
-            series_to_indicator,
             rsi_midline_id: rsi_midline_id.expect("midline mounted"),
             dark: true,
             stacked: false,
@@ -235,9 +216,8 @@ impl PaneLegendView {
                 }
             }
             LegendHit::RemoveSeries(id) => {
-                if let Some(ind_id) = self.series_to_indicator.remove(&id) {
+                if let Some(ind_id) = self.indicators.indicator_id_for_series(id) {
                     let _ = self.indicators.try_remove_indicator(chart, ind_id, cx);
-                    self.series_to_indicator.retain(|_, &mut v| v != ind_id);
                 } else {
                     let _ = chart.try_remove_series(id, cx);
                 }
@@ -368,13 +348,16 @@ impl PaneLegendView {
     }
 
     fn toggle_volume_pane(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.volume_top = !self.volume_top;
-        let target_index = if self.volume_top { 0 } else { 1 };
-        self.chart.update(cx, |chart, cx| {
+        let next_top = !self.volume_top;
+        let target_index = if next_top { 0 } else { 1 };
+        let moved = self.chart.update(cx, |chart, cx| {
             chart
                 .try_move_pane(&PaneId::named("volume"), target_index, cx)
-                .expect("move volume pane");
+                .is_ok()
         });
+        if moved {
+            self.volume_top = next_top;
+        }
         cx.notify();
     }
 
