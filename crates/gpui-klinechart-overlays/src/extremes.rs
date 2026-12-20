@@ -14,6 +14,8 @@ use crate::error::{OverlayError, validate_pane, validate_positive, validate_rang
 const MAX_EXTREME_FONT_SIZE: f32 = 64.0;
 const MAX_STEM_LENGTH: f64 = 120.0;
 const DEFAULT_STEM_LENGTH: f64 = 14.0;
+const DEFAULT_STEM_WIDTH: f32 = 1.0;
+const MAX_STEM_WIDTH: f32 = 16.0;
 const STEM_START_GAP: f64 = 2.0;
 const MIN_STEM_RISE: f64 = 7.0;
 const MAX_STEM_RISE: f64 = 14.0;
@@ -33,6 +35,7 @@ pub struct ExtremesPrimitive {
     low_color: Option<Color>,
     font_size: Option<f32>,
     stem_length: f64,
+    stem_width: f32,
 }
 
 impl Default for ExtremesPrimitive {
@@ -54,6 +57,7 @@ impl ExtremesPrimitive {
             low_color: None,
             font_size: None,
             stem_length: DEFAULT_STEM_LENGTH,
+            stem_width: DEFAULT_STEM_WIDTH,
         }
     }
 
@@ -174,6 +178,25 @@ impl ExtremesPrimitive {
             });
         }
         self.stem_length = length;
+        Ok(())
+    }
+
+    /// Returns the stroke width of the slanted leader stem in logical pixels.
+    #[must_use]
+    pub fn stem_width(&self) -> f32 {
+        self.stem_width
+    }
+
+    /// Sets the stroke width of the slanted leader stem in logical pixels (`0.0 < width <= 16.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if `width` is non-positive, non-finite, or
+    /// exceeds `16.0`, leaving state unchanged.
+    pub fn try_set_stem_width(&mut self, width: f32) -> Result<(), OverlayError> {
+        validate_positive("extremes.stem_width", width)?;
+        validate_range("extremes.stem_width", width, 0.0, MAX_STEM_WIDTH)?;
+        self.stem_width = width;
         Ok(())
     }
 }
@@ -327,6 +350,7 @@ fn paint_extreme_marker(
     color: Hsla,
     font_size: f32,
     stem_len: f64,
+    stem_width: f32,
 ) {
     let plot = ctx.plot_bounds();
     let y0 = f32::from(plot.origin.y) as f64;
@@ -363,7 +387,7 @@ fn paint_extreme_marker(
             layout.stem_y0,
             layout.stem_x1,
             layout.stem_y1,
-            ctx.hairline().max(1.25) as f32,
+            stem_width.max(ctx.hairline() as f32),
             LinePattern::Solid,
             color,
             plot,
@@ -442,6 +466,7 @@ impl Primitive for ExtremesPrimitive {
                 color,
                 font_size,
                 self.stem_length,
+                self.stem_width,
             );
         }
         if self.show_low
@@ -460,6 +485,7 @@ impl Primitive for ExtremesPrimitive {
                 color,
                 font_size,
                 self.stem_length,
+                self.stem_width,
             );
         }
     }

@@ -23,8 +23,9 @@ use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, Poin
 use gpui_klinechart_indicators::{Boll, Ichimoku, IndicatorOverlayController};
 use gpui_klinechart_overlays::{
     BackgroundBand, BackgroundBandsPrimitive, BandFillId, BandFillPrimitive, BandFillSpec, BarMark,
-    ExtremesPrimitive, MarkHit, MarkPosition, MarkShape, MarksPrimitive, TimescaleMark,
-    WatermarkAnchor, WatermarkLine, WatermarkPrimitive,
+    ExtremesPrimitive, MarkHit, MarkPosition, MarkShape, MarksPrimitive, PriceLineId,
+    PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec, TimescaleMark, WatermarkAnchor,
+    WatermarkLine, WatermarkPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -54,6 +55,9 @@ struct AnnotationsAndBandsView {
     watermark: Rc<RefCell<WatermarkPrimitive>>,
     marks: Rc<RefCell<MarksPrimitive>>,
     extremes: Rc<RefCell<ExtremesPrimitive>>,
+    price_lines: Rc<RefCell<PriceLinePrimitive>>,
+    ref_line_id: PriceLineId,
+    ref_line_price: f64,
     band_fill: Rc<RefCell<BandFillPrimitive>>,
     boll_band_id: BandFillId,
     cloud_band_id: BandFillId,
@@ -61,8 +65,11 @@ struct AnnotationsAndBandsView {
     wm_anchor: WatermarkAnchor,
     show_bar_marks: bool,
     show_events: bool,
+    large_bubbles: bool,
     show_tooltips: bool,
     show_extremes: bool,
+    thick_stems: bool,
+    price_line_align: PriceLineLabelAlign,
     show_high: bool,
     show_low: bool,
     show_fills: bool,
@@ -154,6 +161,19 @@ impl AnnotationsAndBandsView {
             .expect("valid timescale marks");
 
         let extremes = Rc::new(RefCell::new(ExtremesPrimitive::new()));
+        let ref_line_price = bars[120].close + 2.0;
+        let price_lines = Rc::new(RefCell::new(
+            PriceLinePrimitive::try_new(PaneId::Main).expect("valid main pane"),
+        ));
+        let ref_line_id = price_lines
+            .borrow_mut()
+            .try_add(
+                PriceLineSpec::new(ref_line_price)
+                    .with_label("Reference")
+                    .with_color(Color::from_rgb_hex(0x38bdf8))
+                    .with_label_align(PriceLineLabelAlign::Left),
+            )
+            .expect("valid reference price line");
         let band_fill = Rc::new(RefCell::new(
             BandFillPrimitive::try_new(PaneId::Main).expect("valid main pane"),
         ));
@@ -203,6 +223,9 @@ impl AnnotationsAndBandsView {
                 .try_add_primitive(Box::new(extremes.clone()), cx)
                 .expect("mount extremes");
             chart
+                .try_add_primitive(Box::new(price_lines.clone()), cx)
+                .expect("mount price lines");
+            chart
                 .try_add_primitive(Box::new(marks.clone()), cx)
                 .expect("mount marks");
 
@@ -244,6 +267,9 @@ impl AnnotationsAndBandsView {
             watermark,
             marks,
             extremes,
+            price_lines,
+            ref_line_id,
+            ref_line_price,
             band_fill,
             boll_band_id,
             cloud_band_id,
@@ -251,8 +277,11 @@ impl AnnotationsAndBandsView {
             wm_anchor: WatermarkAnchor::Center,
             show_bar_marks: true,
             show_events: true,
+            large_bubbles: false,
             show_tooltips: true,
             show_extremes: true,
+            thick_stems: false,
+            price_line_align: PriceLineLabelAlign::Left,
             show_high: true,
             show_low: true,
             show_fills: true,
@@ -393,6 +422,89 @@ impl Render for AnnotationsAndBandsView {
                                         this.marks
                                             .borrow_mut()
                                             .set_show_timescale_marks(this.show_events);
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "bubble-r",
+                                    if self.large_bubbles {
+                                        "Bubble: 14px"
+                                    } else {
+                                        "Bubble: 9px"
+                                    }
+                                    .to_owned(),
+                                    self.large_bubbles,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.large_bubbles = !this.large_bubbles;
+                                        let r = if this.large_bubbles { 14.0 } else { 9.0 };
+                                        this.marks
+                                            .borrow_mut()
+                                            .try_set_timescale_bubble_radius(r)
+                                            .expect("valid bubble radius");
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "stem-w",
+                                    if self.thick_stems {
+                                        "Stem: 2.5px"
+                                    } else {
+                                        "Stem: 1px"
+                                    }
+                                    .to_owned(),
+                                    self.thick_stems,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.thick_stems = !this.thick_stems;
+                                        let w = if this.thick_stems { 2.5 } else { 1.0 };
+                                        this.extremes
+                                            .borrow_mut()
+                                            .try_set_stem_width(w)
+                                            .expect("valid stem width");
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "pl-align",
+                                    match self.price_line_align {
+                                        PriceLineLabelAlign::Center => "LineLbl: Center",
+                                        PriceLineLabelAlign::Right => "LineLbl: Right",
+                                        _ => "LineLbl: Left",
+                                    }
+                                    .to_owned(),
+                                    self.price_line_align != PriceLineLabelAlign::Left,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.price_line_align = match this.price_line_align {
+                                            PriceLineLabelAlign::Center => {
+                                                PriceLineLabelAlign::Right
+                                            }
+                                            PriceLineLabelAlign::Right => PriceLineLabelAlign::Left,
+                                            _ => PriceLineLabelAlign::Center,
+                                        };
+                                        this.price_lines
+                                            .borrow_mut()
+                                            .try_update(
+                                                this.ref_line_id,
+                                                PriceLineSpec::new(this.ref_line_price)
+                                                    .with_label("Reference")
+                                                    .with_color(Color::from_rgb_hex(0x38bdf8))
+                                                    .with_label_align(this.price_line_align),
+                                            )
+                                            .expect("valid price line update");
                                         this.invalidate(cx);
                                     }),
                                 ),

@@ -5,10 +5,10 @@
 //! - `background`: `BackgroundBandsPrimitive`
 //! - `watermark`: `WatermarkPrimitive`
 //! - `legend`: `LegendPrimitive` & `LegendLayout`
-//! - `price-line`: `PriceLinePrimitive`
+//! - `price-line`: `PriceLinePrimitive` & `PriceLineLabelAlign`
 //! - `marks`: `MarksPrimitive`
 //! - `shapes`: `ShapesPrimitive`, `ShapesInteractionHelper`, & `DrawingTool`
-//! - `trading`: `TradingPrimitive`
+//! - `trading`: `TradingPrimitive`, `TradingStyle`, `TradingCardStyle`, & `TradingCardAlign`
 //! - `extremes`: `ExtremesPrimitive`
 //! - `band-fill`: `BandFillPrimitive` & `BandFillSpec`
 //! - `volume-profile`: `VolumeProfilePrimitive`, `VolumeProfileStyle`, & `VolumeProfileSnapshot`
@@ -58,7 +58,7 @@ pub use legend::{LegendLayout, LegendPrimitive};
 #[cfg(feature = "marks")]
 pub use marks::{BarMark, MarkHit, MarkPosition, MarkShape, MarksPrimitive, TimescaleMark};
 #[cfg(feature = "price-line")]
-pub use price_line::{PriceLineHit, PriceLinePrimitive, PriceLineSpec};
+pub use price_line::{PriceLineHit, PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec};
 #[cfg(feature = "shapes")]
 pub use shapes::{
     DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
@@ -66,7 +66,8 @@ pub use shapes::{
 };
 #[cfg(feature = "trading")]
 pub use trading::{
-    ExecutionMark, OrderLine, PositionLine, TradeSide, TradingHit, TradingPrimitive,
+    ExecutionMark, OrderLine, PositionLine, TradeSide, TradingCardAlign, TradingCardStyle,
+    TradingHit, TradingPrimitive, TradingStyle,
 };
 #[cfg(feature = "volume-profile")]
 pub use volume_profile::{
