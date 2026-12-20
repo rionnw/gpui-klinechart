@@ -1,0 +1,63 @@
+[package]
+name = "gpui-klinechart-overlays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["gpui", "kline", "chart", "overlays", "trading"]
+categories = ["gui", "visualization", "finance"]
+description = "Official Primitive overlays for gpui-klinechart (background bands, watermark, legend, price lines, marks, shapes, trading, extremes, band fill, volume profile)"
+
+[features]
+default = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill", "volume-profile"]
+background = []
+watermark = []
+legend = []
+price-line = []
+marks = []
+shapes = []
+trading = []
+extremes = []
+band-fill = []
+volume-profile = []
+
+[dependencies]
+gpui-klinechart.workspace = true
+gpui-kit.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gpui-klinechart-indicators = { workspace = true, features = ["chart"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "full_kline"
+required-features = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading"]
+
+[[example]]
+name = "pane_legend"
+required-features = ["legend"]
+
+[[example]]
+name = "multi_chart_sync"
+required-features = ["legend"]
+
+[[example]]
+name = "history_pagination"
+required-features = ["legend"]
+
+[[example]]
+name = "overlays_playground"
+required-features = ["background", "watermark", "price-line", "marks", "shapes", "trading"]
+
+[[example]]
+name = "pro_features_showcase"
+required-features = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill"]
+
+[[example]]
+name = "subsecond_ticks"
+required-features = ["legend", "shapes", "band-fill", "volume-profile"]
+
+[lints]
+workspace = true
