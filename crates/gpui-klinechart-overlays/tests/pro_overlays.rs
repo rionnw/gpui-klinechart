@@ -235,36 +235,31 @@ mod batch2_entity_tests {
 
                 {
                     let mut tr = trading.borrow_mut();
-                    tr.try_upsert_order(OrderLine {
-                        id: "ord-1".to_owned(),
-                        side: TradeSide::Buy,
-                        price: last.close - 3.0,
-                        quantity_text: "0.5".to_owned(),
-                        label: "LMT".to_owned(),
-                        color: None,
-                        draggable: true,
-                        cancellable: true,
-                    })
+                    tr.try_upsert_order(
+                        OrderLine::new("ord-1", TradeSide::Buy, last.close - 3.0)
+                            .with_quantity_text("0.5")
+                            .with_label("LMT")
+                            .with_draggable(true)
+                            .with_cancellable(true),
+                    )
                     .unwrap();
-                    tr.try_upsert_position(PositionLine {
-                        id: "pos-1".to_owned(),
-                        side: TradeSide::Buy,
-                        entry_price: last.close - 0.5,
-                        quantity_text: "1.0".to_owned(),
-                        pnl_text: "+50".to_owned(),
-                        color: None,
-                        closable: true,
-                        reversible: true,
-                    })
+                    tr.try_upsert_position(
+                        PositionLine::new("pos-1", TradeSide::Buy, last.close - 0.5)
+                            .with_quantity_text("1.0")
+                            .with_pnl_text("+50")
+                            .with_closable(true)
+                            .with_reversible(true),
+                    )
                     .unwrap();
-                    tr.try_set_executions(vec![gpui_klinechart_overlays::ExecutionMark {
-                        id: "ex-1".to_owned(),
-                        timestamp: bars[20].timestamp,
-                        side: TradeSide::Buy,
-                        price: bars[20].close,
-                        quantity_text: "1.0".to_owned(),
-                        color: None,
-                    }])
+                    tr.try_set_executions(vec![
+                        gpui_klinechart_overlays::ExecutionMark::new(
+                            "ex-1",
+                            bars[20].timestamp,
+                            TradeSide::Buy,
+                            bars[20].close,
+                        )
+                        .with_quantity_text("1.0"),
+                    ])
                     .unwrap();
                     tr.try_set_order_line_style(1.5, LinePattern::Solid)
                         .unwrap();
@@ -784,40 +779,35 @@ mod batch2_entity_tests {
         let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
         trading
             .borrow_mut()
-            .try_upsert_order(OrderLine {
-                id: "ord:1".to_owned(),
-                side: TradeSide::Buy,
-                price: last.close - 2.6,
-                quantity_text: "0.50".to_owned(),
-                label: "LMT".to_owned(),
-                color: None,
-                draggable: true,
-                cancellable: true,
-            })
+            .try_upsert_order(
+                OrderLine::new("ord:1", TradeSide::Buy, last.close - 2.6)
+                    .with_quantity_text("0.50")
+                    .with_label("LMT")
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
             .unwrap();
         trading
             .borrow_mut()
-            .try_upsert_position(PositionLine {
-                id: "pos:1".to_owned(),
-                side: TradeSide::Buy,
-                entry_price: last.close - 0.9,
-                quantity_text: "1.00".to_owned(),
-                pnl_text: "+240".to_owned(),
-                color: None,
-                closable: true,
-                reversible: true,
-            })
+            .try_upsert_position(
+                PositionLine::new("pos:1", TradeSide::Buy, last.close - 0.9)
+                    .with_quantity_text("1.00")
+                    .with_pnl_text("+240")
+                    .with_closable(true)
+                    .with_reversible(true),
+            )
             .unwrap();
         trading
             .borrow_mut()
-            .try_set_executions(vec![ExecutionMark {
-                id: "exec:1".to_owned(),
-                timestamp: bars[118].timestamp,
-                side: TradeSide::Buy,
-                price: bars[118].low + 0.2,
-                quantity_text: "0.50".to_owned(),
-                color: None,
-            }])
+            .try_set_executions(vec![
+                ExecutionMark::new(
+                    "exec:1",
+                    bars[118].timestamp,
+                    TradeSide::Buy,
+                    bars[118].low + 0.2,
+                )
+                .with_quantity_text("0.50"),
+            ])
             .unwrap();
         let shapes = Rc::new(RefCell::new(
             ShapesPrimitive::try_new(PaneId::Main).unwrap(),
@@ -2154,42 +2144,25 @@ mod builders_and_serde_tests {
             DrawingTool::ExtendedLine
         );
 
-        let order = OrderLine {
-            id: "o1".to_owned(),
-            side: TradeSide::Buy,
-            price: 99.5,
-            quantity_text: "1.0".to_owned(),
-            label: "LMT".to_owned(),
-            color: Some(c),
-            draggable: true,
-            cancellable: true,
-        };
+        let order = OrderLine::new("o1", TradeSide::Buy, 99.5)
+            .with_quantity_text("1.0")
+            .with_label("LMT")
+            .with_color(c)
+            .with_draggable(true)
+            .with_cancellable(true);
         assert_eq!(
             serde_json::from_str::<OrderLine>(&serde_json::to_string(&order).unwrap()).unwrap(),
             order
         );
-        let pos = PositionLine {
-            id: "p1".to_owned(),
-            side: TradeSide::Sell,
-            entry_price: 105.0,
-            quantity_text: "2.0".to_owned(),
-            pnl_text: "+10.0".to_owned(),
-            color: None,
-            closable: true,
-            reversible: false,
-        };
+        let pos = PositionLine::new("p1", TradeSide::Sell, 105.0)
+            .with_quantity_text("2.0")
+            .with_pnl_text("+10.0")
+            .with_closable(true);
         assert_eq!(
             serde_json::from_str::<PositionLine>(&serde_json::to_string(&pos).unwrap()).unwrap(),
             pos
         );
-        let exec = ExecutionMark {
-            id: "e1".to_owned(),
-            timestamp: 3_000,
-            side: TradeSide::Buy,
-            price: 100.0,
-            quantity_text: "0.5".to_owned(),
-            color: None,
-        };
+        let exec = ExecutionMark::new("e1", 3_000, TradeSide::Buy, 100.0).with_quantity_text("0.5");
         assert_eq!(
             serde_json::from_str::<ExecutionMark>(&serde_json::to_string(&exec).unwrap()).unwrap(),
             exec

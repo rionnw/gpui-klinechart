@@ -22,7 +22,9 @@ use crate::error::{
 
 const BAR_MARK_HIT_PREFIX: &str = "mark:bar:";
 const TIMESCALE_MARK_HIT_PREFIX: &str = "mark:time:";
-const TIMESCALE_BUBBLE_RADIUS: f64 = 9.0;
+const DEFAULT_TIMESCALE_BUBBLE_RADIUS: f32 = 9.0;
+const MIN_TIMESCALE_BUBBLE_RADIUS: f32 = 4.0;
+const MAX_TIMESCALE_BUBBLE_RADIUS: f32 = 32.0;
 const TIMESCALE_BUBBLE_BOTTOM_PAD: f64 = 12.0;
 const TIMESCALE_CLUSTER_MIN_GAP: f64 = 26.0;
 const MAX_TOOLTIP_FONT_SIZE: f32 = 64.0;
@@ -141,6 +143,9 @@ pub struct MarksPrimitive {
     tooltip_background: Option<Color>,
     tooltip_border: Option<Color>,
     tooltip_text: Option<Color>,
+    timescale_bubble_radius: f32,
+    bar_mark_font_size: Option<f32>,
+    bar_mark_text_color: Option<Color>,
 }
 
 impl MarksPrimitive {
@@ -164,6 +169,9 @@ impl MarksPrimitive {
             tooltip_background: None,
             tooltip_border: None,
             tooltip_text: None,
+            timescale_bubble_radius: DEFAULT_TIMESCALE_BUBBLE_RADIUS,
+            bar_mark_font_size: None,
+            bar_mark_text_color: None,
         })
     }
 
@@ -302,6 +310,64 @@ impl MarksPrimitive {
         self.tooltip_text = text;
     }
 
+    /// Returns the radius of timescale event bubbles in logical pixels.
+    #[must_use]
+    pub fn timescale_bubble_radius(&self) -> f32 {
+        self.timescale_bubble_radius
+    }
+
+    /// Sets the radius of timescale event bubbles in logical pixels (`4.0..=32.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError::InvalidRange`] if `radius` is non-finite or
+    /// outside `4.0..=32.0`, leaving state unchanged.
+    pub fn try_set_timescale_bubble_radius(&mut self, radius: f32) -> Result<(), OverlayError> {
+        validate_range(
+            "marks.timescale_bubble_radius",
+            radius,
+            MIN_TIMESCALE_BUBBLE_RADIUS,
+            MAX_TIMESCALE_BUBBLE_RADIUS,
+        )?;
+        self.timescale_bubble_radius = radius;
+        Ok(())
+    }
+
+    /// Returns the explicit bar mark label font size override, if set.
+    #[must_use]
+    pub fn bar_mark_font_size(&self) -> Option<f32> {
+        self.bar_mark_font_size
+    }
+
+    /// Sets or clears the bar mark label font size (`0 < size <= 64.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if the provided size is non-positive,
+    /// non-finite, or exceeds `64.0`, leaving state unchanged.
+    pub fn try_set_bar_mark_font_size(
+        &mut self,
+        font_size: Option<f32>,
+    ) -> Result<(), OverlayError> {
+        if let Some(fs) = font_size {
+            validate_positive("marks.bar_mark_font_size", fs)?;
+            validate_range("marks.bar_mark_font_size", fs, 0.0, MAX_TOOLTIP_FONT_SIZE)?;
+        }
+        self.bar_mark_font_size = font_size;
+        Ok(())
+    }
+
+    /// Returns the explicit bar mark label text color override, if set.
+    #[must_use]
+    pub fn bar_mark_text_color(&self) -> Option<Color> {
+        self.bar_mark_text_color
+    }
+
+    /// Sets or clears the bar mark label text color (`None` matches the mark glyph color).
+    pub fn set_bar_mark_text_color(&mut self, color: Option<Color>) {
+        self.bar_mark_text_color = color;
+    }
+
     /// Clears both bar marks and timescale marks.
     pub fn clear(&mut self) {
         self.bar_marks.clear();
@@ -387,11 +453,22 @@ fn visible_slice_range<T>(
     lo..hi
 }
 
+fn timescale_bubble_metrics(radius: f64) -> (f64, f64) {
+    let bottom_pad = TIMESCALE_BUBBLE_BOTTOM_PAD.max(radius + 3.0);
+    let cluster_gap = TIMESCALE_CLUSTER_MIN_GAP.max(radius * 2.0 + 8.0);
+    (bottom_pad, cluster_gap)
+}
+
+fn timescale_bubble_font_size(radius: f32) -> f32 {
+    (radius * (9.5 / DEFAULT_TIMESCALE_BUBBLE_RADIUS)).clamp(7.0, 22.0)
+}
+
 /// Projects and clusters timescale marks in screen space inside the target
 /// pane's bottom strip `(primary_mark_idx, anchor_x, cy, cluster_count)`,
 /// clustering same-bar marks into compact stacks.
 fn visible_timescale_clusters(
     marks: &[TimescaleMark],
+    radius: f64,
     ctx: &PrimitivePaintContext<'_>,
 ) -> Vec<(usize, f64, f64, usize)> {
     let plot = ctx.plot_bounds();
@@ -399,13 +476,14 @@ fn visible_timescale_clusters(
     let plot_y0 = f32::from(plot.origin.y) as f64;
     let plot_w = f32::from(plot.size.width) as f64;
     let plot_h = f32::from(plot.size.height) as f64;
-    if plot_w <= 0.0 || plot_h < 32.0 || marks.is_empty() {
+    let (bottom_pad, cluster_gap) = timescale_bubble_metrics(radius);
+    if plot_w <= 0.0 || plot_h < (bottom_pad + radius + 11.0).max(32.0) || marks.is_empty() {
         return Vec::new();
     }
     let plot_x1 = plot_x0 + plot_w;
-    let min_x = plot_x0 - TIMESCALE_BUBBLE_RADIUS - TIMESCALE_CLUSTER_MIN_GAP;
-    let max_x = plot_x1 + TIMESCALE_BUBBLE_RADIUS + TIMESCALE_CLUSTER_MIN_GAP;
-    let cy = plot_y0 + plot_h - TIMESCALE_BUBBLE_BOTTOM_PAD;
+    let min_x = plot_x0 - radius - cluster_gap;
+    let max_x = plot_x1 + radius + cluster_gap;
+    let cy = plot_y0 + plot_h - bottom_pad;
 
     // Extend timestamp slice slightly past visible edges so clusters near the
     // viewport boundary do not pop while panning.
@@ -451,7 +529,7 @@ fn visible_timescale_clusters(
     let mut clusters: Vec<(usize, f64, f64, usize)> = Vec::new();
     for (x, idx) in projected {
         if let Some(last) = clusters.last_mut()
-            && (x - last.1).abs() < TIMESCALE_CLUSTER_MIN_GAP
+            && (x - last.1).abs() < cluster_gap
         {
             let cur_best = &marks[last.0];
             let cand = &marks[idx];
@@ -563,7 +641,10 @@ impl Primitive for MarksPrimitive {
         if self.show_bar_marks && !self.bar_marks.is_empty() && !inverted {
             let lo = self.bar_marks.partition_point(|m| m.timestamp < first_ts);
             let hi = self.bar_marks.partition_point(|m| m.timestamp <= last_ts);
-            let line_h = f64::from((style.label_font_size - 1.0).max(9.0) * 1.25);
+            let font_size = self
+                .bar_mark_font_size
+                .unwrap_or_else(|| (style.label_font_size - 1.0).max(9.0));
+            let line_h = f64::from(font_size * 1.25);
             for mark in &self.bar_marks[lo..hi] {
                 let has_text = mark.text.as_deref().is_some_and(|t| !t.is_empty());
                 let need = f64::from(mark.size) + 10.0 + if has_text { line_h + 2.0 } else { 0.0 };
@@ -582,8 +663,9 @@ impl Primitive for MarksPrimitive {
                 .timescale_marks
                 .partition_point(|m| m.timestamp <= last_ts);
             if lo < hi {
-                bottom_px =
-                    bottom_px.max(TIMESCALE_BUBBLE_BOTTOM_PAD + TIMESCALE_BUBBLE_RADIUS + 4.0);
+                let radius = f64::from(self.timescale_bubble_radius);
+                let (bottom_pad, _) = timescale_bubble_metrics(radius);
+                bottom_px = bottom_px.max(bottom_pad + radius + 4.0);
             }
         }
         (top_px.ceil(), bottom_px.ceil())
@@ -595,8 +677,11 @@ impl Primitive for MarksPrimitive {
         if self.show_bar_marks {
             let range = visible_slice_range(&self.bar_marks, ctx, |m| m.timestamp);
             if !range.is_empty() {
-                let font_size = (ctx.style().label_font_size - 1.0).max(9.0);
+                let font_size = self
+                    .bar_mark_font_size
+                    .unwrap_or_else(|| (ctx.style().label_font_size - 1.0).max(9.0));
                 let line_h = f64::from(font_size * 1.25);
+                let text_color_override = self.bar_mark_text_color.map(|c| ctx.resolve_color(c));
 
                 for mark in &self.bar_marks[range] {
                     let Some((x, y)) = bar_mark_center(mark, ctx) else {
@@ -607,8 +692,9 @@ impl Primitive for MarksPrimitive {
                     if let Some(ref text) = mark.text
                         && !text.is_empty()
                     {
+                        let fg = text_color_override.unwrap_or(color);
                         let shaped =
-                            ctx.shape_text(window, text, font_size, color, FontWeight::MEDIUM);
+                            ctx.shape_text(window, text, font_size, fg, FontWeight::MEDIUM);
                         let text_w = f32::from(shaped.width) as f64;
                         let text_y = match mark.position {
                             MarkPosition::AboveBar => y - f64::from(mark.size) * 0.5 - line_h - 2.0,
@@ -635,21 +721,20 @@ impl Primitive for MarksPrimitive {
         }
 
         if self.show_timescale_marks {
-            let clusters = visible_timescale_clusters(&self.timescale_marks, ctx);
+            let radius = f64::from(self.timescale_bubble_radius);
+            let clusters = visible_timescale_clusters(&self.timescale_marks, radius, ctx);
             if !clusters.is_empty() {
                 let plot = ctx.plot_bounds();
                 let plot_x0 = f32::from(plot.origin.x) as f64;
                 let plot_y0 = f32::from(plot.origin.y) as f64;
                 let plot_x1 = plot_x0 + f32::from(plot.size.width) as f64;
                 let default_color = ctx.palette().text;
-                let d = (TIMESCALE_BUBBLE_RADIUS * 2.0) as f32;
-                let font_size = 9.5_f32;
+                let d = self.timescale_bubble_radius * 2.0;
+                let font_size = timescale_bubble_font_size(self.timescale_bubble_radius);
                 let line_h = f64::from(font_size * 1.25);
 
                 for (idx, bx, by, _count) in clusters {
-                    if bx < plot_x0 - TIMESCALE_BUBBLE_RADIUS
-                        || bx > plot_x1 + TIMESCALE_BUBBLE_RADIUS
-                    {
+                    if bx < plot_x0 - radius || bx > plot_x1 + radius {
                         continue;
                     }
                     let mark = &self.timescale_marks[idx];
@@ -662,7 +747,7 @@ impl Primitive for MarksPrimitive {
                         let mut guide_color = base_color;
                         guide_color.a *= 0.75;
                         let mut y = plot_y0;
-                        let y_end = by - TIMESCALE_BUBBLE_RADIUS;
+                        let y_end = by - radius;
                         let sx = ctx.snap(bx);
                         while y < y_end {
                             let seg_h = (y_end - y).min(4.0);
@@ -679,7 +764,7 @@ impl Primitive for MarksPrimitive {
                             && let Some(tip) = mark.tooltip.as_deref()
                             && !tip.trim().is_empty()
                         {
-                            active_tooltip = Some((bx, by, TIMESCALE_BUBBLE_RADIUS, tip));
+                            active_tooltip = Some((bx, by, radius, tip));
                         }
                     }
                     let mut bg = base_color;
@@ -690,15 +775,12 @@ impl Primitive for MarksPrimitive {
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(
-                                    px((bx - TIMESCALE_BUBBLE_RADIUS) as f32),
-                                    px((by - TIMESCALE_BUBBLE_RADIUS) as f32),
-                                ),
+                                point(px((bx - radius) as f32), px((by - radius) as f32)),
                                 size(px(d), px(d)),
                             ),
                             bg,
                         )
-                        .corner_radii(Corners::all(px(TIMESCALE_BUBBLE_RADIUS as f32))),
+                        .corner_radii(Corners::all(px(self.timescale_bubble_radius))),
                     );
                     if !mark.label.is_empty() {
                         let shaped =
@@ -737,9 +819,10 @@ impl Primitive for MarksPrimitive {
         match pass {
             PrimitiveHitPass::Plot => {
                 if self.show_timescale_marks {
-                    let clusters = visible_timescale_clusters(&self.timescale_marks, ctx);
+                    let radius = f64::from(self.timescale_bubble_radius);
+                    let clusters = visible_timescale_clusters(&self.timescale_marks, radius, ctx);
                     for (idx, bx, by, _) in clusters.into_iter().rev() {
-                        if (pt.0 - bx).hypot(pt.1 - by) <= TIMESCALE_BUBBLE_RADIUS + 4.0 {
+                        if (pt.0 - bx).hypot(pt.1 - by) <= radius + 4.0 {
                             return Some(PrimitiveHit::new(
                                 Cow::Owned(format!(
                                     "{TIMESCALE_MARK_HIT_PREFIX}{}",
@@ -1007,5 +1090,13 @@ mod tests {
         assert!(f32::from(top_right.origin.x + top_right.size.width) <= 206.0);
         assert!(f32::from(top_right.origin.y) >= 24.0);
         assert!(f32::from(top_right.origin.y + top_right.size.height) <= 136.0);
+
+        // Cluster gap and bubble font size scale cleanly with radius.
+        assert_eq!(timescale_bubble_metrics(9.0), (12.0, 26.0));
+        assert_eq!(timescale_bubble_metrics(18.0), (21.0, 44.0));
+        assert!((timescale_bubble_font_size(9.0) - 9.5).abs() < 1e-6);
+        assert_eq!(timescale_bubble_font_size(5.0), 7.0);
+        assert!((timescale_bubble_font_size(18.0) - 19.0).abs() < 1e-6);
+        assert_eq!(timescale_bubble_font_size(32.0), 22.0);
     }
 }

@@ -20,7 +20,7 @@ use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
 use gpui_klinechart_overlays::{
     ExecutionMark, OrderLine, PositionLine, PriceLineHit, PriceLineId, PriceLinePrimitive,
-    PriceLineSpec, TradeSide, TradingHit, TradingPrimitive,
+    PriceLineSpec, TradeSide, TradingCardAlign, TradingCardStyle, TradingHit, TradingPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -46,6 +46,10 @@ struct TradingOrdersView {
     show_positions: bool,
     show_executions: bool,
     show_alert_line: bool,
+    outlined_cards: bool,
+    card_align: TradingCardAlign,
+    custom_pnl_colors: bool,
+    show_axis_tags: bool,
     dark: bool,
 }
 
@@ -218,8 +222,34 @@ impl TradingOrdersView {
             show_positions: true,
             show_executions: true,
             show_alert_line: true,
+            outlined_cards: false,
+            card_align: TradingCardAlign::Right,
+            custom_pnl_colors: false,
+            show_axis_tags: true,
             dark: true,
         }
+    }
+
+    fn apply_trading_style(&self) {
+        let mut style = self.trading.borrow().style().clone();
+        style.card_style = if self.outlined_cards {
+            TradingCardStyle::Outlined
+        } else {
+            TradingCardStyle::Solid
+        };
+        style.card_align = self.card_align;
+        style.show_axis_tags = self.show_axis_tags;
+        if self.custom_pnl_colors {
+            style.pnl_positive_color = Some(Color::from_rgb_hex(0x22c55e));
+            style.pnl_negative_color = Some(Color::from_rgb_hex(0xf97316));
+        } else {
+            style.pnl_positive_color = None;
+            style.pnl_negative_color = None;
+        }
+        self.trading
+            .borrow_mut()
+            .try_set_style(style)
+            .expect("valid trading style");
     }
 
     fn invalidate(&self, cx: &mut Context<Self>) {
@@ -242,16 +272,13 @@ impl TradingOrdersView {
         let price = self.last_close + offset + (seq as f64 % 3.0) * 0.45;
         self.trading
             .borrow_mut()
-            .try_upsert_order(OrderLine {
-                id: id.clone(),
-                side,
-                price,
-                quantity_text: "0.50".to_owned(),
-                label: format!("{label} #{seq}"),
-                color: None,
-                draggable: true,
-                cancellable: true,
-            })
+            .try_upsert_order(
+                OrderLine::new(id.clone(), side, price)
+                    .with_quantity_text("0.50")
+                    .with_label(format!("{label} #{seq}"))
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
             .expect("valid order");
         *self.status.borrow_mut() = format!("Added draggable {id} @ {price:.2}");
         self.invalidate(cx);
@@ -386,6 +413,69 @@ impl Render for TradingOrdersView {
                                     }),
                                 ),
                             )
+                            .child(
+                                btn(
+                                    "card-style",
+                                    if self.outlined_cards {
+                                        "Card: Outlined"
+                                    } else {
+                                        "Card: Solid"
+                                    },
+                                    self.outlined_cards,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.outlined_cards = !this.outlined_cards;
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "card-align",
+                                    match self.card_align {
+                                        TradingCardAlign::Left => "Align: Left",
+                                        TradingCardAlign::Center => "Align: Center",
+                                        _ => "Align: Right",
+                                    },
+                                    self.card_align != TradingCardAlign::Right,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.card_align = match this.card_align {
+                                            TradingCardAlign::Right => TradingCardAlign::Left,
+                                            TradingCardAlign::Left => TradingCardAlign::Center,
+                                            _ => TradingCardAlign::Right,
+                                        };
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn("pnl-colors", "PnL Colors", self.custom_pnl_colors)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.custom_pnl_colors = !this.custom_pnl_colors;
+                                            this.apply_trading_style();
+                                            this.invalidate(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                btn("axis-tags", "Axis Tags", self.show_axis_tags).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_axis_tags = !this.show_axis_tags;
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
                             .child(btn("add-buy", "+ Buy Lmt", false).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -424,56 +514,46 @@ impl Render for TradingOrdersView {
 
 fn seed_trading(t: &mut TradingPrimitive, bars: &[Bar], last_close: f64) {
     t.clear();
-    t.try_upsert_position(PositionLine {
-        id: "pos:btc".to_owned(),
-        side: TradeSide::Buy,
-        entry_price: last_close - 1.1,
-        quantity_text: "1.00".to_owned(),
-        pnl_text: "+310.00".to_owned(),
-        color: None,
-        closable: true,
-        reversible: true,
-    })
+    t.try_upsert_position(
+        PositionLine::new("pos:btc", TradeSide::Buy, last_close - 1.1)
+            .with_quantity_text("1.00")
+            .with_pnl_text("+310.00")
+            .with_closable(true)
+            .with_reversible(true),
+    )
     .expect("valid position");
-    t.try_upsert_order(OrderLine {
-        id: "ord:tp".to_owned(),
-        side: TradeSide::Sell,
-        price: last_close + 2.5,
-        quantity_text: "1.00".to_owned(),
-        label: "TP LMT".to_owned(),
-        color: None,
-        draggable: true,
-        cancellable: true,
-    })
+    t.try_upsert_order(
+        OrderLine::new("ord:tp", TradeSide::Sell, last_close + 2.5)
+            .with_quantity_text("1.00")
+            .with_label("TP LMT")
+            .with_draggable(true)
+            .with_cancellable(true),
+    )
     .expect("valid tp order");
-    t.try_upsert_order(OrderLine {
-        id: "ord:sl".to_owned(),
-        side: TradeSide::Sell,
-        price: last_close - 3.0,
-        quantity_text: "1.00".to_owned(),
-        label: "SL STP".to_owned(),
-        color: Some(Color::from_rgb_hex(0xf59e0b)),
-        draggable: true,
-        cancellable: true,
-    })
+    t.try_upsert_order(
+        OrderLine::new("ord:sl", TradeSide::Sell, last_close - 3.0)
+            .with_quantity_text("1.00")
+            .with_label("SL STP")
+            .with_color(Color::from_rgb_hex(0xf59e0b))
+            .with_draggable(true)
+            .with_cancellable(true),
+    )
     .expect("valid sl order");
     t.try_set_executions(vec![
-        ExecutionMark {
-            id: "exec:1".to_owned(),
-            timestamp: bars[86].timestamp,
-            side: TradeSide::Buy,
-            price: bars[86].low + 0.25,
-            quantity_text: "0.50".to_owned(),
-            color: None,
-        },
-        ExecutionMark {
-            id: "exec:2".to_owned(),
-            timestamp: bars[104].timestamp,
-            side: TradeSide::Buy,
-            price: bars[104].close,
-            quantity_text: "0.50".to_owned(),
-            color: None,
-        },
+        ExecutionMark::new(
+            "exec:1",
+            bars[86].timestamp,
+            TradeSide::Buy,
+            bars[86].low + 0.25,
+        )
+        .with_quantity_text("0.50"),
+        ExecutionMark::new(
+            "exec:2",
+            bars[104].timestamp,
+            TradeSide::Buy,
+            bars[104].close,
+        )
+        .with_quantity_text("0.50"),
     ])
     .expect("valid executions");
 }
