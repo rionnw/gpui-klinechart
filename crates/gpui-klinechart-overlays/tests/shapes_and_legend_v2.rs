@@ -197,10 +197,15 @@ mod legend_v2_tests {
         let passive_prim_id = passive_prim_id.unwrap();
 
         let s1_id = s1_id.unwrap();
-        // Verify LegendHit::parse_with directly for valid, unknown, and malformed ids.
+        // Verify LegendHit::parse (via SeriesId::from_raw) and parse_with directly
+        // for valid, unknown, and malformed ids.
         let toggle_hit = PrimitiveHit::new(
             format!("legend:toggle:{}", s1_id.get()),
             Some(CursorStyle::PointingHand),
+        );
+        assert_eq!(
+            LegendHit::parse(&toggle_hit),
+            Some(LegendHit::ToggleSeries(s1_id))
         );
         assert_eq!(
             LegendHit::parse_with(&toggle_hit, |raw| (raw == s1_id.get()).then_some(s1_id)),
@@ -209,8 +214,20 @@ mod legend_v2_tests {
         assert_eq!(LegendHit::parse_with(&toggle_hit, |_| None), None);
         let remove_hit = PrimitiveHit::new(format!("legend:remove:{}", s1_id.get()), None);
         assert_eq!(
+            LegendHit::parse(&remove_hit),
+            Some(LegendHit::RemoveSeries(s1_id))
+        );
+        assert_eq!(
             LegendHit::parse_with(&remove_hit, |raw| (raw == s1_id.get()).then_some(s1_id)),
             Some(LegendHit::RemoveSeries(s1_id))
+        );
+        assert_eq!(
+            LegendHit::parse(&PrimitiveHit::new("legend:toggle:not-a-num", None)),
+            None
+        );
+        assert_eq!(
+            LegendHit::parse(&PrimitiveHit::new("other:toggle:1", None)),
+            None
         );
         assert_eq!(
             LegendHit::parse_with(&PrimitiveHit::new("legend:toggle:not-a-num", None), |_| {

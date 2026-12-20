@@ -209,6 +209,13 @@ pub enum LegendHit {
 }
 
 impl LegendHit {
+    /// Parses a [`PrimitiveHit`] produced by [`LegendPrimitive`], reconstructing
+    /// [`SeriesId`] via [`SeriesId::from_raw`].
+    #[must_use]
+    pub fn parse(hit: &PrimitiveHit) -> Option<Self> {
+        Self::parse_with(hit, |raw| Some(SeriesId::from_raw(raw)))
+    }
+
     /// Parses a [`PrimitiveHit`] produced by [`LegendPrimitive`], resolving the
     /// numeric series identifier via `resolve`.
     #[must_use]

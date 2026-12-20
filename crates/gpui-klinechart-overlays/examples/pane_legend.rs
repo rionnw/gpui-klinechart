@@ -29,7 +29,6 @@ struct PaneLegendView {
     chart: Entity<KLineChart>,
     indicators: IndicatorOverlayController,
     legends: Vec<Rc<RefCell<LegendPrimitive>>>,
-    known_ids: Rc<RefCell<HashMap<u64, SeriesId>>>,
     pending_hit: Rc<RefCell<Option<LegendHit>>>,
     series_to_indicator: HashMap<SeriesId, IndicatorId>,
     rsi_midline_id: SeriesId,
@@ -73,7 +72,6 @@ impl PaneLegendView {
         let chart = cx.new(|_| KLineChart::new());
         let mut rsi_midline_id = None;
         let mut series_to_indicator: HashMap<SeriesId, IndicatorId> = HashMap::new();
-        let known_ids: Rc<RefCell<HashMap<u64, SeriesId>>> = Rc::new(RefCell::new(HashMap::new()));
         let pending_hit: Rc<RefCell<Option<LegendHit>>> = Rc::new(RefCell::new(None));
 
         chart.update(cx, |chart, cx| {
@@ -162,10 +160,6 @@ impl PaneLegendView {
                 .expect("set midline title");
             rsi_midline_id = Some(mid_id);
 
-            for sid in chart.series_ids() {
-                known_ids.borrow_mut().insert(sid.get(), sid);
-            }
-
             chart
                 .try_add_primitive(Box::new(main_legend.clone()), cx)
                 .unwrap();
@@ -176,15 +170,13 @@ impl PaneLegendView {
                 .try_add_primitive(Box::new(rsi_legend.clone()), cx)
                 .unwrap();
 
-            let ids_cb = known_ids.clone();
             let pending_cb = pending_hit.clone();
             chart.set_on_pointer_event(Some(Rc::new(move |ev| {
                 if ev.kind == PointerEventKind::Down
                     && ev.button == Some(MouseButton::Left)
                     && let Some((_, ref hit)) = ev.hit
                 {
-                    let parsed =
-                        LegendHit::parse_with(hit, |raw| ids_cb.borrow().get(&raw).copied());
+                    let parsed = LegendHit::parse(hit);
                     if let Some(parsed) = parsed {
                         *pending_cb.borrow_mut() = Some(parsed);
                         return PointerAction::Consume;
@@ -214,7 +206,6 @@ impl PaneLegendView {
             chart,
             indicators,
             legends,
-            known_ids,
             pending_hit,
             series_to_indicator,
             rsi_midline_id: rsi_midline_id.expect("midline mounted"),
@@ -250,9 +241,6 @@ impl PaneLegendView {
                 } else {
                     let _ = chart.try_remove_series(id, cx);
                 }
-                self.known_ids
-                    .borrow_mut()
-                    .retain(|_, sid| chart.has_series(*sid));
             }
             _ => {}
         });
