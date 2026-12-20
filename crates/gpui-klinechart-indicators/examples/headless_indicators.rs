@@ -1,24 +1,129 @@
 //! Pure headless (zero-GPUI) indicator engine example.
 //!
-//! Demonstrates `BarStore`, `IndicatorManager` with all 9 built-in `Send`
+//! Demonstrates `BarStore`, `IndicatorManager` with all 14 built-in `Send`
 //! indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`,
-//! `Vwap`), `sync_all_into` incremental updates, `try_sync_plot_to_value_series`,
-//! and moving the manager onto a worker thread.
+//! `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`), a custom
+//! incremental [`Indicator`] implementation (`MidRangeIndicator`),
+//! `sync_all_into` incremental updates, `try_sync_plot_to_value_series`, and
+//! moving the manager onto a worker thread.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-indicators --no-default-features --example headless_indicators`
 
 use gpui_klinechart_core::{Bar, BarStore, ValueSeries};
 use gpui_klinechart_indicators::{
-    Atr, Boll, Ema, IndicatorManager, IndicatorUpdate, Kdj, Macd, Rsi, Sma, Volume, Vwap,
+    Atr, Boll, Cci, Donchian, Ema, Ichimoku, Indicator, IndicatorError, IndicatorManager,
+    IndicatorPlot, IndicatorUpdate, Kdj, Macd, Obv, Rsi, Sma, SuperTrend, Volume, Vwap,
     try_sync_plot_to_value_series,
 };
 
+/// Example custom `Send` incremental indicator computing the rolling
+/// `(highest_high + lowest_low) / 2.0` midpoint over `period` bars.
+struct MidRangeIndicator {
+    period: usize,
+    plots: [IndicatorPlot; 1],
+    last_store_id: Option<u64>,
+    last_revision: Option<u64>,
+    last_generation: Option<u64>,
+}
+
+impl MidRangeIndicator {
+    fn new(period: usize) -> Result<Self, IndicatorError> {
+        if period == 0 {
+            return Err(IndicatorError::InvalidPeriod { period });
+        }
+        Ok(Self {
+            period,
+            plots: [IndicatorPlot::line(
+                "mid_range",
+                format!("MidRange({period})"),
+            )],
+            last_store_id: None,
+            last_revision: None,
+            last_generation: None,
+        })
+    }
+
+    fn compute_at(highs: &[f64], lows: &[f64], index: usize, period: usize) -> Option<f64> {
+        if index + 1 < period || index >= highs.len() || index >= lows.len() {
+            return None;
+        }
+        let start = index + 1 - period;
+        let mut hi = f64::NEG_INFINITY;
+        let mut lo = f64::INFINITY;
+        for i in start..=index {
+            hi = hi.max(highs[i]);
+            lo = lo.min(lows[i]);
+        }
+        Some((hi + lo) * 0.5)
+    }
+}
+
+impl Indicator for MidRangeIndicator {
+    fn name(&self) -> &str {
+        "MidRange"
+    }
+
+    fn plots(&self) -> &[IndicatorPlot] {
+        &self.plots
+    }
+
+    fn sync(&mut self, store: &BarStore) -> IndicatorUpdate {
+        let store_id = store.id();
+        let revision = store.revision();
+        let generation = store.generation();
+        let len = store.len();
+        let values_len = self.plots[0].values().len();
+
+        let update = if self.last_store_id == Some(store_id)
+            && self.last_generation == Some(generation)
+            && self.last_revision == Some(revision)
+            && values_len == len
+        {
+            return IndicatorUpdate::Unchanged;
+        } else if self.last_store_id == Some(store_id)
+            && self.last_generation == Some(generation)
+            && len > 0
+            && values_len == len
+        {
+            let tail = Self::compute_at(store.highs(), store.lows(), len - 1, self.period);
+            self.plots[0].values_mut()[len - 1] = tail;
+            IndicatorUpdate::UpdatedLast
+        } else if self.last_store_id == Some(store_id)
+            && self.last_generation == Some(generation)
+            && self
+                .last_revision
+                .is_some_and(|prev| prev.wrapping_add(1) == revision)
+            && len == values_len + 1
+        {
+            let tail = Self::compute_at(store.highs(), store.lows(), len - 1, self.period);
+            self.plots[0].values_mut().push(tail);
+            IndicatorUpdate::Appended
+        } else {
+            let highs = store.highs();
+            let lows = store.lows();
+            let out = self.plots[0].values_mut();
+            out.clear();
+            out.reserve(len);
+            for i in 0..len {
+                out.push(Self::compute_at(highs, lows, i, self.period));
+            }
+            IndicatorUpdate::Rebuilt
+        };
+
+        self.last_store_id = Some(store_id);
+        self.last_revision = Some(revision);
+        self.last_generation = Some(generation);
+        update
+    }
+}
+
 fn main() {
     let mut store = BarStore::new();
-    let initial: Vec<Bar> = (0..30)
+    // Generate 80 bars so `Ichimoku::standard()` (52-bar lookback + 26-bar shift) warms up cleanly.
+    let initial: Vec<Bar> = (0..80)
         .map(|i| {
-            let base = 100.0 + (i as f64 * 0.35).sin() * 4.0 + i as f64 * 0.2;
+            let base = 100.0 + (i as f64 * 0.25).sin() * 4.0 + i as f64 * 0.12;
             Bar::new(
                 1_764_518_400_000 + i * 60_000,
                 base,
@@ -46,45 +151,62 @@ fn main() {
     let vwap_id = manager.add(Box::new(
         Vwap::try_with_reset_interval(86_400_000).expect("valid vwap"),
     ));
+    let st_id = manager.add(Box::new(
+        SuperTrend::new(10, 3.0).expect("valid supertrend"),
+    ));
+    let ich_id = manager.add(Box::new(Ichimoku::standard()));
+    let cci_id = manager.add(Box::new(Cci::new(20).expect("valid cci")));
+    let obv_id = manager.add(Box::new(Obv::new()));
+    let dc_id = manager.add(Box::new(Donchian::new(20).expect("valid donchian")));
+    let custom_id = manager.add(Box::new(
+        MidRangeIndicator::new(10).expect("valid custom mid-range"),
+    ));
 
     // Move both `IndicatorManager` and `BarStore` to a worker thread to prove `Send` + zero UI.
     let worker = std::thread::spawn(move || {
         let mut updates: Vec<(_, IndicatorUpdate)> = Vec::new();
         manager.sync_all_into(&store, &mut updates);
-        println!("initial sync (len={}):", store.len());
+        println!(
+            "initial sync (len={}, indicators={}):",
+            store.len(),
+            updates.len()
+        );
         for (id, upd) in &updates {
-            println!("  indicator {id} -> {upd:?}");
+            let name = manager.get_by_id(*id).map(Indicator::name).unwrap_or("?");
+            println!("  indicator {id} ({name}) -> {upd:?}");
         }
 
         // Incremental tail replacement (same timestamp).
-        let updated_tail = Bar::new(
-            1_764_518_400_000 + 29 * 60_000,
-            106.0,
-            109.5,
-            105.0,
-            108.8,
-            2_100.0,
-        )
-        .expect("valid tail bar");
+        // `Ichimoku` intentionally reports `Rebuilt` when interior `chikou` shifts.
+        let last_ts = initial.last().expect("non-empty initial").timestamp;
+        let updated_tail =
+            Bar::new(last_ts, 110.0, 113.5, 109.0, 112.8, 2_100.0).expect("valid tail bar");
         store
             .try_upsert_last(updated_tail)
             .expect("update tail bar");
         manager.sync_all_into(&store, &mut updates);
-        println!("after tail update (len={}): {:?}", store.len(), updates);
+        assert!(updates.iter().all(|(id, u)| {
+            if *id == ich_id {
+                *u == IndicatorUpdate::Rebuilt
+            } else {
+                *u == IndicatorUpdate::UpdatedLast
+            }
+        }));
+        println!("after tail update (len={}): {updates:?}", store.len());
 
         // Incremental append (newer timestamp).
-        let next_bar = Bar::new(
-            1_764_518_400_000 + 30 * 60_000,
-            108.8,
-            110.2,
-            108.1,
-            109.6,
-            1_950.0,
-        )
-        .expect("valid appended bar");
+        let next_bar = Bar::new(last_ts + 60_000, 112.8, 114.2, 112.1, 113.6, 1_950.0)
+            .expect("valid appended bar");
         store.try_append(next_bar).expect("append bar");
         manager.sync_all_into(&store, &mut updates);
-        println!("after append (len={}): {:?}", store.len(), updates);
+        assert!(updates.iter().all(|(id, u)| {
+            if *id == ich_id {
+                *u == IndicatorUpdate::Rebuilt
+            } else {
+                *u == IndicatorUpdate::Appended
+            }
+        }));
+        println!("after append (len={}): {updates:?}", store.len());
 
         // Bridge SMA output and Volume output into standalone `ValueSeries`.
         let mut sma_series = ValueSeries::new();
@@ -99,48 +221,34 @@ fn main() {
         try_sync_plot_to_value_series(vol_plot, &store, vol_update, &mut vol_series)
             .expect("sync Volume into non-negative ValueSeries");
 
-        let last_atr = manager
-            .get_by_id(atr_id)
-            .unwrap()
-            .plot("atr")
-            .unwrap()
-            .values()
-            .last()
-            .copied()
-            .flatten();
+        let tail_of = |id, plot_id| {
+            manager
+                .get_by_id(id)
+                .and_then(|ind| ind.plot(plot_id))
+                .and_then(|plot| plot.values().last().copied().flatten())
+        };
         println!(
-            "tail values -> SMA(10)={:?}, ATR(14)={last_atr:?}, Volume={:?}",
+            "tail values -> SMA(10)={:?}, ATR(14)={:?}, Volume={:?}",
             sma_series.values().last().copied().flatten(),
+            tail_of(atr_id, "atr"),
             vol_series.values().last().copied().flatten()
         );
-        let macd_last = manager
-            .get_by_id(macd_id)
-            .unwrap()
-            .plot("macd")
-            .unwrap()
-            .values()
-            .last()
-            .copied()
-            .flatten();
-        let kdj_k_last = manager
-            .get_by_id(kdj_id)
-            .unwrap()
-            .plot("k")
-            .unwrap()
-            .values()
-            .last()
-            .copied()
-            .flatten();
-        let vwap_last = manager
-            .get_by_id(vwap_id)
-            .unwrap()
-            .plot("vwap")
-            .unwrap()
-            .values()
-            .last()
-            .copied()
-            .flatten();
-        println!("extra tail  -> MACD={macd_last:?}, KDJ.K={kdj_k_last:?}, VWAP={vwap_last:?}");
+        println!(
+            "oscillators -> MACD={:?}, KDJ.K={:?}, VWAP={:?}, CCI(20)={:?}, OBV={:?}",
+            tail_of(macd_id, "macd"),
+            tail_of(kdj_id, "k"),
+            tail_of(vwap_id, "vwap"),
+            tail_of(cci_id, "cci"),
+            tail_of(obv_id, "obv"),
+        );
+        println!(
+            "trend/cloud -> SuperTrend={:?}, Tenkan={:?}, SenkouA={:?}, Donchian.Mid={:?}, Custom.MidRange={:?}",
+            tail_of(st_id, "supertrend"),
+            tail_of(ich_id, "tenkan"),
+            tail_of(ich_id, "senkou_a"),
+            tail_of(dc_id, "middle"),
+            tail_of(custom_id, "mid_range"),
+        );
     });
 
     worker.join().expect("worker thread panicked");

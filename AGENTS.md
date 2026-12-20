@@ -26,8 +26,16 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
 - `crates/gpui-klinechart/examples/series_and_subpanes.rs`: `ValueSeries`,
   `MainSeriesAppearance` switching, multi-series/pinned subpanes, and moving a
   series between panes at runtime.
+- `crates/gpui-klinechart/examples/scales_and_custom_primitive.rs`: kernel
+  best-practice showcase for scale modes (`Linear`/`Logarithmic`/`Percentage`/
+  `IndexedTo100`), explicit scale base, axis invert, padding, hollow candles
+  with wick/border overrides, chrome visibility switches, custom
+  value/time formatters, pure scalar main series + prepend, per-point dynamic
+  series coloring, `ChartOptions`, programmatic zoom, host coordinate queries,
+  a custom interactive `Primitive`, and stateless `paint_chart_frame`.
 - `crates/gpui-klinechart-indicators/examples/headless_indicators.rs`: zero-UI
-  (`--no-default-features`) incremental indicators on a background thread.
+  (`--no-default-features`) background-thread example running all 14 built-in
+  indicators plus a custom incremental `Indicator` implementation.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
   showcase combining indicators, all 7 overlay primitives, interactive shapes,
   trading lines, and dark/light theme switching.
@@ -41,7 +49,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
 - `crates/gpui-klinechart-overlays/examples/overlays_playground.rs`: interactive
-  playground exercising the 6 interactive/annotation overlay primitives,
+  playground exercising the 6 interactive/annotation overlay primitives, an
+  `Atr(14)` subpane via `IndicatorOverlayController`, all 11 `ShapeKind`
+  variants (including `HorizontalRay`, `VerticalLine`, and `TextCallout`),
   reusable `ShapesInteractionHelper` 1/2/3-click drawing creation (`TrendLine`,
   `Ray`, `Rect`, `ParallelChannel`, `FibRetracement`, `FibExtension`,
   `PriceDateRange`), draggable order lines, `on_key_down` shortcuts (`Esc` /

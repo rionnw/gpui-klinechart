@@ -34,6 +34,7 @@ broker integration, storage, or runtime.
 ```bash
 cargo run -p gpui-klinechart --example single_kline
 cargo run -p gpui-klinechart --example series_and_subpanes
+cargo run -p gpui-klinechart --example scales_and_custom_primitive
 cargo run -p gpui-klinechart-indicators --no-default-features --example headless_indicators
 cargo run -p gpui-klinechart-overlays --example full_kline
 cargo run -p gpui-klinechart-overlays --example pane_legend

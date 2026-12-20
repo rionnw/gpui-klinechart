@@ -2,8 +2,10 @@
 //!
 //! Mounts all 6 official `Primitive` overlays (`BackgroundBandsPrimitive`,
 //! `WatermarkPrimitive`, `PriceLinePrimitive`, `MarksPrimitive`,
-//! `ShapesPrimitive` + `ShapesInteractionHelper`, and `TradingPrimitive`) and
-//! demonstrates 1/2/3-click drawing creation via `ShapesInteractionHelper`
+//! `ShapesPrimitive` + `ShapesInteractionHelper`, and `TradingPrimitive`) plus
+//! an `Atr(14)` subpane via `IndicatorOverlayController`. Demonstrates all 11
+//! `ShapeKind` variants (including `HorizontalRay`, `VerticalLine`, and
+//! `TextCallout`), 1/2/3-click drawing creation via `ShapesInteractionHelper`
 //! (`TrendLine`, `Ray`, `Rect`, `ParallelChannel`, `FibRetracement`,
 //! `FibExtension`, `PriceDateRange`), draggable order-line modification,
 //! keyboard shortcuts (`Esc` to cancel / restore drag / deselect,
@@ -18,6 +20,7 @@ use std::rc::Rc;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart_indicators::{Atr, IndicatorOverlayController};
 use gpui_klinechart_overlays::{
     BackgroundBand, BackgroundBandsPrimitive, BarMark, DrawingTool, ExecutionMark, MarkHit,
     MarkPosition, MarkShape, MarksPrimitive, OrderLine, PositionLine, PriceLineHit,
@@ -34,6 +37,7 @@ struct OrderDrag {
 
 struct OverlaysPlaygroundView {
     chart: Entity<KLineChart>,
+    _indicators: IndicatorOverlayController,
     shapes: Rc<RefCell<ShapesPrimitive>>,
     trading: Rc<RefCell<TradingPrimitive>>,
     helper: Rc<RefCell<ShapesInteractionHelper>>,
@@ -167,6 +171,22 @@ impl OverlaysPlaygroundView {
                 extend_right: false,
             }))
             .expect("valid fib retracement");
+            let mut ray_entity = ShapeEntity::new(ShapeKind::HorizontalRay {
+                anchor: ShapeAnchor::new(bars[82].timestamp, bars[82].low - 0.3),
+            });
+            ray_entity.style.label = Some("Support Ray".to_owned());
+            s.try_add(ray_entity).expect("valid horizontal ray");
+            let mut vline_entity = ShapeEntity::new(ShapeKind::VerticalLine {
+                timestamp: bars[65].timestamp,
+            });
+            vline_entity.style.label = Some("Session Open".to_owned());
+            s.try_add(vline_entity).expect("valid vertical line");
+            s.try_add(ShapeEntity::new(ShapeKind::TextCallout {
+                anchor: ShapeAnchor::new(bars[92].timestamp, bars[92].high + 0.8),
+                text: "Breakout Callout".to_owned(),
+                fill_color: None,
+            }))
+            .expect("valid text callout");
             s.set_selected(Some(trend));
         }
 
@@ -211,6 +231,7 @@ impl OverlaysPlaygroundView {
         ));
         let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
         let order_drag: Rc<RefCell<Option<OrderDrag>>> = Rc::new(RefCell::new(None));
+        let mut indicators = IndicatorOverlayController::new();
         let chart = cx.new(|_| KLineChart::new());
 
         cx.observe(&chart, |_, _, cx| cx.notify()).detach();
@@ -231,6 +252,14 @@ impl OverlaysPlaygroundView {
             chart
                 .try_set_bars(&bars, 0.08, cx)
                 .expect("demo bars are valid");
+            indicators
+                .try_add_indicator(
+                    chart,
+                    Box::new(Atr::new(14).expect("valid atr")),
+                    PaneId::named("atr"),
+                    cx,
+                )
+                .expect("mount ATR(14) subpane");
             chart.try_add_primitive(Box::new(bands), cx).unwrap();
             chart.try_add_primitive(Box::new(watermark), cx).unwrap();
             chart.try_add_primitive(Box::new(price_lines), cx).unwrap();
@@ -403,6 +432,7 @@ impl OverlaysPlaygroundView {
 
         Self {
             chart,
+            _indicators: indicators,
             shapes,
             trading,
             helper,
