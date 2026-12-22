@@ -7,8 +7,8 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    Bounds, Corners, Hsla, IntoElement, PathBuilder, Pixels, Styled as _, Window, canvas, fill,
-    linear_color_stop, linear_gradient, point, px, rgba, size,
+    Bounds, ContentMask, Corners, Hsla, IntoElement, PathBuilder, Pixels, Styled as _, Window,
+    canvas, fill, linear_color_stop, linear_gradient, point, px, rgba, size,
 };
 use gpui_klinechart::core::{ValueConstraint, fitted_value_range};
 use gpui_klinechart::{Color, LinePattern, LineStyle, LineType, TrendPalette};
@@ -19,6 +19,7 @@ const DEFAULT_LINE_WIDTH: f32 = 1.5;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
 const DEFAULT_FILL_BOTTOM_ALPHA: u8 = 0;
 const DEFAULT_PADDING_FRACTION: f64 = 0.08;
+const MAX_DASH_SEGMENTS: f64 = 2_048.0;
 
 /// Styling and layout configuration for [`Sparkline`] and [`paint_sparkline`].
 ///
@@ -104,12 +105,14 @@ impl SparklineStyle {
         self
     }
 
-    /// Sets the vertical gradient fill stops using the curve's RGB color and
-    /// explicit `top` / `bottom` alpha channels.
+    /// Sets the vertical gradient fill stop alphas, preserving existing RGB
+    /// channels when set or falling back to [`Self::line`]'s color.
     #[must_use]
     pub fn with_fill_alpha(mut self, top: u8, bottom: u8) -> Self {
-        self.fill_top_color = Some(self.line.color.with_alpha(top));
-        self.fill_bottom_color = Some(self.line.color.with_alpha(bottom));
+        let top_rgb = self.fill_top_color.unwrap_or(self.line.color);
+        let bottom_rgb = self.fill_bottom_color.unwrap_or(self.line.color);
+        self.fill_top_color = Some(top_rgb.with_alpha(top));
+        self.fill_bottom_color = Some(bottom_rgb.with_alpha(bottom));
         self
     }
 
@@ -337,26 +340,75 @@ fn for_each_run_point(
     }
 }
 
+fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32, f32)> {
+    let LinePattern::Dashed { dash, gap } = pattern else {
+        return None;
+    };
+    let dash_clamped = dash.max(1.0);
+    let gap_clamped = gap.max(1.0);
+    let step = f64::from(dash_clamped) + f64::from(gap_clamped);
+    if !estimated_span.is_finite() || step <= 0.0 || (estimated_span / step) > MAX_DASH_SEGMENTS {
+        return None;
+    }
+    Some((dash_clamped, gap_clamped))
+}
+
+fn estimate_curve_span(
+    values: &[f64],
+    denom: f64,
+    width: f64,
+    map_x: impl Fn(usize) -> f64,
+    map_y: impl Fn(f64) -> f64,
+    is_step: bool,
+) -> f64 {
+    let mut total = 0.0_f64;
+    for_each_finite_run(values, |run| {
+        if run.len() < 2 {
+            return;
+        }
+        let mut prev: Option<(f64, f64)> = None;
+        for_each_run_point(values, run, denom, width, |idx, value| {
+            let x = map_x(idx);
+            let y = map_y(value);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            if let Some((px_val, py_val)) = prev {
+                let dx = (x - px_val).abs();
+                let dy = (y - py_val).abs();
+                total += if is_step { dx + dy } else { dx.hypot(dy) };
+            }
+            prev = Some((x, y));
+        });
+    });
+    total
+}
+
 fn paint_reference_line(window: &mut Window, x0: f64, width: f64, y: f64, line: &LineStyle) {
     let color = color_to_hsla(line.color);
+    let paint_solid = |window: &mut Window| {
+        let h = f64::from(line.width).max(0.5);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(x0 as f32), px((y - h * 0.5) as f32)),
+                size(px(width as f32), px(h as f32)),
+            ),
+            color,
+        ));
+    };
     match line.pattern {
-        LinePattern::Solid => {
-            let h = f64::from(line.width).max(0.5);
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x0 as f32), px((y - h * 0.5) as f32)),
-                    size(px(width as f32), px(h as f32)),
-                ),
-                color,
-            ));
-        }
-        LinePattern::Dashed { dash, gap } => {
-            let mut builder = PathBuilder::stroke(px(line.width));
-            builder = builder.dash_array(&[px(dash), px(gap)]);
-            builder.move_to(point(px(x0 as f32), px(y as f32)));
-            builder.line_to(point(px((x0 + width) as f32), px(y as f32)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
+        LinePattern::Solid => paint_solid(window),
+        LinePattern::Dashed { .. } => {
+            if let Some((dash, gap)) = resolve_dash_array(line.pattern, width) {
+                let mut builder = PathBuilder::stroke(px(line.width));
+                builder = builder.dash_array(&[px(dash), px(gap)]);
+                builder.move_to(point(px(x0 as f32), px(y as f32)));
+                builder.line_to(point(px((x0 + width) as f32), px(y as f32)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            } else {
+                paint_solid(window);
             }
         }
         _ => {}
@@ -367,7 +419,8 @@ fn paint_reference_line(window: &mut Window, x0: f64, width: f64, y: f64, line: 
 /// canvas primitives.
 ///
 /// Paint never panics and silently returns when `style` fails validation or
-/// when `bounds` is non-finite or empty. No background or border is painted.
+/// when `bounds` is non-finite or empty. All output is masked to `bounds`, and
+/// no background or border is painted.
 pub fn paint_sparkline(
     values: &[f64],
     style: &SparklineStyle,
@@ -413,21 +466,111 @@ pub fn paint_sparkline(
     let map_y = |value: f64| -> f64 { y0 + inset + ((max_val - value) / span) * usable_h };
     let is_step = style.line.line_type == LineType::Step;
 
-    // 1. Gradient fill polygons (runs with >= 2 points only).
-    if let (Some(top), Some(bottom)) = (style.fill_top_color, style.fill_bottom_color)
-        && (top.a() > 0 || bottom.a() > 0)
-        && values.len() >= 2
-    {
-        let mut fill_builder = PathBuilder::fill();
-        let mut has_polygon = false;
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // 1. Gradient fill polygons (runs with >= 2 points only).
+        if let (Some(top), Some(bottom)) = (style.fill_top_color, style.fill_bottom_color)
+            && (top.a() > 0 || bottom.a() > 0)
+            && values.len() >= 2
+        {
+            let mut fill_builder = PathBuilder::fill();
+            let mut has_polygon = false;
+            for_each_finite_run(values, |run| {
+                if run.len() < 2 {
+                    return;
+                }
+                let mut run_points = 0usize;
+                let mut prev_y = 0.0_f64;
+                let mut last_x = 0.0_f64;
+                let mut first_pt: Option<(f64, f64)> = None;
+                for_each_run_point(values, run, denom, width, |idx, value| {
+                    let x = map_x(idx);
+                    let y = map_y(value);
+                    if !x.is_finite() || !y.is_finite() {
+                        return;
+                    }
+                    if run_points == 0 {
+                        first_pt = Some((x, y));
+                    } else {
+                        if run_points == 1
+                            && let Some((fx, fy)) = first_pt
+                        {
+                            fill_builder.move_to(point(px(fx as f32), px(bottom_y as f32)));
+                            fill_builder.line_to(point(px(fx as f32), px(fy as f32)));
+                        }
+                        if is_step {
+                            fill_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                        }
+                        fill_builder.line_to(point(px(x as f32), px(y as f32)));
+                    }
+                    prev_y = y;
+                    last_x = x;
+                    run_points += 1;
+                });
+                if run_points >= 2 {
+                    fill_builder.line_to(point(px(last_x as f32), px(bottom_y as f32)));
+                    fill_builder.close();
+                    has_polygon = true;
+                }
+            });
+            if has_polygon && let Ok(path) = fill_builder.build() {
+                let gradient = linear_gradient(
+                    180.0,
+                    linear_color_stop(color_to_hsla(top), 0.0),
+                    linear_color_stop(color_to_hsla(bottom), 1.0),
+                );
+                window.paint_path(path, gradient);
+            }
+        }
+
+        // 2. Optional horizontal reference line clipped vertically to bounds.
+        if let Some((ref_val, ref ref_line)) = style.reference_line {
+            let ref_y = map_y(ref_val);
+            if ref_y.is_finite() && ref_y >= y0 && ref_y <= bottom_y {
+                paint_reference_line(window, x0, width, ref_y, ref_line);
+            }
+        }
+
+        if values.is_empty() {
+            return;
+        }
+
+        // 3. Curve stroke and crisp dots for isolated single-point runs.
+        let stroke_color = color_to_hsla(style.line.color);
+        let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
+        if matches!(style.line.pattern, LinePattern::Dashed { .. }) {
+            let curve_span = estimate_curve_span(values, denom, width, map_x, map_y, is_step);
+            if let Some((dash, gap)) = resolve_dash_array(style.line.pattern, curve_span) {
+                stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
+            }
+        }
+        let mut has_stroke = false;
+        let dot_diameter = (style.line.width * 2.0)
+            .max(3.0)
+            .min(width as f32)
+            .min(height as f32);
+
         for_each_finite_run(values, |run| {
-            if run.len() < 2 {
+            if run.len() == 1 {
+                let idx = run.start;
+                let x = map_x(idx);
+                let y = map_y(values[idx]);
+                if x.is_finite() && y.is_finite() && dot_diameter > 0.0 {
+                    let half = f64::from(dot_diameter) * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px((x - half) as f32), px((y - half) as f32)),
+                                size(px(dot_diameter), px(dot_diameter)),
+                            ),
+                            stroke_color,
+                        )
+                        .corner_radii(Corners::all(px(dot_diameter * 0.5))),
+                    );
+                }
                 return;
             }
             let mut run_points = 0usize;
             let mut prev_y = 0.0_f64;
-            let mut last_x = 0.0_f64;
-            let mut first_pt: Option<(f64, f64)> = None;
             for_each_run_point(values, run, denom, width, |idx, value| {
                 let x = map_x(idx);
                 let y = map_y(value);
@@ -435,108 +578,23 @@ pub fn paint_sparkline(
                     return;
                 }
                 if run_points == 0 {
-                    first_pt = Some((x, y));
+                    stroke_builder.move_to(point(px(x as f32), px(y as f32)));
                 } else {
-                    if run_points == 1
-                        && let Some((fx, fy)) = first_pt
-                    {
-                        fill_builder.move_to(point(px(fx as f32), px(bottom_y as f32)));
-                        fill_builder.line_to(point(px(fx as f32), px(fy as f32)));
-                    }
                     if is_step {
-                        fill_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                        stroke_builder.line_to(point(px(x as f32), px(prev_y as f32)));
                     }
-                    fill_builder.line_to(point(px(x as f32), px(y as f32)));
+                    stroke_builder.line_to(point(px(x as f32), px(y as f32)));
+                    has_stroke = true;
                 }
                 prev_y = y;
-                last_x = x;
                 run_points += 1;
             });
-            if run_points >= 2 {
-                fill_builder.line_to(point(px(last_x as f32), px(bottom_y as f32)));
-                fill_builder.close();
-                has_polygon = true;
-            }
         });
-        if has_polygon && let Ok(path) = fill_builder.build() {
-            let gradient = linear_gradient(
-                180.0,
-                linear_color_stop(color_to_hsla(top), 0.0),
-                linear_color_stop(color_to_hsla(bottom), 1.0),
-            );
-            window.paint_path(path, gradient);
+
+        if has_stroke && let Ok(path) = stroke_builder.build() {
+            window.paint_path(path, stroke_color);
         }
-    }
-
-    // 2. Optional horizontal reference line clipped vertically to bounds.
-    if let Some((ref_val, ref ref_line)) = style.reference_line {
-        let ref_y = map_y(ref_val);
-        if ref_y.is_finite() && ref_y >= y0 && ref_y <= bottom_y {
-            paint_reference_line(window, x0, width, ref_y, ref_line);
-        }
-    }
-
-    if values.is_empty() {
-        return;
-    }
-
-    // 3. Curve stroke and crisp dots for isolated single-point runs.
-    let stroke_color = color_to_hsla(style.line.color);
-    let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
-    if let LinePattern::Dashed { dash, gap } = style.line.pattern {
-        stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
-    }
-    let mut has_stroke = false;
-    let dot_diameter = (style.line.width * 2.0)
-        .max(3.0)
-        .min(width as f32)
-        .min(height as f32);
-
-    for_each_finite_run(values, |run| {
-        if run.len() == 1 {
-            let idx = run.start;
-            let x = map_x(idx);
-            let y = map_y(values[idx]);
-            if x.is_finite() && y.is_finite() && dot_diameter > 0.0 {
-                let half = f64::from(dot_diameter) * 0.5;
-                window.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(px((x - half) as f32), px((y - half) as f32)),
-                            size(px(dot_diameter), px(dot_diameter)),
-                        ),
-                        stroke_color,
-                    )
-                    .corner_radii(Corners::all(px(dot_diameter * 0.5))),
-                );
-            }
-            return;
-        }
-        let mut run_points = 0usize;
-        let mut prev_y = 0.0_f64;
-        for_each_run_point(values, run, denom, width, |idx, value| {
-            let x = map_x(idx);
-            let y = map_y(value);
-            if !x.is_finite() || !y.is_finite() {
-                return;
-            }
-            if run_points == 0 {
-                stroke_builder.move_to(point(px(x as f32), px(y as f32)));
-            } else {
-                if is_step {
-                    stroke_builder.line_to(point(px(x as f32), px(prev_y as f32)));
-                }
-                stroke_builder.line_to(point(px(x as f32), px(y as f32)));
-                has_stroke = true;
-            }
-            prev_y = y;
-            run_points += 1;
-        });
     });
-
-    if has_stroke && let Ok(path) = stroke_builder.build() {
-        window.paint_path(path, stroke_color);
-    }
 }
 
 /// Stateless GPUI element rendering a transparent sparkline sized to fill its
@@ -723,6 +781,76 @@ mod tests {
     }
 
     #[test]
+    fn builder_interactions_preserve_custom_fill_rgb_and_update_line_width() {
+        let base_color = Color::from_rgb_hex(0x26a69a);
+        let custom_top = Color::from_rgb_hex(0x112233);
+        let custom_bottom = Color::from_rgb_hex(0x445566);
+
+        let styled = SparklineStyle::area(base_color)
+            .with_line_width(2.5)
+            .with_fill_colors(custom_top, custom_bottom)
+            .with_fill_alpha(120, 12);
+        assert_eq!(styled.line.width, 2.5);
+        assert_eq!(styled.fill_top_color, Some(custom_top.with_alpha(120)));
+        assert_eq!(styled.fill_bottom_color, Some(custom_bottom.with_alpha(12)));
+
+        let cleared = styled.without_fill();
+        assert_eq!(cleared.fill_top_color, None);
+        assert_eq!(cleared.fill_bottom_color, None);
+
+        let restored = cleared.with_fill_alpha(80, 0);
+        assert_eq!(restored.fill_top_color, Some(base_color.with_alpha(80)));
+        assert_eq!(restored.fill_bottom_color, Some(base_color.with_alpha(0)));
+    }
+
+    #[test]
+    fn vertical_range_returns_none_on_extreme_overflow() {
+        let style = SparklineStyle::default();
+        assert_eq!(resolve_vertical_range(&[-f64::MAX, f64::MAX], &style), None);
+    }
+
+    #[test]
+    fn dash_array_clamps_small_values_and_falls_back_when_segments_exceed_cap() {
+        let tiny = LinePattern::Dashed {
+            dash: 0.001,
+            gap: 0.001,
+        };
+        assert_eq!(resolve_dash_array(tiny, 120.0), Some((1.0, 1.0)));
+        assert_eq!(resolve_dash_array(tiny, 5_000.0), None);
+        assert_eq!(resolve_dash_array(LinePattern::Solid, 120.0), None);
+    }
+
+    #[test]
+    fn dense_runs_with_gaps_inside_single_pixel_column_preserve_extremes() {
+        // 1000 slots over width=10 -> column 0 spans indices 0..100.
+        // Place two separate finite runs inside column 0 split by NaN.
+        let mut values = vec![10.0_f64; 1_000];
+        values[20] = 50.0;
+        values[40] = f64::NAN;
+        values[60] = -25.0;
+
+        let width = 10.0;
+        let (_, denom) = slot_denom(values.len(), None);
+        let mut runs = Vec::new();
+        for_each_finite_run(&values, |r| runs.push(r));
+        assert_eq!(runs, vec![0..40, 41..1_000]);
+
+        let mut run_pts = Vec::new();
+        for run in runs {
+            let mut pts = Vec::new();
+            for_each_run_point(&values, run, denom, width, |idx, val| {
+                pts.push((idx, val));
+            });
+            run_pts.push(pts);
+        }
+        assert!(run_pts[0].iter().any(|&(i, v)| i == 20 && v == 50.0));
+        assert!(run_pts[0].iter().all(|&(i, _)| i < 40));
+        assert!(run_pts[1].iter().any(|&(i, v)| i == 60 && v == -25.0));
+        assert!(run_pts[1].iter().all(|&(i, _)| i >= 41));
+        assert!(run_pts[0].len() + run_pts[1].len() <= (width.ceil() as usize + 1) * 4);
+    }
+
+    #[test]
     fn step_and_dashed_styles_validate() {
         let mut line = LineStyle::default();
         line.line_type = LineType::Step;
@@ -757,14 +885,14 @@ mod tests {
     }
 
     struct SmokeView {
-        cases: Vec<(Vec<f64>, SparklineStyle)>,
+        cases: Vec<(f32, f32, Vec<f64>, SparklineStyle)>,
     }
 
     impl Render for SmokeView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let mut root = div().flex().flex_col().size_full();
-            for (vals, style) in self.cases.iter().cloned() {
-                root = root.child(div().w(px(120.0)).h(px(40.0)).child(sparkline(vals, style)));
+            for (w, h, vals, style) in self.cases.iter().cloned() {
+                root = root.child(div().w(px(w)).h(px(h)).child(sparkline(vals, style)));
             }
             root
         }
@@ -777,30 +905,82 @@ mod tests {
             dash: 3.0,
             gap: 3.0,
         };
+        let mut tiny_dash_line = LineStyle::default();
+        tiny_dash_line.pattern = LinePattern::Dashed {
+            dash: 0.001,
+            gap: 0.001,
+        };
         let mut step_style = SparklineStyle::area(Color::from_rgb_hex(0x58a6ff));
         step_style.line.line_type = LineType::Step;
+        let mut tiny_dash_style = SparklineStyle::line(Color::from_rgb_hex(0x58a6ff));
+        tiny_dash_style.line = tiny_dash_line;
         let dense: Vec<f64> = (0..600)
             .map(|i| 100.0 + (i as f64 * 0.1).sin() * 5.0)
             .collect();
+        let jagged: Vec<f64> = (0..300)
+            .map(|i| if i % 2 == 0 { 0.0 } else { 100.0 })
+            .collect();
 
         let cases = vec![
-            (vec![], SparklineStyle::default()),
+            (120.0, 40.0, vec![], SparklineStyle::default()),
             (
+                120.0,
+                40.0,
                 vec![],
                 SparklineStyle::default()
                     .with_value_range(90.0, 110.0)
                     .with_reference_line(100.0, ref_line),
             ),
-            (vec![42.0], SparklineStyle::default()),
-            (vec![0.0, 0.0, 0.0], SparklineStyle::default()),
+            (120.0, 40.0, vec![42.0], SparklineStyle::default()),
+            (120.0, 40.0, vec![0.0, 0.0, 0.0], SparklineStyle::default()),
             (
+                120.0,
+                40.0,
                 vec![10.0, 11.0, f64::NAN, 12.0, f64::INFINITY, 13.0, 14.0],
                 SparklineStyle::default().with_total_slots(16),
             ),
-            (dense, step_style.with_reference_line(100.0, ref_line)),
+            (
+                120.0,
+                40.0,
+                dense,
+                step_style.with_reference_line(100.0, ref_line),
+            ),
+            // Narrow value_range forces data and reference line outside bounds (masked).
+            (
+                120.0,
+                40.0,
+                vec![0.0, 50.0, 100.0, 150.0],
+                SparklineStyle::default()
+                    .with_value_range(60.0, 80.0)
+                    .with_reference_line(10.0, ref_line),
+            ),
+            // Huge line width relative to box height (masked).
+            (
+                120.0,
+                40.0,
+                vec![10.0, 20.0, 5.0, 30.0],
+                SparklineStyle::default().with_line_width(40.0),
+            ),
+            // Invalid style returns silently.
+            (
+                120.0,
+                40.0,
+                vec![10.0, 20.0],
+                SparklineStyle::default().with_line_width(0.0),
+            ),
+            // Tiny dash values clamp and fall back to solid without blowing up.
+            (
+                120.0,
+                40.0,
+                jagged,
+                tiny_dash_style.with_reference_line(50.0, tiny_dash_line),
+            ),
+            // Zero-sized bounds return silently.
+            (0.0, 0.0, vec![10.0, 20.0], SparklineStyle::default()),
+            (120.0, 0.0, vec![10.0, 20.0], SparklineStyle::default()),
         ];
 
-        let window = cx.open_window(size(px(200.0), px(300.0)), |_w, _cx| SmokeView { cases });
+        let window = cx.open_window(size(px(200.0), px(600.0)), |_w, _cx| SmokeView { cases });
         cx.update_window(window.into(), |_, window, cx| {
             let _ = window.draw(cx);
         })

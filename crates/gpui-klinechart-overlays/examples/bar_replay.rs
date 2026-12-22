@@ -20,7 +20,7 @@ const START_TS_MS: i64 = 1_764_518_400_000;
 const STEP_5M_MS: i64 = 300_000;
 const TOTAL_BARS: usize = 240;
 const INITIAL_BARS: usize = 80;
-const SPEEDS: &[(u32, &str)] = &[(5, "1x"), (2, "2x"), (1, "5x")];
+const SPEEDS: &[(u32, &str)] = &[(4, "1x"), (2, "2x"), (1, "4x")];
 
 struct BarReplayView {
     archive: Vec<Bar>,
@@ -92,6 +92,7 @@ impl BarReplayView {
             chart.try_add_primitive(Box::new(main_legend), cx).unwrap();
             chart.try_add_primitive(Box::new(vol_legend), cx).unwrap();
             chart.try_add_primitive(Box::new(rsi_legend), cx).unwrap();
+            chart.fit_content(cx);
         });
 
         let _task = cx.spawn(async move |weak, cx| {
@@ -194,6 +195,7 @@ impl BarReplayView {
                 self.indicators
                     .try_sync_into(chart, cx)
                     .expect("sync indicators after reset");
+                chart.fit_content(cx);
             });
         });
         cx.notify();

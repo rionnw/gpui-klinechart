@@ -440,7 +440,7 @@ fn build_rows() -> Vec<WatchlistRow> {
             price_text: "13.00",
             change_amt: 0.82,
             change_text: "+0.82",
-            change_pct_text: "+6.77%",
+            change_pct_text: "+6.73%",
             period_pct: 18.40,
             period_text: "+18.40%",
             prev_close: 12.18,
