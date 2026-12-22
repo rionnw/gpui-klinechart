@@ -10,7 +10,7 @@ A standalone, embeddable **cross-platform GPUI K-line chart component library**
 for Rust desktop applications. It is independent of any trading terminal,
 broker integration, storage, or runtime.
 
-> Early development (`0.1.0`): public APIs are not stable before `1.0.0`.
+> Early development (`0.2.0`): public APIs are not stable before `1.0.0`.
 
 ## GPUI & `gpui-kit` Compatibility
 
@@ -29,8 +29,8 @@ the library never reads host or global theme state.
 | --- | --- | --- | --- | --- |
 | `gpui-klinechart-core` | [crates.io](https://crates.io/crates/gpui-klinechart-core) · [docs.rs](https://docs.rs/gpui-klinechart-core) | Framework-agnostic K-line engine: columnar `BarStore`, scalar `ValueSeries`, time/value scales & projections, view-time filtering | `thiserror` | `serde` |
 | `gpui-klinechart` | [crates.io](https://crates.io/crates/gpui-klinechart) · [docs.rs](https://docs.rs/gpui-klinechart) | GPUI component (`KLineChart`), multi-pane renderer, crosshair/magnet, `Primitive` extension slot, `ChartStyle`, `prelude` | `gpui-klinechart-core`, `gpui-kit` (no `component`), `thiserror` | `serde` (enables `gpui-klinechart-core/serde`) |
-| `gpui-klinechart-indicators` | [crates.io](https://crates.io/crates/gpui-klinechart-indicators) · [docs.rs](https://docs.rs/gpui-klinechart-indicators) | Pure `Send` incremental indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`, `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`) and `IndicatorManager` | `gpui-klinechart-core`, `thiserror` (zero GPUI) | `chart` (`IndicatorOverlayController`, enables `gpui-klinechart` + `gpui-kit`) |
-| `gpui-klinechart-overlays` | [crates.io](https://crates.io/crates/gpui-klinechart-overlays) · [docs.rs](https://docs.rs/gpui-klinechart-overlays) | Official `Primitive` overlays built solely on `gpui-klinechart`'s public API | `gpui-klinechart`, `gpui-kit`, `thiserror` | `serde` (enables `gpui-klinechart/serde`); default-on overlay features: `background`, `watermark`, `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`, `band-fill`, `volume-profile` |
+| `gpui-klinechart-indicators` | [crates.io](https://crates.io/crates/gpui-klinechart-indicators) · [docs.rs](https://docs.rs/gpui-klinechart-indicators) | Pure `Send` incremental indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`, `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`, `StochRsi`, `Adx`, `ParabolicSar`, `KeltnerChannel`, `WilliamsR`), `DerivedIndicator`, and `IndicatorManager` | `gpui-klinechart-core`, `thiserror` (zero GPUI) | `chart` (`IndicatorOverlayController`, enables `gpui-klinechart` + `gpui-kit`) |
+| `gpui-klinechart-overlays` | [crates.io](https://crates.io/crates/gpui-klinechart-overlays) · [docs.rs](https://docs.rs/gpui-klinechart-overlays) | Official `Primitive` overlays built solely on `gpui-klinechart`'s public API | `gpui-klinechart`, `gpui-kit`, `thiserror` | `serde` (enables `gpui-klinechart/serde`); default-on overlay features: `background`, `watermark`, `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`, `band-fill`, `volume-profile`, `crosshair-action` |
 
 ## Quick Start (5 minutes)
 
@@ -39,7 +39,7 @@ Add the chart crate and `gpui-kit` (engine only, no `component` feature) to
 
 ```toml
 [dependencies]
-gpui-klinechart = "0.1"
+gpui-klinechart = "0.2"
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 ```
 
@@ -127,8 +127,8 @@ cargo run -p gpui-klinechart --example stateless_frame_preview           # Read-
 ### `gpui-klinechart-indicators`
 
 ```bash
-cargo run -p gpui-klinechart-indicators --no-default-features --example headless_indicators         # Zero-UI thread with all 14 indicators + custom Indicator
-cargo run -p gpui-klinechart-indicators --features chart --example chart_indicators_gallery         # Interactive toggle gallery for all 14 built-in indicators
+cargo run -p gpui-klinechart-indicators --no-default-features --example headless_indicators         # Zero-UI thread with all 19 indicators + DerivedIndicator + custom Indicator
+cargo run -p gpui-klinechart-indicators --features chart --example chart_indicators_gallery         # Interactive toggle gallery for all 19 built-in indicators + DerivedIndicator
 ```
 
 ### `gpui-klinechart-overlays`
@@ -136,10 +136,10 @@ cargo run -p gpui-klinechart-indicators --features chart --example chart_indicat
 ```bash
 cargo run -p gpui-klinechart-overlays --example full_kline               # Full 4-crate showcase with indicators and core overlays
 cargo run -p gpui-klinechart-overlays --example pane_legend              # Multi-pane LegendPrimitive, crosshair tracking, pane reordering
-cargo run -p gpui-klinechart-overlays --example multi_chart_sync         # Linked 5m/15m/1h charts with crosshair, viewport, and theme sync
+cargo run -p gpui-klinechart-overlays --example multi_chart_sync         # Linked 5m/15m/1h charts via EventEmitter<ChartEvent> (crosshair, viewport, theme)
 cargo run -p gpui-klinechart-overlays --example history_pagination       # Lazy left-edge try_prepend_bars and session time-range filtering
-cargo run -p gpui-klinechart-overlays --example drawing_tools            # All 10 ShapeKind variants (11 seeded), ShapesInteractionHelper, Stay Drawing, Esc/Delete
-cargo run -p gpui-klinechart-overlays --example trading_orders           # TradingPrimitive (positions/orders/fills) + PriceLinePrimitive
+cargo run -p gpui-klinechart-overlays --example drawing_tools            # All 13 ShapeKind variants, ShapesInteractionHelper, Undo/Redo, Magnet, Stay Drawing, Esc/Delete
+cargo run -p gpui-klinechart-overlays --example trading_orders           # TradingPrimitive + TradingInteractionHelper + PriceLinePrimitive + CrosshairActionPrimitive
 cargo run -p gpui-klinechart-overlays --example annotations_and_bands    # BackgroundBands, Watermark, Marks, Extremes, and BandFill clouds
 cargo run -p gpui-klinechart-overlays --example volume_profile           # VPVR (VisibleRange/Range/Sessions, Left/Right, POC tag, Log/invert)
 cargo run -p gpui-klinechart-overlays --example subsecond_ticks          # 500ms/100ms live tick stream, HH:MM:SS.mmm axis, ms countdown
@@ -180,7 +180,7 @@ cargo test -p gpui-klinechart-indicators --no-default-features
 cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
 RUSTDOCFLAGS="-D warnings" cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
 cargo test -p gpui-klinechart-overlays --no-default-features
-for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
 cargo test --workspace --doc --all-features

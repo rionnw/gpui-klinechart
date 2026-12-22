@@ -13,8 +13,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `LineStyle`, `LineStyleOverrides`, `SeriesAppearance`, and `Primitive`.
 - `gpui-klinechart-indicators`: pure `Send` incremental `Indicator`
   implementations (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`,
-  `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`), `IndicatorManager`,
-  and optional `chart`-gated `IndicatorOverlayController`.
+  `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`, `StochRsi`,
+  `Adx`, `ParabolicSar`, `KeltnerChannel`, `WilliamsR`), `DerivedIndicator`,
+  `IndicatorManager`, and optional `chart`-gated `IndicatorOverlayController`.
 - `gpui-klinechart-overlays`: official `Primitive` overlays built exclusively
   on `gpui-klinechart`'s public extension surface (`BackgroundBandsPrimitive`,
   `WatermarkPrimitive`, `LegendPrimitive`, `PriceLinePrimitive`,
@@ -49,12 +50,13 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   watchlist thumbnail grid rendered with `ChartFrame` + `paint_chart_frame`
   (Candlestick, Hollow Candles, Area, Baseline).
 - `crates/gpui-klinechart-indicators/examples/headless_indicators.rs`: zero-UI
-  (`--no-default-features`) background-thread example running all 14 built-in
-  indicators plus a custom incremental `Indicator` implementation.
+  (`--no-default-features`) background-thread example running all 19 built-in
+  indicators plus `DerivedIndicator` and a custom incremental `Indicator`
+  implementation.
 - `crates/gpui-klinechart-indicators/examples/chart_indicators_gallery.rs`:
   interactive `IndicatorOverlayController` gallery (`--features chart`, zero
-  overlays dep) toggling all 14 built-in indicators with live ticks and theme
-  switching.
+  overlays dep) toggling all 19 built-in indicators plus `DerivedIndicator`
+  with live ticks and theme switching.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
   showcase combining indicators, 7 of the 11 overlay primitives, interactive
   shapes, trading lines, and dark/light theme switching.
@@ -68,9 +70,10 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
 - `crates/gpui-klinechart-overlays/examples/drawing_tools.rs`: interactive
-  `ShapesPrimitive` + `ShapesInteractionHelper` workbench pre-seeding 11 shapes
-  covering all 10 `ShapeKind` variants, `DrawingTool` toolbar (including
-  `ExtendedLine`), `Stay Drawing`, axis tags/highlights, `Esc`, and `Delete`.
+  `ShapesPrimitive` + `ShapesInteractionHelper` workbench covering all 13
+  `ShapeKind` variants, `DrawingTool` toolbar (including `ExtendedLine`),
+  Undo/Redo, `Magnet`, `Stay Drawing`, axis tags/highlights, `Esc`, and
+  `Delete`.
 - `crates/gpui-klinechart-overlays/examples/trading_orders.rs`: interactive
   `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
   Cancel, `Esc` drag restore, executions, category toggles) and

@@ -6,6 +6,94 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+
+- **`gpui-klinechart` (kernel)**:
+  - Multi-value scales per pane (`ValueScaleId::{Right, Left, Overlay}`) with
+    symmetric `*_for` scale configuration and coordinate projection APIs.
+  - Built-in keyboard navigation (`ChartOptions::{enable_keyboard_navigation,
+    keyboard_pan_bars, keyboard_zoom_factor}`).
+  - Post-layout geometry snapshot (`ChartLayoutMetrics`,
+    `KLineChart::layout_metrics()`) and chart-local coordinate queries
+    (`window_to_local`, `local_to_window`, `time_to_local_x`,
+    `logical_to_local_x`, `local_x_to_logical`, `local_x_to_time`,
+    `value_to_local_y(_for)`, `local_y_to_value(_for)`, `pane_at_local_y`).
+  - Native GPUI `EventEmitter<ChartEvent>` (`ViewportChanged`,
+    `CrosshairChanged`, `Clicked`, `DoubleClicked`, `ContextMenu`,
+    `PointerLeft`, and opt-in `PointerMoved` gated by
+    `ChartOptions::emit_pointer_move_events`, default `false`) alongside legacy
+    single-slot callback setters.
+  - `ChartPointerEvent::{local_position, value_to_y, value_to_local_y}` reusing
+    the already-built `ValueProjection` (window Y and chart-local Y).
+  - `PinnedCrosshair` (`try_set_pinned_crosshair`, `clear_pinned_crosshair`,
+    `pinned_crosshair`, `ChartFrame::with_pinned_crosshair`) supporting full
+    `(pane, Some(timestamp), value)` and value-only `(pane, None, value)` pins.
+  - `TimeZoneOffsetResolver` (`ChartStyle` / `ChartStyleOverrides`,
+    `#[serde(skip)]`) for dynamic DST-aware timezone boundary selection and
+    label formatting with ABA-safe `Weak`-keyed tick caching.
+  - `MainSeriesStyle::HollowCandlestick` /
+    `MainSeriesAppearance::HollowCandlestick` (independent of
+    `ChartStyle::hollow_up_candles`).
+  - `ChartStyle::tabular_nums` (`tnum=1`, default `true`, with
+    `ChartStyleOverrides::with_tabular_nums`) threaded through `TextShapeCache`
+    and axis width measurement, plus expanded grid, pane separator, crosshair,
+    and last-price style controls.
+  - `PrimitiveLayer::AboveCrosshair` (Stage 12 painting after crosshair,
+    topmost hit-testing) and read-only crosshair/cursor getters on
+    `PrimitivePaintContext` (`crosshair_pane`, `crosshair_y`,
+    `crosshair_value`, `is_crosshair_pinned`, `cursor_position`).
+  - `KLineChart::pane_weight(&PaneId)` read-only accessor.
+- **`gpui-klinechart-indicators`**:
+  - 5 new pure `Send` incremental indicators (`Adx`, `KeltnerChannel`,
+    `ParabolicSar`, `StochRsi`, `WilliamsR`) — 19 built-in indicators total.
+  - `DerivedIndicator` and `SmoothingMethod` (`try_sma_series`,
+    `try_ema_series`) for indicator-on-indicator smoothing.
+  - `IndicatorOverlayController::indicator_id_for_series`.
+- **`gpui-klinechart-overlays`**:
+  - `TradingStyle`, `TradingCardStyle`, `TradingCardAlign`,
+    `TradingInteractionHelper`, and `TradingAction` (order drag/snap/rollback
+    and button action dispatch).
+  - `LegendStyle`, `LegendAnchor`, and interactive `LegendHit::parse` (with
+    `tabular_nums`-aware hit caching).
+  - New `ShapeKind` / `DrawingTool` variants (`RiskReward` / `LongPosition` /
+    `ShortPosition`, `Arrow`, `Polyline`, `TextCallout`, `Eraser`), Undo/Redo
+    history, 4 external recorded edit methods (`try_add_recorded`,
+    `try_mutate_recorded`, `remove_recorded`, `duplicate_recorded`),
+    `ShapeInteractionOutcome` (`handle_pointer_event_outcome`,
+    `handle_key_down_outcome`), tiered `MagnetMode::{Off, Weak, Strong}` with
+    `snap_anchor_to_store_weak` and automatic `event.value_to_y` fallback
+    (excluding `LeftValueAxis`), atomic `try_mutate`, `duplicate`, read-only
+    `set_visibility_filter`, and `ShapeKind` / `ShapeEntity` metadata
+    (`supports_fill`, `supports_fill_alpha`, `supports_label`,
+    `effective_fill_color`).
+  - New default-on `crosshair-action` feature (`CrosshairActionPrimitive`,
+    `CrosshairActionStyle`, `CrosshairActionHit`) operating on
+    `PrimitiveLayer::AboveCrosshair`.
+  - Consistent `is_visible()` / `set_visible(bool)` parity across all 11
+    official overlays.
+  - Expanded `VolumeProfileStyle`, `PriceLineSpec`, and `ShapeStyle` overrides.
+
+### Fixed
+
+- Temporary magnet uses the platform secondary modifier (`Cmd` on macOS,
+  `Ctrl` on Windows/Linux) to avoid macOS `Ctrl+Click` context-menu conflicts;
+  `Shift` axis locking is scoped cleanly to line tools.
+- Left-button `DoubleClick` delivery during `ActiveDrag::ExternalCapture` and
+  single edge-triggered `PointerLeft` emission on normal-drag-out / implicit
+  release.
+- Midnight DST spring-forward and fall-back boundary parity in the `> 4096`-bar
+  fast time-axis scan.
+- Cross-pane `ShapeId` isolation on `Eraser`, `DoubleClick`, and `Select` hits;
+  effective-visibility gating on `Delete`, `DoubleClick`, and `Eraser`.
+- `TradingInteractionHelper` mid-drag visibility/draggable cancellation and
+  rollback; `pane_legend` series removal lookup via `indicator_id_for_series`.
+- Automated real-window E2E & GPU screenshot verification harness
+  (`scripts/verify-examples.py`), refactored `multi_chart_sync`
+  (`EventEmitter<ChartEvent>`) and `trading_orders`
+  (`TradingInteractionHelper` + `CrosshairActionPrimitive`) examples.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
