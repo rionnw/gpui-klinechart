@@ -22,6 +22,9 @@ this project adheres to Semantic Versioning (public APIs are not stable before
     `HistogramStyle::with_trend_palette`,
     `HistogramStyleOverrides::with_trend_palette`, and
     `BaselineStyle::with_trend_palette` (preserving all 4 gradient stop alphas).
+  - Configurable candlestick body width ratio `ChartStyle::candle_width_ratio`
+    (default `0.64`, valid range `(0.0, 1.0]`) and
+    `ChartStyleOverrides::with_candle_width_ratio`.
   - Read-only chart data queries on `KLineChart`: `bar_at_timestamp`,
     `bar_at_view_index`, `visible_bar_range`, and `visible_value_range`
     (sharing `ChartRuntime::main_series_raw_bounds` with `fit_primary_pane`).

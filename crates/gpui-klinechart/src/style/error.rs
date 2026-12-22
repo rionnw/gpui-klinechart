@@ -41,8 +41,8 @@ pub enum StyleError {
         /// Rejected value.
         value: f64,
     },
-    /// A histogram width ratio must be finite and within `(0, 1]`.
-    #[error("histogram width_ratio must be in (0, 1], got {value}")]
+    /// A candlestick or histogram width ratio must be finite and within `(0, 1]`.
+    #[error("width ratio must be finite and in (0, 1], got {value}")]
     InvalidWidthRatio {
         /// Rejected width ratio.
         value: f32,

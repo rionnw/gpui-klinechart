@@ -9,6 +9,8 @@ use super::{
     check_non_negative, check_positive,
 };
 
+const DEFAULT_CANDLE_WIDTH_RATIO: f32 = 0.64;
+
 /// Shared time-label formatter callback; may capture host state such as a
 /// timezone offset or locale. Callbacks are `Arc`-shared and `Send + Sync`, so
 /// `ChartStyle` is `Clone + Send + Sync` and compares formatters by pointer
@@ -79,6 +81,10 @@ pub struct ChartStyle {
     pub up_border: Option<Color>,
     /// Optional bearish candle border color; `None` draws no extra border.
     pub down_border: Option<Color>,
+    /// Fraction of the horizontal bar slot occupied by each candlestick body;
+    /// must be finite and within `(0.0, 1.0]` (default `0.64`). Adjacent candle
+    /// gaps scale dynamically as `slot * (1.0 - candle_width_ratio)`.
+    pub candle_width_ratio: f32,
     /// Whether horizontal value-axis grid lines are painted (default `true`).
     pub show_horizontal_grid: bool,
     /// Whether vertical time-axis grid lines are painted (default `true`).
@@ -211,6 +217,7 @@ impl fmt::Debug for ChartStyle {
             .field("down_wick", &self.down_wick)
             .field("up_border", &self.up_border)
             .field("down_border", &self.down_border)
+            .field("candle_width_ratio", &self.candle_width_ratio)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
             .field("grid_line_pattern", &self.grid_line_pattern)
@@ -284,6 +291,7 @@ impl PartialEq for ChartStyle {
             && self.down_wick == other.down_wick
             && self.up_border == other.up_border
             && self.down_border == other.down_border
+            && self.candle_width_ratio == other.candle_width_ratio
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
             && self.grid_line_pattern == other.grid_line_pattern
@@ -362,6 +370,7 @@ impl ChartStyle {
             down_wick: None,
             up_border: None,
             down_border: None,
+            candle_width_ratio: DEFAULT_CANDLE_WIDTH_RATIO,
             show_horizontal_grid: true,
             show_vertical_grid: true,
             grid_line_pattern: LinePattern::Solid,
@@ -437,6 +446,7 @@ impl ChartStyle {
             down_wick: None,
             up_border: None,
             down_border: None,
+            candle_width_ratio: DEFAULT_CANDLE_WIDTH_RATIO,
             show_horizontal_grid: true,
             show_vertical_grid: true,
             grid_line_pattern: LinePattern::Solid,
@@ -502,6 +512,14 @@ impl ChartStyle {
     pub fn validate(&self) -> Result<(), StyleError> {
         self.default_line.validate()?;
         self.default_histogram.validate()?;
+        if !self.candle_width_ratio.is_finite()
+            || self.candle_width_ratio <= 0.0
+            || self.candle_width_ratio > 1.0
+        {
+            return Err(StyleError::InvalidWidthRatio {
+                value: self.candle_width_ratio,
+            });
+        }
         if let LinePattern::Dashed { dash, gap } = self.grid_line_pattern {
             check_positive("grid_line_dash", dash)?;
             check_positive("grid_line_gap", gap)?;
@@ -767,6 +785,8 @@ pub struct ChartStyleOverrides {
         )
     )]
     pub down_border: Option<Option<Color>>,
+    /// Optional replacement candlestick body width ratio in `(0.0, 1.0]`.
+    pub candle_width_ratio: Option<f32>,
     /// Optional replacement for horizontal grid visibility.
     pub show_horizontal_grid: Option<bool>,
     /// Optional replacement for vertical grid visibility.
@@ -913,6 +933,7 @@ impl fmt::Debug for ChartStyleOverrides {
             .field("down_wick", &self.down_wick)
             .field("up_border", &self.up_border)
             .field("down_border", &self.down_border)
+            .field("candle_width_ratio", &self.candle_width_ratio)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
             .field("grid_line_pattern", &self.grid_line_pattern)
@@ -992,6 +1013,7 @@ impl PartialEq for ChartStyleOverrides {
             && self.down_wick == other.down_wick
             && self.up_border == other.up_border
             && self.down_border == other.down_border
+            && self.candle_width_ratio == other.candle_width_ratio
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
             && self.grid_line_pattern == other.grid_line_pattern
@@ -1088,6 +1110,13 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_down_candle(mut self, color: Color) -> Self {
         self.down_candle = Some(color);
+        self
+    }
+
+    /// Sets [`Self::candle_width_ratio`] and returns `self`.
+    #[must_use]
+    pub fn with_candle_width_ratio(mut self, ratio: f32) -> Self {
+        self.candle_width_ratio = Some(ratio);
         self
     }
 
@@ -1333,6 +1362,9 @@ impl ChartStyleOverrides {
         }
         if let Some(value) = self.down_border {
             style.down_border = value;
+        }
+        if let Some(value) = self.candle_width_ratio {
+            style.candle_width_ratio = value;
         }
         if let Some(value) = self.show_horizontal_grid {
             style.show_horizontal_grid = value;

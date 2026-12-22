@@ -7226,3 +7226,52 @@ fn entity_read_only_bar_and_visible_range_queries_cover_all_modes(cx: &mut TestA
         assert!((scalar_vals.1 - 48.0).abs() < 1e-9);
     });
 }
+
+#[gpui_kit::test]
+fn entity_candle_width_ratio_renders_and_rejects_invalid_atomically(cx: &mut TestAppContext) {
+    use crate::ChartStyleOverrides;
+
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        window.render_frame(cx);
+        assert_eq!(chart.read(cx).style().candle_width_ratio, 0.64);
+
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(
+                &ChartStyleOverrides::default().with_candle_width_ratio(0.8),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        assert_eq!(chart.read(cx).style().candle_width_ratio, 0.8);
+
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(
+                &ChartStyleOverrides::default().with_candle_width_ratio(0.35),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        assert_eq!(chart.read(cx).style().candle_width_ratio, 0.35);
+
+        chart.update(cx, |c, cx| {
+            assert!(
+                c.try_apply_style_overrides(
+                    &ChartStyleOverrides::default().with_candle_width_ratio(0.0),
+                    cx,
+                )
+                .is_err()
+            );
+            assert!(
+                c.try_apply_style_overrides(
+                    &ChartStyleOverrides::default().with_candle_width_ratio(1.5),
+                    cx,
+                )
+                .is_err()
+            );
+        });
+        assert_eq!(chart.read(cx).style().candle_width_ratio, 0.35);
+    });
+}

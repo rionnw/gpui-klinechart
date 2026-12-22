@@ -1646,3 +1646,43 @@ fn trend_palette_presets_mapping_and_style_integrations() {
         );
     }
 }
+
+#[test]
+fn candle_width_ratio_defaults_validates_overrides_and_serde() {
+    let dark = ChartStyle::dark();
+    let light = ChartStyle::light();
+    assert_eq!(dark.candle_width_ratio, 0.64);
+    assert_eq!(light.candle_width_ratio, 0.64);
+
+    for valid in [0.01_f32, 0.5, 0.64, 0.85, 1.0] {
+        let mut style = dark.clone();
+        style.candle_width_ratio = valid;
+        assert!(style.validate().is_ok(), "expected {valid} to be valid");
+    }
+
+    for invalid in [0.0_f32, -0.2, 1.01, f32::NAN, f32::INFINITY] {
+        let err = ChartStyleOverrides::default()
+            .with_candle_width_ratio(invalid)
+            .try_apply(&dark)
+            .unwrap_err();
+        assert!(
+            matches!(err, StyleError::InvalidWidthRatio { .. }),
+            "expected InvalidWidthRatio for {invalid}, got {err:?}"
+        );
+    }
+
+    let ov = ChartStyleOverrides::default().with_candle_width_ratio(0.8);
+    let updated = ov.try_apply(&dark).unwrap();
+    assert_eq!(updated.candle_width_ratio, 0.8);
+    assert_ne!(updated, dark);
+
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&updated).unwrap();
+        let decoded: ChartStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.candle_width_ratio, 0.8);
+
+        let default_decoded: ChartStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_decoded.candle_width_ratio, 0.64);
+    }
+}
