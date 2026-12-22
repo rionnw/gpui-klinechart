@@ -1474,3 +1474,169 @@ fn time_zone_offset_resolver_and_hollow_candlestick_and_pinned_crosshair() {
         );
     }
 }
+
+#[test]
+fn trend_palette_presets_mapping_and_style_integrations() {
+    use super::{BaselineStyle, HistogramColorMode, TrendPalette};
+
+    let dark = ChartStyle::dark();
+    let light = ChartStyle::light();
+
+    // Presets match ChartStyle::dark() / ChartStyle::light().
+    let g_dark = TrendPalette::green_up_dark();
+    let g_light = TrendPalette::green_up_light();
+    assert_eq!(TrendPalette::default(), g_dark);
+    assert_eq!(g_dark.up, dark.up_candle);
+    assert_eq!(g_dark.down, dark.down_candle);
+    assert_eq!(g_dark.neutral, dark.default_histogram.neutral_color);
+    assert_eq!(g_light.up, light.up_candle);
+    assert_eq!(g_light.down, light.down_candle);
+    assert_eq!(g_light.neutral, light.default_histogram.neutral_color);
+
+    let r_dark = TrendPalette::red_up_dark();
+    let r_light = TrendPalette::red_up_light();
+    assert_eq!(r_dark, g_dark.swapped());
+    assert_eq!(r_light, g_light.swapped());
+    assert_eq!(r_dark.up, g_dark.down);
+    assert_eq!(r_dark.down, g_dark.up);
+    assert_eq!(r_dark.neutral, g_dark.neutral);
+
+    // for_change and for_values edge cases.
+    assert_eq!(g_dark.for_change(1.5), g_dark.up);
+    assert_eq!(g_dark.for_change(-0.25), g_dark.down);
+    assert_eq!(g_dark.for_change(0.0), g_dark.neutral);
+    assert_eq!(g_dark.for_change(-0.0), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::NAN), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::INFINITY), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::NEG_INFINITY), g_dark.neutral);
+
+    assert_eq!(g_dark.for_values(105.0, 100.0), g_dark.up);
+    assert_eq!(g_dark.for_values(95.0, 100.0), g_dark.down);
+    assert_eq!(g_dark.for_values(100.0, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(f64::NAN, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(100.0, f64::NAN), g_dark.neutral);
+    assert_eq!(g_dark.for_values(f64::INFINITY, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(100.0, f64::NEG_INFINITY), g_dark.neutral);
+    assert_eq!(
+        g_dark.for_values(f64::INFINITY, f64::INFINITY),
+        g_dark.neutral
+    );
+
+    // HistogramStyle and HistogramStyleOverrides.
+    let custom = TrendPalette::new(
+        Color::from_rgb_hex(0x11aa22),
+        Color::from_rgb_hex(0xcc3344),
+        Color::from_rgb_hex(0x778899),
+    );
+    let hist = HistogramStyle {
+        baseline: 5.0,
+        width_ratio: 0.5,
+        color_mode: HistogramColorMode::ByBarDirection,
+        ..HistogramStyle::default()
+    }
+    .with_trend_palette(custom);
+    assert_eq!(hist.positive_color, custom.up);
+    assert_eq!(hist.negative_color, custom.down);
+    assert_eq!(hist.neutral_color, custom.neutral);
+    assert_eq!(hist.baseline, 5.0);
+    assert_eq!(hist.width_ratio, 0.5);
+    assert_eq!(hist.color_mode, HistogramColorMode::ByBarDirection);
+
+    let hist_ov = HistogramStyleOverrides::default()
+        .with_baseline(2.5)
+        .with_width_ratio(0.4)
+        .with_color_mode(HistogramColorMode::ByBarDirection)
+        .with_trend_palette(custom);
+    assert_eq!(hist_ov.positive_color, Some(custom.up));
+    assert_eq!(hist_ov.negative_color, Some(custom.down));
+    assert_eq!(hist_ov.neutral_color, Some(custom.neutral));
+    assert_eq!(hist_ov.baseline, Some(2.5));
+    assert_eq!(hist_ov.width_ratio, Some(0.4));
+    assert_eq!(hist_ov.color_mode, Some(HistogramColorMode::ByBarDirection));
+
+    // BaselineStyle preserves all 4 gradient stop alphas.
+    let baseline = BaselineStyle::dark(100.0);
+    let b_alphas = (
+        baseline.top_fill_color1.a(),
+        baseline.top_fill_color2.a(),
+        baseline.bottom_fill_color1.a(),
+        baseline.bottom_fill_color2.a(),
+    );
+    let b_updated = baseline.with_trend_palette(custom);
+    assert_eq!(b_updated.top_line_color, custom.up);
+    assert_eq!(b_updated.bottom_line_color, custom.down);
+    assert_eq!(b_updated.top_fill_color1, custom.up.with_alpha(b_alphas.0));
+    assert_eq!(b_updated.top_fill_color2, custom.up.with_alpha(b_alphas.1));
+    assert_eq!(
+        b_updated.bottom_fill_color1,
+        custom.down.with_alpha(b_alphas.2)
+    );
+    assert_eq!(
+        b_updated.bottom_fill_color2,
+        custom.down.with_alpha(b_alphas.3)
+    );
+
+    // ChartStyle::with_trend_palette leaves explicit wick/border/flat untouched.
+    let explicit_wick = Color::from_rgb_hex(0x010101);
+    let explicit_border = Color::from_rgb_hex(0x020202);
+    let explicit_flat = Color::from_rgb_hex(0x030303);
+    let mut styled = dark.clone();
+    styled.up_wick = Some(explicit_wick);
+    styled.down_wick = Some(explicit_wick);
+    styled.up_border = Some(explicit_border);
+    styled.down_border = Some(explicit_border);
+    styled.flat_candle = Some(explicit_flat);
+    assert_eq!(dark.trend_palette(), g_dark);
+    let recolored = styled.with_trend_palette(r_dark);
+    assert_eq!(recolored.up_candle, r_dark.up);
+    assert_eq!(recolored.down_candle, r_dark.down);
+    assert_eq!(recolored.default_histogram.positive_color, r_dark.up);
+    assert_eq!(recolored.default_histogram.negative_color, r_dark.down);
+    assert_eq!(recolored.default_histogram.neutral_color, r_dark.neutral);
+    assert_eq!(recolored.up_wick, Some(explicit_wick));
+    assert_eq!(recolored.down_wick, Some(explicit_wick));
+    assert_eq!(recolored.up_border, Some(explicit_border));
+    assert_eq!(recolored.down_border, Some(explicit_border));
+    assert_eq!(recolored.flat_candle, Some(explicit_flat));
+    assert_eq!(
+        recolored.trend_palette(),
+        TrendPalette::new(r_dark.up, r_dark.down, explicit_flat)
+    );
+
+    // ChartStyleOverrides::with_trend_palette preserves existing histogram fields.
+    let ov = ChartStyleOverrides {
+        default_histogram: Some(
+            HistogramStyleOverrides::default()
+                .with_baseline(10.0)
+                .with_width_ratio(0.75)
+                .with_color_mode(HistogramColorMode::ByBarDirection),
+        ),
+        ..Default::default()
+    }
+    .with_trend_palette(r_light);
+    assert_eq!(ov.up_candle, Some(r_light.up));
+    assert_eq!(ov.down_candle, Some(r_light.down));
+    let merged = ov.try_apply(&light).unwrap();
+    assert_eq!(merged.up_candle, r_light.up);
+    assert_eq!(merged.down_candle, r_light.down);
+    assert_eq!(merged.default_histogram.positive_color, r_light.up);
+    assert_eq!(merged.default_histogram.negative_color, r_light.down);
+    assert_eq!(merged.default_histogram.neutral_color, r_light.neutral);
+    assert_eq!(merged.default_histogram.baseline, 10.0);
+    assert_eq!(merged.default_histogram.width_ratio, 0.75);
+    assert_eq!(
+        merged.default_histogram.color_mode,
+        HistogramColorMode::ByBarDirection
+    );
+
+    // Also works when default_histogram starts as None.
+    let fresh_ov = ChartStyleOverrides::default().with_trend_palette(r_dark);
+    let fresh_merged = fresh_ov.try_apply(&dark).unwrap();
+    assert_eq!(fresh_merged.trend_palette(), r_dark);
+
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<TrendPalette>(&json).unwrap(), custom);
+    }
+}

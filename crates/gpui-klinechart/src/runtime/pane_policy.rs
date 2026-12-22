@@ -10,7 +10,7 @@ use gpui_klinechart_core::{
 use crate::error::ChartError;
 use crate::interaction::AxisDragSnapshot;
 use crate::layout::{MIN_PANE_HEIGHT, pane_effective_height, pane_rects_into, sanitize_weight};
-use crate::pane::{ValueScaleId, fitted_pane_range};
+use crate::pane::{PaneId, ValueScaleId, fitted_pane_range};
 use crate::style::{MainSeriesStyle, SeriesStyle};
 
 use super::ChartRuntime;
@@ -710,6 +710,31 @@ impl ChartRuntime {
 
     pub(crate) fn collect_pane_bounds(&self, slot: usize, range: &Range<usize>) -> (f64, f64) {
         self.collect_scale_bounds(slot, &ValueScaleId::Right, range)
+    }
+
+    pub(crate) fn visible_value_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
+        let slot = self.pane_slot(pane)?;
+        let range = self.visible_bar_range()?;
+        let (mut min, mut max) = self.collect_pane_bounds(slot, &range);
+        if slot == self.main_pane_slot && self.main_series_visible {
+            let main_bounds = match self.main_series_style {
+                MainSeriesStyle::Candlestick
+                | MainSeriesStyle::HollowCandlestick
+                | MainSeriesStyle::OhlcBar => self.model.value_low_high_for_range(range),
+                MainSeriesStyle::Scalar(_) => {
+                    let domain = self
+                        .model
+                        .main_series()
+                        .map_or(ValueConstraint::Any, ValueSeries::constraint);
+                    self.model.scalar_low_high_for_range(range, domain)
+                }
+            };
+            if let Ok((lo, hi)) = main_bounds {
+                min = min.min(lo);
+                max = max.max(hi);
+            }
+        }
+        (min.is_finite() && max.is_finite() && min <= max).then_some((min, max))
     }
 
     pub(crate) fn collect_scale_bounds(

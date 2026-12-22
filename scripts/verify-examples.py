@@ -925,9 +925,12 @@ def run_full_kline(session: DriverSession, shots: ShotRecorder) -> None:
     session.scroll_xy(*_pt(box, 0.50, 0.35), 0.0, -32.0)
     shots.capture(session, "02_panned.png")
     shots.assert_changed("01_initial.png", "02_panned.png", min_diff_ratio=0.02)
+    session.click_id("toggle-trend")
+    shots.capture(session, "03_red_up.png")
+    shots.assert_changed("02_panned.png", "03_red_up.png", min_diff_ratio=0.005)
     session.click_id("toggle-theme")
-    shots.capture(session, "03_light.png")
-    shots.assert_changed("02_panned.png", "03_light.png", min_diff_ratio=0.20)
+    shots.capture(session, "04_light.png")
+    shots.assert_changed("03_red_up.png", "04_light.png", min_diff_ratio=0.20)
 
 
 # ---------------------------------------------------------------------------
