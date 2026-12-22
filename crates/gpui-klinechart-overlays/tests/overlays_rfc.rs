@@ -1,10 +1,11 @@
 //! Tests for overlays RFC features:
 //! - `TradingInteractionHelper` + `TradingAction`
 //! - `ShapesPrimitive` (`try_mutate`, `duplicate`, `set_visibility_filter`, `ShapeEntity` accessors)
-//! - `ShapesInteractionHelper` (`TextCallout`, `Eraser`, double-click edit, `MagnetMode`, `ShapeInteractionOutcome`)
-//! - Visibility parity (`is_visible` / `set_visible`) across all 10 overlay primitives
+//! - `ShapesInteractionHelper` (`TextCallout`, `Eraser`, double-click edit, `MagnetMode`, `ShapeInteractionOutcome`, weak-magnet `event.value_to_y` auto-fallback)
+//! - `CrosshairActionPrimitive` (`paint_plot`, `hit_test`, hover/pinned highlight, visibility, subpane isolation, `Consume` without pan, style validation, `serde`)
+//! - Visibility parity (`is_visible` / `set_visible`) across all 11 overlay primitives
 
-#[cfg(any(feature = "shapes", feature = "trading"))]
+#[cfg(any(feature = "shapes", feature = "trading", feature = "crosshair-action"))]
 fn sample_bars() -> Vec<gpui_klinechart::core::Bar> {
     (0..60)
         .map(|i| {
@@ -22,12 +23,12 @@ fn sample_bars() -> Vec<gpui_klinechart::core::Bar> {
         .collect()
 }
 
-#[cfg(any(feature = "shapes", feature = "trading"))]
+#[cfg(any(feature = "shapes", feature = "trading", feature = "crosshair-action"))]
 struct Host {
     chart: gpui_kit::Entity<gpui_klinechart::KLineChart>,
 }
 
-#[cfg(any(feature = "shapes", feature = "trading"))]
+#[cfg(any(feature = "shapes", feature = "trading", feature = "crosshair-action"))]
 impl gpui_kit::Render for Host {
     fn render(
         &mut self,
@@ -1234,7 +1235,7 @@ mod shapes_rfc_tests {
             assert_eq!(esc_out.selection_changed, Some(None));
             assert!(esc_out.handled());
 
-            // 6. MagnetMode::Weak without price_to_y must NOT silently strong-snap.
+            // 6. MagnetMode::Weak without explicit price_to_y auto-falls back to event.value_to_y.
             *provide_price_to_y.borrow_mut() = false;
             helper
                 .borrow_mut()
@@ -1258,7 +1259,13 @@ mod shapes_rfc_tests {
                 .unwrap()
                 .horizontal_price()
                 .unwrap();
-            assert!((placed_price - raw_price).abs() < 1e-6);
+            let store_snap = chart.read(cx).with_bar_store(|store| {
+                gpui_klinechart_overlays::snap_anchor_to_store(
+                    ShapeAnchor::new(chart.read(cx).x_to_time(350.0).unwrap(), raw_price),
+                    store,
+                )
+            });
+            assert!((placed_price - store_snap.price).abs() < 1e-9);
 
             // 7. Delete + Undo + Redo on committed HorizontalLine emits exact outcomes.
             let del_out = helper.borrow_mut().handle_key_down_outcome(
@@ -2257,6 +2264,265 @@ mod shapes_rfc_tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn weak_magnet_auto_fallback_via_handle_pointer_event_with_store(cx: &mut TestAppContext) {
+        let bars = sample_bars();
+        let mut store = BarStore::new();
+        store.try_replace_all(&bars).unwrap();
+        let store = Rc::new(store);
+
+        let shapes = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+        let s_cb = shapes.clone();
+        let h_cb = helper.clone();
+        let st_cb = store.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_primitive(Box::new(shapes.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    let mut s = s_cb.borrow_mut();
+                    h_cb.borrow_mut()
+                        .handle_pointer_event_with_store(ev, &mut s, &st_cb)
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+                chart: w_chart,
+            })
+            .into();
+
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let target_x = 350.0_f32;
+            let ts = chart.read(cx).x_to_time(f64::from(target_x)).unwrap();
+            let nearest = bars
+                .iter()
+                .min_by_key(|b| b.timestamp.abs_diff(ts))
+                .unwrap();
+            // Pick a price strictly away from all OHLC levels of the nearest bar.
+            let candidate_price = nearest.high + 1.25;
+            let target_y = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, candidate_price)
+                .unwrap() as f32;
+            let high_y = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, nearest.high)
+                .unwrap();
+            let dist_px = (high_y - f64::from(target_y)).abs();
+            assert!(
+                dist_px > 2.0,
+                "test point must sit cleanly above nearest high (dist={dist_px})"
+            );
+
+            // Outside max_distance_px: keeps raw price without explicit price_to_y.
+            helper
+                .borrow_mut()
+                .try_set_magnet_mode(MagnetMode::Weak {
+                    max_distance_px: (dist_px * 0.4).max(0.5),
+                })
+                .unwrap();
+            {
+                let mut s = shapes.borrow_mut();
+                helper
+                    .borrow_mut()
+                    .set_tool(DrawingTool::HorizontalLine, &mut s);
+            }
+            window.pointer_down(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            window.pointer_up(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            let raw_id = shapes.borrow().selected().unwrap();
+            let raw_placed = shapes
+                .borrow()
+                .get(raw_id)
+                .unwrap()
+                .horizontal_price()
+                .unwrap();
+            let expected_raw = chart
+                .read(cx)
+                .y_to_value(&PaneId::Main, f64::from(target_y))
+                .unwrap();
+            assert!(
+                (raw_placed - expected_raw).abs() < 1e-6,
+                "outside max_distance_px must keep raw price: placed={raw_placed}, raw={expected_raw}"
+            );
+
+            // Inside max_distance_px: auto-falls back to event.value_to_y and snaps to nearest OHLC.
+            helper
+                .borrow_mut()
+                .try_set_magnet_mode(MagnetMode::Weak {
+                    max_distance_px: dist_px + 4.0,
+                })
+                .unwrap();
+            {
+                let mut s = shapes.borrow_mut();
+                helper
+                    .borrow_mut()
+                    .set_tool(DrawingTool::HorizontalLine, &mut s);
+            }
+            window.pointer_down(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            window.pointer_up(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            let snapped_id = shapes.borrow().selected().unwrap();
+            let snapped_placed = shapes
+                .borrow()
+                .get(snapped_id)
+                .unwrap()
+                .horizontal_price()
+                .unwrap();
+            assert!(
+                (snapped_placed - nearest.high).abs() < 1e-9,
+                "inside max_distance_px must snap to nearest high: placed={snapped_placed}, high={}",
+                nearest.high
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn weak_magnet_skips_snapping_on_left_axis_and_without_projection(cx: &mut TestAppContext) {
+        use gpui_klinechart::core::ValueSeries;
+        use gpui_klinechart::{ChartHitRegion, SeriesAppearance, ValueScaleId};
+
+        let bars = sample_bars();
+        let mut store = BarStore::new();
+        store.try_replace_all(&bars).unwrap();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(50.0 + i as f64)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let captured_left = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let captured_time_axis = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let left_cb = captured_left.clone();
+        let time_cb = captured_time_axis.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_series_on_scale(
+                        PaneId::Main,
+                        ValueScaleId::Left,
+                        left_series,
+                        SeriesAppearance::ThemeLine {
+                            palette_slot: 0,
+                            overrides: Default::default(),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.region == ChartHitRegion::LeftValueAxis {
+                        *left_cb.borrow_mut() = Some(ev.clone());
+                    } else if ev.region == ChartHitRegion::TimeAxis {
+                        *time_cb.borrow_mut() = Some(ev.clone());
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+                chart: w_chart,
+            })
+            .into();
+
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let metrics = chart.read(cx).layout_metrics().unwrap();
+            let ox = f32::from(metrics.container_bounds.origin.x);
+            let oy = f32::from(metrics.container_bounds.origin.y);
+            let left_axis = metrics
+                .left_value_axis_bounds
+                .expect("left value axis must be visible");
+            let time_axis = metrics.time_axis_bounds.expect("time axis must be visible");
+            window.pointer_move(
+                point(
+                    px(ox + f32::from(left_axis.origin.x) + f32::from(left_axis.size.width) * 0.5),
+                    px(oy + f32::from(left_axis.origin.y) + f32::from(left_axis.size.height) * 0.5),
+                ),
+                None,
+                cx,
+            );
+            window.pointer_move(
+                point(
+                    px(ox + f32::from(time_axis.origin.x) + f32::from(time_axis.size.width) * 0.5),
+                    px(oy + f32::from(time_axis.origin.y) + f32::from(time_axis.size.height) * 0.5),
+                ),
+                None,
+                cx,
+            );
+        })
+        .unwrap();
+
+        let target_bar = &bars[30];
+        let raw_price = target_bar.high + 1.25;
+        let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+        let mut helper = ShapesInteractionHelper::new();
+        helper
+            .try_set_magnet_mode(MagnetMode::Weak {
+                max_distance_px: 500.0,
+            })
+            .unwrap();
+
+        // LeftValueAxis carries a Left-scale projection: fallback must NOT use it.
+        let mut left_ev = captured_left
+            .borrow()
+            .clone()
+            .expect("captured LeftValueAxis event");
+        assert!(left_ev.value_to_y(raw_price).is_some());
+        left_ev.kind = PointerEventKind::Down;
+        left_ev.button = Some(MouseButton::Left);
+        left_ev.pane = Some(PaneId::Main);
+        left_ev.timestamp = Some(target_bar.timestamp);
+        left_ev.value = Some(raw_price);
+        helper.set_tool(DrawingTool::HorizontalLine, &mut shapes);
+        let _ = helper.handle_pointer_event_with_store(&left_ev, &mut shapes, &store);
+        let left_id = shapes.selected().unwrap();
+        let left_price = shapes.get(left_id).unwrap().horizontal_price().unwrap();
+        assert!(
+            (left_price - raw_price).abs() < 1e-12,
+            "LeftValueAxis must skip weak-magnet fallback: placed={left_price}, raw={raw_price}"
+        );
+
+        // Event with value_to_y == None must skip snapping (never strong-snap).
+        let mut no_proj_ev = captured_time_axis
+            .borrow()
+            .clone()
+            .expect("captured TimeAxis event");
+        assert_eq!(no_proj_ev.value_to_y(raw_price), None);
+        no_proj_ev.kind = PointerEventKind::Down;
+        no_proj_ev.button = Some(MouseButton::Left);
+        no_proj_ev.pane = Some(PaneId::Main);
+        no_proj_ev.timestamp = Some(target_bar.timestamp);
+        no_proj_ev.value = Some(raw_price);
+        helper.set_tool(DrawingTool::HorizontalLine, &mut shapes);
+        let _ = helper.handle_pointer_event_with_store(&no_proj_ev, &mut shapes, &store);
+        let no_proj_id = shapes.selected().unwrap();
+        let no_proj_price = shapes.get(no_proj_id).unwrap().horizontal_price().unwrap();
+        assert!(
+            (no_proj_price - raw_price).abs() < 1e-12,
+            "missing projection must skip weak-magnet snapping: placed={no_proj_price}, raw={raw_price}"
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn new_drawing_tools_and_magnet_mode_serde_roundtrip() {
@@ -2277,6 +2543,287 @@ mod shapes_rfc_tests {
     }
 }
 
+#[cfg(feature = "crosshair-action")]
+mod crosshair_action_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, MouseButton, TestAppContext, point, px, size};
+    use gpui_klinechart::core::ValueSeries;
+    use gpui_klinechart::{
+        Color, KLineChart, PaneId, PinnedCrosshair, PointerAction, PointerEventKind, Primitive,
+        PrimitiveHit, PrimitiveLayer, PrimitiveScope, SeriesAppearance,
+    };
+    use gpui_klinechart_overlays::{
+        CrosshairActionHit, CrosshairActionPrimitive, CrosshairActionStyle, OverlayError,
+    };
+
+    use super::{Host, sample_bars};
+
+    #[test]
+    fn crosshair_action_style_validation_is_atomic_and_parses_exact_hit() {
+        assert_eq!(
+            CrosshairActionHit::parse(&PrimitiveHit::new("crosshair_action:button", None)),
+            Some(CrosshairActionHit::Button)
+        );
+        assert_eq!(
+            CrosshairActionHit::parse(&PrimitiveHit::new("crosshair_action:button:extra", None)),
+            None
+        );
+        assert_eq!(
+            CrosshairActionHit::parse(&PrimitiveHit::new("other:button", None)),
+            None
+        );
+
+        assert!(matches!(
+            CrosshairActionPrimitive::try_new(PaneId::named("   ")),
+            Err(OverlayError::InvalidPaneId { .. })
+        ));
+
+        let mut prim = CrosshairActionPrimitive::new();
+        assert_eq!(prim.pane(), &PaneId::Main);
+        assert!(prim.is_visible());
+        assert_eq!(prim.scope(), PrimitiveScope::Pane(PaneId::Main));
+        assert_eq!(prim.layer(), PrimitiveLayer::AboveCrosshair);
+        assert!(prim.is_hit_testable());
+
+        let valid = CrosshairActionStyle::default()
+            .with_size(22.0)
+            .with_right_margin(6.0)
+            .with_corner_radius(4.0)
+            .with_label("Alert")
+            .with_font_size(12.0)
+            .with_background(Color::from_rgb_hex(0x112233))
+            .with_hover_background(Color::from_rgb_hex(0x22aa88))
+            .with_active_background(Color::from_rgb_hex(0x3366ff))
+            .with_text_color(Color::from_rgb_hex(0xffffff))
+            .with_active_text_color(Color::from_rgb_hex(0x000000))
+            .with_border_color(Color::from_rgb_hex(0x445566));
+        prim.try_set_style(valid.clone()).unwrap();
+        assert_eq!(prim.style(), &valid);
+
+        let invalids = [
+            valid.clone().with_size(7.5),
+            valid.clone().with_size(49.0),
+            valid.clone().with_size(f32::NAN),
+            valid.clone().with_right_margin(-1.0),
+            valid.clone().with_right_margin(65.0),
+            valid.clone().with_corner_radius(-0.5),
+            valid.clone().with_corner_radius(f32::INFINITY),
+            valid.clone().with_label("   "),
+            valid.clone().with_font_size(0.0),
+            valid.clone().with_font_size(49.0),
+        ];
+        for bad in invalids {
+            assert!(prim.try_set_style(bad).is_err());
+            assert_eq!(prim.style(), &valid);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn crosshair_action_hit_hover_pin_visibility_subpane_and_consume_without_pan(
+        cx: &mut TestAppContext,
+    ) {
+        let bars = sample_bars();
+        let sub_pane = PaneId::named("sub");
+        let mut sub_series = ValueSeries::new();
+        let sub_points: Vec<(i64, Option<f64>)> =
+            bars.iter().map(|b| (b.timestamp, Some(b.volume))).collect();
+        sub_series.try_replace_all(&sub_points).unwrap();
+
+        let action_prim = Rc::new(RefCell::new(CrosshairActionPrimitive::new()));
+        let seen_hits = Rc::new(RefCell::new(Vec::<Option<CrosshairActionHit>>::new()));
+        let seen_cb = seen_hits.clone();
+        let consumed_click = Rc::new(RefCell::new(false));
+        let consumed_cb = consumed_click.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_series(
+                        sub_series,
+                        sub_pane.clone(),
+                        SeriesAppearance::ThemeLine {
+                            palette_slot: 0,
+                            overrides: Default::default(),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                chart
+                    .try_add_primitive(Box::new(action_prim.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    let parsed = ev
+                        .hit
+                        .as_ref()
+                        .and_then(|(_, hit)| CrosshairActionHit::parse(hit));
+                    if ev.kind == PointerEventKind::Move {
+                        seen_cb.borrow_mut().push(parsed);
+                    }
+                    if ev.kind == PointerEventKind::Down
+                        && ev.button == Some(MouseButton::Left)
+                        && parsed == Some(CrosshairActionHit::Button)
+                    {
+                        *consumed_cb.borrow_mut() = true;
+                        return PointerAction::Consume;
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+                chart: w_chart,
+            })
+            .into();
+
+        let (btn_x, main_y, sub_y) = win
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let metrics = chart.read(cx).layout_metrics().unwrap();
+                let ox = f32::from(metrics.container_bounds.origin.x);
+                let oy = f32::from(metrics.container_bounds.origin.y);
+                let main_rect = metrics
+                    .pane_rects
+                    .iter()
+                    .find(|(p, _)| p == &PaneId::Main)
+                    .unwrap()
+                    .1;
+                let sub_rect = metrics
+                    .pane_rects
+                    .iter()
+                    .find(|(p, _)| p == &sub_pane)
+                    .unwrap()
+                    .1;
+                let btn_x =
+                    ox + f32::from(main_rect.origin.x) + f32::from(main_rect.size.width) - 11.0;
+                let main_y =
+                    oy + f32::from(main_rect.origin.y) + f32::from(main_rect.size.height) * 0.5;
+                let sub_y =
+                    oy + f32::from(sub_rect.origin.y) + f32::from(sub_rect.size.height) * 0.5;
+                (btn_x, main_y, sub_y)
+            })
+            .unwrap();
+
+        // Hover over button on Main hits CrosshairActionHit::Button and renders hover state.
+        win.update(cx, |_, window, cx| {
+            seen_hits.borrow_mut().clear();
+            window.pointer_move(point(px(btn_x), px(main_y)), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            seen_hits
+                .borrow()
+                .contains(&Some(CrosshairActionHit::Button)),
+            "expected button hit while hovering Main right edge: {:?}",
+            seen_hits.borrow()
+        );
+
+        // Clicking `+` and dragging horizontally consumes without panning the chart.
+        let before_range = cx.update(|cx| chart.read(cx).visible_logical_range().unwrap());
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(btn_x), px(main_y)), MouseButton::Left, cx);
+            window.pointer_move(
+                point(px(btn_x - 120.0), px(main_y)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            window.pointer_up(point(px(btn_x - 120.0), px(main_y)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(*consumed_click.borrow());
+        let after_range = cx.update(|cx| chart.read(cx).visible_logical_range().unwrap());
+        assert_eq!(before_range, after_range, "clicking `+` must not pan");
+
+        // Subpane isolation: moving cursor onto subpane hides Main's `+` button.
+        win.update(cx, |_, window, cx| {
+            seen_hits.borrow_mut().clear();
+            window.pointer_move(point(px(btn_x), px(sub_y)), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            seen_hits.borrow().iter().all(Option::is_none),
+            "Main's button must not hit while crosshair is on subpane: {:?}",
+            seen_hits.borrow()
+        );
+
+        // set_visible(false) suppresses hits even on Main.
+        action_prim.borrow_mut().set_visible(false);
+        win.update(cx, |_, window, cx| {
+            chart.update(cx, |c, cx| {
+                let _ = c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            seen_hits.borrow_mut().clear();
+            window.pointer_move(point(px(btn_x), px(main_y)), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(seen_hits.borrow().iter().all(Option::is_none));
+        action_prim.borrow_mut().set_visible(true);
+
+        // Pinned highlight path: pin crosshair on Main, render, and verify button hit at pinned y.
+        let pin_price = bars[30].close;
+        let pin_y = win
+            .update(cx, |_, window, cx| {
+                chart.update(cx, |c, cx| {
+                    let _ = c.invalidate_primitives(cx);
+                    c.try_set_pinned_crosshair(
+                        Some(PinnedCrosshair::at_value(PaneId::Main, pin_price)),
+                        cx,
+                    )
+                    .unwrap();
+                });
+                window.render_frame(cx);
+                let py = chart.read(cx).value_to_y(&PaneId::Main, pin_price).unwrap() as f32;
+                seen_hits.borrow_mut().clear();
+                window.pointer_move(point(px(btn_x), px(py)), None, cx);
+                window.render_frame(cx);
+                py
+            })
+            .unwrap();
+        assert!(pin_y.is_finite());
+        assert!(
+            seen_hits
+                .borrow()
+                .contains(&Some(CrosshairActionHit::Button)),
+            "pinned crosshair must keep button hit-testable at pinned y"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn crosshair_action_style_serde_roundtrip() {
+        let style = CrosshairActionStyle::default()
+            .with_size(20.0)
+            .with_right_margin(4.0)
+            .with_corner_radius(3.0)
+            .with_label("×")
+            .with_font_size(14.0)
+            .with_background(Color::from_rgb_hex(0x101820))
+            .with_hover_background(Color::from_rgb_hex(0x26a69a))
+            .with_active_background(Color::from_rgb_hex(0x58a6ff))
+            .with_text_color(Color::from_rgb_hex(0xffffff))
+            .with_active_text_color(Color::from_rgb_hex(0x0d1117))
+            .with_border_color(Color::from_rgb_hex(0x30363d));
+        let json = serde_json::to_string(&style).unwrap();
+        let back: CrosshairActionStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, style);
+        let defaulted: CrosshairActionStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaulted, CrosshairActionStyle::default());
+    }
+}
+
 #[cfg(all(
     feature = "background",
     feature = "watermark",
@@ -2287,7 +2834,8 @@ mod shapes_rfc_tests {
     feature = "trading",
     feature = "extremes",
     feature = "band-fill",
-    feature = "volume-profile"
+    feature = "volume-profile",
+    feature = "crosshair-action"
 ))]
 mod visibility_parity_tests {
     use std::cell::RefCell;
@@ -2299,15 +2847,16 @@ mod visibility_parity_tests {
     use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, Primitive, SeriesId};
     use gpui_klinechart_overlays::{
         BackgroundBand, BackgroundBandsPrimitive, BandFillPrimitive, BandFillSpec, BarMark,
-        ExtremesPrimitive, LegendPrimitive, MarkPosition, MarkShape, MarksPrimitive, OrderLine,
-        PriceLinePrimitive, PriceLineSpec, ShapeEntity, ShapeKind, ShapesPrimitive, TimescaleMark,
-        TradeSide, TradingPrimitive, VolumeProfilePrimitive, WatermarkLine, WatermarkPrimitive,
+        CrosshairActionPrimitive, ExtremesPrimitive, LegendPrimitive, MarkPosition, MarkShape,
+        MarksPrimitive, OrderLine, PriceLinePrimitive, PriceLineSpec, ShapeEntity, ShapeKind,
+        ShapesPrimitive, TimescaleMark, TradeSide, TradingPrimitive, VolumeProfilePrimitive,
+        WatermarkLine, WatermarkPrimitive,
     };
 
     use super::{Host, sample_bars};
 
     #[gpui_kit::test]
-    fn all_ten_overlays_support_is_visible_and_set_visible_parity(cx: &mut TestAppContext) {
+    fn all_eleven_overlays_support_is_visible_and_set_visible_parity(cx: &mut TestAppContext) {
         let bars = sample_bars();
         let mut model = ChartModel::default();
         model.store_mut().try_replace_all(&bars).unwrap();
@@ -2407,7 +2956,9 @@ mod visibility_parity_tests {
         vp_style.show_poc_axis_tag = true;
         vp.borrow_mut().try_set_style(vp_style).unwrap();
 
-        // All 10 default to visible == true.
+        let xhair_action = Rc::new(RefCell::new(CrosshairActionPrimitive::new()));
+
+        // All 11 default to visible == true.
         assert!(bg.borrow().is_visible());
         assert!(wm.borrow().is_visible());
         assert!(legend.borrow().is_visible());
@@ -2418,6 +2969,7 @@ mod visibility_parity_tests {
         assert!(extremes.borrow().is_visible());
         assert!(band_fill.borrow().is_visible());
         assert!(vp.borrow().is_visible());
+        assert!(xhair_action.borrow().is_visible());
 
         // Autoscale contributions are non-empty when visible.
         assert!(pl.borrow().autoscale_info(&model, 0..30).is_some());
@@ -2452,7 +3004,7 @@ mod visibility_parity_tests {
             (0.0, 0.0)
         );
 
-        // Hide all 10 primitives.
+        // Hide all 11 primitives.
         bg.borrow_mut().set_visible(false);
         wm.borrow_mut().set_visible(false);
         legend.borrow_mut().set_visible(false);
@@ -2463,6 +3015,7 @@ mod visibility_parity_tests {
         extremes.borrow_mut().set_visible(false);
         band_fill.borrow_mut().set_visible(false);
         vp.borrow_mut().set_visible(false);
+        xhair_action.borrow_mut().set_visible(false);
 
         assert!(!bg.borrow().is_visible());
         assert!(!wm.borrow().is_visible());
@@ -2474,6 +3027,7 @@ mod visibility_parity_tests {
         assert!(!extremes.borrow().is_visible());
         assert!(!band_fill.borrow().is_visible());
         assert!(!vp.borrow().is_visible());
+        assert!(!xhair_action.borrow().is_visible());
 
         // Hidden primitives contribute nothing to autoscale.
         assert_eq!(pl.borrow().autoscale_info(&model, 0..30), None);
@@ -2525,6 +3079,7 @@ mod visibility_parity_tests {
                     Box::new(extremes.clone()),
                     Box::new(band_fill.clone()),
                     Box::new(vp.clone()),
+                    Box::new(xhair_action.clone()),
                 ] {
                     chart.try_add_primitive(p, cx).unwrap();
                 }
@@ -2544,7 +3099,7 @@ mod visibility_parity_tests {
         });
         let win: gpui_kit::AnyWindowHandle = window.into();
 
-        // While all 10 are hidden, sweeping across plot & right axis produces zero hits.
+        // While all 11 are hidden, sweeping across plot & right axis produces zero hits.
         win.update(cx, |_, window, cx| {
             window.render_frame(cx);
             for y in (40..500).step_by(20) {
@@ -2556,7 +3111,7 @@ mod visibility_parity_tests {
         .unwrap();
         assert!(!*saw_hit.borrow(), "hidden primitives must emit zero hits");
 
-        // Restore all 10 -> autoscale and hit-testing return cleanly.
+        // Restore all 11 -> autoscale and hit-testing return cleanly.
         bg.borrow_mut().set_visible(true);
         wm.borrow_mut().set_visible(true);
         legend.borrow_mut().set_visible(true);
@@ -2567,6 +3122,7 @@ mod visibility_parity_tests {
         extremes.borrow_mut().set_visible(true);
         band_fill.borrow_mut().set_visible(true);
         vp.borrow_mut().set_visible(true);
+        xhair_action.borrow_mut().set_visible(true);
 
         assert!(pl.borrow().autoscale_info(&model, 0..30).is_some());
         assert!(shapes.borrow().autoscale_info(&model, 0..30).is_some());

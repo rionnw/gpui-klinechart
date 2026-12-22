@@ -8,6 +8,8 @@
 //! - [`PriceLinePrimitive`]: Support, Resistance, and Alert levels with
 //!   [`PriceLineSpec::visible`] toggling and shared right-axis pill collision
 //!   avoidance alongside trading tags and the latest-price badge.
+//! - [`CrosshairActionPrimitive`]: interactive `+` button along the active
+//!   crosshair line toggling [`PinnedCrosshair`] at the clicked price.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example trading_orders`
@@ -18,11 +20,13 @@ use std::rc::Rc;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
-use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart::{
+    ChartStyle, Color, KLineChart, PaneId, PinnedCrosshair, PointerAction, PointerEventKind,
+};
 use gpui_klinechart_overlays::{
-    ExecutionMark, OrderLine, PositionLine, PriceLineHit, PriceLineId, PriceLinePrimitive,
-    PriceLineSpec, TradeSide, TradingAction, TradingCardAlign, TradingCardStyle,
-    TradingInteractionHelper, TradingPrimitive,
+    CrosshairActionHit, CrosshairActionPrimitive, ExecutionMark, OrderLine, PositionLine,
+    PriceLineHit, PriceLineId, PriceLinePrimitive, PriceLineSpec, TradeSide, TradingAction,
+    TradingCardAlign, TradingCardStyle, TradingInteractionHelper, TradingPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -70,11 +74,33 @@ impl TradingOrdersView {
         let helper = Rc::new(RefCell::new(TradingInteractionHelper::new()));
 
         let chart = cx.new(|_| KLineChart::new());
-        cx.observe(&chart, |_, _, cx| cx.notify()).detach();
+        let pending_pin = Rc::new(RefCell::new(None::<f64>));
+        let pin_obs = pending_pin.clone();
+        let st_obs = status.clone();
+        cx.observe(&chart, move |_, chart, cx| {
+            let maybe_price = pin_obs.borrow_mut().take();
+            if let Some(price) = maybe_price {
+                chart.update(cx, |chart, cx| {
+                    if chart.pinned_crosshair().is_some() {
+                        chart.clear_pinned_crosshair(cx);
+                        *st_obs.borrow_mut() = "Cleared pinned crosshair".to_owned();
+                    } else {
+                        let _ = chart.try_set_pinned_crosshair(
+                            Some(PinnedCrosshair::at_value(PaneId::Main, price)),
+                            cx,
+                        );
+                        *st_obs.borrow_mut() = format!("Pinned crosshair @ {price:.2}");
+                    }
+                });
+            }
+            cx.notify();
+        })
+        .detach();
 
         let t_ptr = trading.clone();
         let h_ptr = helper.clone();
         let st_ptr = status.clone();
+        let pin_ptr = pending_pin;
         let t_key = trading.clone();
         let h_key = helper.clone();
         let st_key = status.clone();
@@ -87,6 +113,9 @@ impl TradingOrdersView {
             chart
                 .try_add_primitive(Box::new(trading.clone()), cx)
                 .expect("mount trading primitive");
+            chart
+                .try_add_primitive(Box::new(CrosshairActionPrimitive::new()), cx)
+                .expect("mount crosshair action primitive");
 
             chart.set_on_pointer_event(Some(Rc::new(move |ev| {
                 let was_dragging = h_ptr.borrow().is_dragging();
@@ -171,10 +200,17 @@ impl TradingOrdersView {
                     && ev.kind == PointerEventKind::Down
                     && ev.button == Some(MouseButton::Left)
                     && let Some((_, ref hit)) = ev.hit
-                    && let Some(pl_id) = PriceLineHit::parse(hit)
                 {
-                    *st_ptr.borrow_mut() = format!("Clicked PriceLine #{pl_id}");
-                    return PointerAction::Consume;
+                    if let Some(CrosshairActionHit::Button) = CrosshairActionHit::parse(hit) {
+                        if let Some(price) = ev.value.filter(|v| v.is_finite()) {
+                            *pin_ptr.borrow_mut() = Some(price);
+                        }
+                        return PointerAction::Consume;
+                    }
+                    if let Some(pl_id) = PriceLineHit::parse(hit) {
+                        *st_ptr.borrow_mut() = format!("Clicked PriceLine #{pl_id}");
+                        return PointerAction::Consume;
+                    }
                 }
                 action
             })));

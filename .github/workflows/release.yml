@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           cargo test -p gpui-klinechart-overlays --no-default-features
-          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
             cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
           done
       - name: Doc tests

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use gpui_kit::{KeyDownEvent, MouseButton};
 use gpui_klinechart::core::BarStore;
-use gpui_klinechart::{ChartPointerEvent, PointerAction, PointerEventKind};
+use gpui_klinechart::{ChartHitRegion, ChartPointerEvent, PointerAction, PointerEventKind};
 
 use crate::error::{OverlayError, ShapeId, validate_finite};
 
@@ -994,9 +994,11 @@ impl ShapesInteractionHelper {
 
     /// Processes a [`ChartPointerEvent`] against `shapes`, snapping placement
     /// and handle coordinates to OHLC bars in `store` when
-    /// [`Self::is_magnet_enabled`] is `true` (note: [`MagnetMode::Weak`]
-    /// requires `price_to_y` via [`Self::handle_pointer_event_outcome`] and
-    /// safely skips snapping when `price_to_y` is absent).
+    /// [`Self::is_magnet_enabled`] is `true` ([`MagnetMode::Weak`]
+    /// automatically falls back to `event.value_to_y` outside
+    /// [`ChartHitRegion::LeftValueAxis`] when no explicit `price_to_y` is
+    /// supplied, and safely skips snapping when `event.value_to_y` returns
+    /// `None`).
     pub fn handle_pointer_event_with_store(
         &mut self,
         event: &ChartPointerEvent,
@@ -1020,10 +1022,16 @@ impl ShapesInteractionHelper {
     ) -> ShapeInteractionOutcome {
         let prev_tool = self.tool;
         let prev_selected = shapes.selected();
+        let event_price_to_y = |p: f64| event.value_to_y(p);
+        let effective_price_to_y: Option<&dyn Fn(f64) -> Option<f64>> = price_to_y.or_else(|| {
+            (matches!(self.magnet_mode, MagnetMode::Weak { .. })
+                && event.region != ChartHitRegion::LeftValueAxis)
+                .then_some(&event_price_to_y as &dyn Fn(f64) -> Option<f64>)
+        });
         let mut outcome = if self.tool != DrawingTool::Select || self.placement.is_some() {
-            self.handle_drawing_pointer_event(event, shapes, store, price_to_y)
+            self.handle_drawing_pointer_event(event, shapes, store, effective_price_to_y)
         } else {
-            self.handle_select_pointer_event(event, shapes, store, price_to_y)
+            self.handle_select_pointer_event(event, shapes, store, effective_price_to_y)
         };
         self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
         outcome

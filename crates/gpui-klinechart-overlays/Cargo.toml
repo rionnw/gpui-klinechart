@@ -7,14 +7,14 @@ repository.workspace = true
 readme.workspace = true
 keywords = ["gpui", "kline", "chart", "overlays", "trading"]
 categories = ["gui", "visualization", "finance"]
-description = "Official Primitive overlays for gpui-klinechart (background bands, watermark, legend, price lines, marks, shapes, trading, extremes, band fill, volume profile)"
+description = "Official Primitive overlays for gpui-klinechart (background bands, watermark, legend, price lines, marks, shapes, trading, extremes, band fill, volume profile, crosshair action)"
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill", "volume-profile"]
+default = ["background", "watermark", "legend", "price-line", "marks", "shapes", "trading", "extremes", "band-fill", "volume-profile", "crosshair-action"]
 background = []
 watermark = []
 legend = []
@@ -25,6 +25,7 @@ trading = []
 extremes = []
 band-fill = []
 volume-profile = []
+crosshair-action = []
 serde = ["dep:serde", "gpui-klinechart/serde"]
 
 [dependencies]
@@ -60,7 +61,7 @@ required-features = ["shapes"]
 
 [[example]]
 name = "trading_orders"
-required-features = ["trading", "price-line"]
+required-features = ["trading", "price-line", "crosshair-action"]
 
 [[example]]
 name = "annotations_and_bands"

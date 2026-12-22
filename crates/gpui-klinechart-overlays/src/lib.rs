@@ -12,6 +12,7 @@
 //! - `extremes`: `ExtremesPrimitive`
 //! - `band-fill`: `BandFillPrimitive` & `BandFillSpec`
 //! - `volume-profile`: `VolumeProfilePrimitive`, `VolumeProfileStyle`, & `VolumeProfileSnapshot`
+//! - `crosshair-action`: `CrosshairActionPrimitive`, `CrosshairActionStyle`, & `CrosshairActionHit`
 //!
 //! An optional default-off `serde` feature enables serialization for overlay
 //! data and style structs (enabling `gpui-klinechart/serde`).
@@ -27,6 +28,8 @@ mod stroke;
 pub mod background;
 #[cfg(feature = "band-fill")]
 pub mod band_fill;
+#[cfg(feature = "crosshair-action")]
+pub mod crosshair_action;
 #[cfg(feature = "extremes")]
 pub mod extremes;
 #[cfg(feature = "legend")]
@@ -51,6 +54,8 @@ pub use error::{BandFillId, OverlayError, PriceLineId, ShapeId};
 pub use background::{BackgroundBand, BackgroundBandsPrimitive};
 #[cfg(feature = "band-fill")]
 pub use band_fill::{BandFillPrimitive, BandFillSpec};
+#[cfg(feature = "crosshair-action")]
+pub use crosshair_action::{CrosshairActionHit, CrosshairActionPrimitive, CrosshairActionStyle};
 #[cfg(feature = "extremes")]
 pub use extremes::ExtremesPrimitive;
 #[cfg(feature = "legend")]
