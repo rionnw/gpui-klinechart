@@ -2167,21 +2167,30 @@ impl KLineChart {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (local, is_inside, was_inside, drag_snapshot, hit) = {
-            let state = self.state.borrow();
+        let (local, is_inside, was_inside, drag_snapshot, pre_shift_changed, hit) = {
+            let mut state = self.state.borrow_mut();
             let Some(local) = state.local_from_window(event.position) else {
                 return;
             };
             let is_inside = hitbox_hovered && state.point_in_bounds(local);
             let drag = state.pointer.drag;
-            let hit = if is_inside
+            let (pre_shift_changed, hit) = if is_inside
                 && (drag.is_none() || matches!(drag, ActiveDrag::ExternalCapture { .. }))
             {
-                state.hit_test_primitives(event.position)
+                let shift_changed =
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx));
+                (shift_changed, state.hit_test_primitives(event.position))
             } else {
-                None
+                (false, None)
             };
-            (local, is_inside, state.pointer.was_inside_bounds, drag, hit)
+            (
+                local,
+                is_inside,
+                state.pointer.was_inside_bounds,
+                drag,
+                pre_shift_changed,
+                hit,
+            )
         };
 
         // External pointer capture routes Move/implicit-Up exclusively to on_pointer_event.
@@ -2197,7 +2206,7 @@ impl KLineChart {
                 } else {
                     is_magnet_modifier(&event.modifiers, cx)
                 };
-                let shift_changed = state.set_temporary_magnet(next_magnet);
+                let shift_changed = pre_shift_changed | state.set_temporary_magnet(next_magnet);
                 if released {
                     state.pointer.drag = ActiveDrag::None;
                     state.pointer.press_origin = None;
@@ -2291,11 +2300,12 @@ impl KLineChart {
             }
             let hover_changed = state.pointer.hover_cursor != new_hover;
             state.pointer.hover_cursor = new_hover;
-            let shift_changed = if is_inside || !drag_snapshot.is_none() {
-                state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx))
-            } else {
-                false
-            };
+            let shift_changed = pre_shift_changed
+                | if is_inside || !drag_snapshot.is_none() {
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx))
+                } else {
+                    false
+                };
             let emit_move_events =
                 state.options.emit_pointer_move_events && is_inside && drag_snapshot.is_none();
             let need_intercept =

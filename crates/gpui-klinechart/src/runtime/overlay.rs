@@ -1,4 +1,4 @@
-//! Unified [`Primitive`] registry, pane-slot binding, and strict 11-stage
+//! Unified [`Primitive`] registry, pane-slot binding, and strict 12-stage
 //! reverse hit-testing.
 
 use gpui_kit::{Bounds, Pixels, Point, point, px, size};
@@ -159,7 +159,7 @@ impl ChartRuntime {
     }
 
     /// Hit-tests mounted primitives at `window_pos` in exact reverse of the
-    /// 11-stage draw order using half-open `[top, bottom)` pane selection
+    /// 12-stage draw order using half-open `[top, bottom)` pane selection
     /// matching `ChartPointerEvent` and `resolve_crosshair`.
     pub(crate) fn hit_test_primitives(
         &self,

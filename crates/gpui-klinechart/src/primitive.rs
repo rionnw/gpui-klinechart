@@ -285,6 +285,12 @@ pub enum PrimitiveLayer {
     AboveSeries,
     /// Painted above the crosshair and axis badges (for example interactive
     /// crosshair action buttons or topmost HUD affordances).
+    ///
+    /// Stage 12 painting is clipped to `plot_bounds()` (pane-scoped) or
+    /// `stack_bounds()` (`FullStack`), while `hit_test` runs before axis
+    /// passes so controls near or straddling axis borders remain reachable.
+    /// Clamp hit rects to `ctx.plot_bounds()` / `ctx.stack_bounds()` inside
+    /// `hit_test` if strict visual-clip parity is desired.
     AboveCrosshair,
 }
 
@@ -303,7 +309,7 @@ pub enum PrimitiveScope {
 }
 
 /// Identifies which stage/clip region is currently being hit-tested,
-/// guaranteeing hit order strictly mirrors the 11-stage draw order.
+/// guaranteeing hit order strictly mirrors the 12-stage draw order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrimitiveHitPass {
