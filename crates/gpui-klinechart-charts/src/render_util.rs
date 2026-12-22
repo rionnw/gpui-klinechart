@@ -21,6 +21,9 @@ pub(crate) fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> O
     let LinePattern::Dashed { dash, gap } = pattern else {
         return None;
     };
+    if !dash.is_finite() || !gap.is_finite() {
+        return None;
+    }
     let dash_clamped = dash.max(1.0);
     let gap_clamped = gap.max(1.0);
     let step = f64::from(dash_clamped) + f64::from(gap_clamped);
@@ -42,7 +45,12 @@ pub(crate) fn paint_horizontal_line(
     }
     let left = x0.min(x1);
     let width = (x1 - x0).abs();
-    if width <= 0.0 {
+    if width <= 0.0
+        || !(left as f32).is_finite()
+        || !((left + width) as f32).is_finite()
+        || !(y as f32).is_finite()
+        || !(width as f32).is_finite()
+    {
         return;
     }
     let color = color_to_hsla(line.color);
@@ -60,7 +68,7 @@ pub(crate) fn paint_horizontal_line(
         LinePattern::Solid => paint_solid(window),
         LinePattern::Dashed { .. } => {
             if let Some((dash, gap)) = resolve_dash_array(line.pattern, width) {
-                let mut builder = PathBuilder::stroke(px(line.width));
+                let mut builder = PathBuilder::stroke(px(line.width.max(0.5)));
                 builder = builder.dash_array(&[px(dash), px(gap)]);
                 builder.move_to(point(px(left as f32), px(y as f32)));
                 builder.line_to(point(px((left + width) as f32), px(y as f32)));
@@ -81,7 +89,12 @@ pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64,
     }
     let top = y0.min(y1);
     let height = (y1 - y0).abs();
-    if height <= 0.0 {
+    if height <= 0.0
+        || !(x as f32).is_finite()
+        || !(top as f32).is_finite()
+        || !((top + height) as f32).is_finite()
+        || !(height as f32).is_finite()
+    {
         return;
     }
     let color = color_to_hsla(line.color);
@@ -99,7 +112,7 @@ pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64,
         LinePattern::Solid => paint_solid(window),
         LinePattern::Dashed { .. } => {
             if let Some((dash, gap)) = resolve_dash_array(line.pattern, height) {
-                let mut builder = PathBuilder::stroke(px(line.width));
+                let mut builder = PathBuilder::stroke(px(line.width.max(0.5)));
                 builder = builder.dash_array(&[px(dash), px(gap)]);
                 builder.move_to(point(px(x as f32), px(top as f32)));
                 builder.line_to(point(px(x as f32), px((top + height) as f32)));
@@ -120,7 +133,15 @@ pub(crate) fn paint_line_segment(
     p1: (f64, f64),
     line: &LineStyle,
 ) {
-    if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+    if !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || !p1.0.is_finite()
+        || !p1.1.is_finite()
+        || !(p0.0 as f32).is_finite()
+        || !(p0.1 as f32).is_finite()
+        || !(p1.0 as f32).is_finite()
+        || !(p1.1 as f32).is_finite()
+    {
         return;
     }
     let span = (p1.0 - p0.0).hypot(p1.1 - p0.1);
@@ -432,10 +453,8 @@ pub(crate) fn for_each_lttb_point(
         };
 
         let mut max_abs = prev_y.abs().max(avg_y.abs());
-        if max_abs > 1e150 {
-            for offset in cur_start..cur_end {
-                max_abs = max_abs.max(values[run.start + offset].abs());
-            }
+        for offset in cur_start..cur_end {
+            max_abs = max_abs.max(values[run.start + offset].abs());
         }
         let inv_scale = if max_abs > 1e150 { 1.0 / max_abs } else { 1.0 };
         let py_s = prev_y * inv_scale;
@@ -490,5 +509,15 @@ mod tests {
         assert_eq!(format_compact_number(12_500_000.0), "12.50M");
         assert_eq!(format_compact_number(8_400.0), "8.40K");
         assert_eq!(format_compact_number(0.0), "0");
+    }
+
+    #[test]
+    fn lttb_handles_huge_spike_when_endpoints_are_zero() {
+        let values = [0.0, 0.0, 1e308, 0.0, 0.0];
+        let mut picked = Vec::new();
+        for_each_lttb_point(&values, 0..values.len(), 3, |idx, val| {
+            picked.push((idx, val));
+        });
+        assert_eq!(picked, vec![(0, 0.0), (2, 1e308), (4, 0.0)]);
     }
 }

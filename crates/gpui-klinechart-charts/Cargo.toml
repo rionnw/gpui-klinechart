@@ -37,5 +37,25 @@ serde_json.workspace = true
 name = "watchlist_sparklines"
 required-features = ["sparkline"]
 
+[[example]]
+name = "market_treemap"
+required-features = ["treemap"]
+
+[[example]]
+name = "equity_curve"
+required-features = ["equity"]
+
+[[example]]
+name = "orderbook_depth"
+required-features = ["depth"]
+
+[[example]]
+name = "returns_heatmap"
+required-features = ["heatmap"]
+
+[[example]]
+name = "term_structure"
+required-features = ["term-structure"]
+
 [lints]
 workspace = true

@@ -122,13 +122,11 @@ impl DivergingColorScale {
             return self.neutral_background;
         }
         if value > self.center {
-            let span = self.max - self.center;
-            let raw_t = ((value - self.center) / span).clamp(0.0, 1.0);
+            let raw_t = normalized_span_ratio(value, self.center, self.max, self.center);
             let weight = 0.18 + 0.82 * raw_t.powf(0.85);
             lerp_color(self.neutral_background, self.palette.up, weight)
         } else {
-            let span = self.center - self.min;
-            let raw_t = ((self.center - value) / span).clamp(0.0, 1.0);
+            let raw_t = normalized_span_ratio(self.center, value, self.center, self.min);
             let weight = 0.18 + 0.82 * raw_t.powf(0.85);
             lerp_color(self.neutral_background, self.palette.down, weight)
         }
@@ -138,15 +136,41 @@ impl DivergingColorScale {
     /// from the sRGB relative luminance of `bg`.
     #[must_use]
     pub fn contrast_text_color(bg: Color) -> Color {
-        let luminance = 0.2126 * srgb_channel_to_linear(bg.r())
-            + 0.7152 * srgb_channel_to_linear(bg.g())
-            + 0.0722 * srgb_channel_to_linear(bg.b());
-        if luminance > 0.42 {
+        if relative_luminance(bg) > 0.42 {
             DARK_TEXT_COLOR
         } else {
             LIGHT_TEXT_COLOR
         }
     }
+}
+
+/// Computes the WCAG sRGB relative luminance of `color` in `[0.0, 1.0]`.
+#[inline]
+pub(crate) fn relative_luminance(color: Color) -> f64 {
+    0.2126 * srgb_channel_to_linear(color.r())
+        + 0.7152 * srgb_channel_to_linear(color.g())
+        + 0.0722 * srgb_channel_to_linear(color.b())
+}
+
+fn normalized_span_ratio(num_a: f64, num_b: f64, den_a: f64, den_b: f64) -> f64 {
+    let num = num_a - num_b;
+    let den = den_a - den_b;
+    if num.is_finite() && den.is_finite() && den > 0.0 {
+        return (num / den).clamp(0.0, 1.0);
+    }
+    let scale = num_a
+        .abs()
+        .max(num_b.abs())
+        .max(den_a.abs())
+        .max(den_b.abs());
+    if scale.is_finite() && scale > 0.0 {
+        let n_num = num_a / scale - num_b / scale;
+        let n_den = den_a / scale - den_b / scale;
+        if n_num.is_finite() && n_den.is_finite() && n_den > 0.0 {
+            return (n_num / n_den).clamp(0.0, 1.0);
+        }
+    }
+    0.0
 }
 
 fn sanitize_limit(limit: f64) -> f64 {
@@ -270,6 +294,25 @@ mod tests {
         let scale = DivergingColorScale::light(TrendPalette::red_up_light(), f64::NAN);
         assert_eq!((scale.min, scale.center, scale.max), (-1.0, 0.0, 1.0));
         assert!(scale.validate().is_ok());
+    }
+
+    #[test]
+    fn sample_handles_overflowing_finite_domains_and_luminance() {
+        let palette = TrendPalette::green_up_dark();
+        let sym = DivergingColorScale::dark(palette, 1.0).with_domain(-f64::MAX, 0.0, f64::MAX);
+        assert_eq!(sym.sample(f64::MAX), palette.up);
+        assert_eq!(sym.sample(-f64::MAX), palette.down);
+        assert_eq!(sym.sample(0.0), sym.neutral_background);
+
+        let asym = DivergingColorScale::dark(palette, 1.0).with_domain(-1e308, 1e308, f64::MAX);
+        assert_eq!(asym.sample(f64::MAX), palette.up);
+        assert_eq!(asym.sample(-1e308), palette.down);
+        let mid = asym.sample(0.0);
+        assert_ne!(mid, asym.neutral_background);
+        assert_ne!(mid, palette.down);
+
+        assert!(relative_luminance(Color::from_rgb_hex(0xffffff)) > 0.99);
+        assert!(relative_luminance(Color::from_rgb_hex(0x000000)) < 0.01);
     }
 
     #[cfg(feature = "serde")]

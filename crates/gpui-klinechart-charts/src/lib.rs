@@ -8,13 +8,21 @@
 //!
 //! # Features
 //!
-//! - `sparkline` (default): stateless transparent `Sparkline` element,
-//!   `SparklineStyle`, and low-level `paint_sparkline` renderer.
-//! - `treemap` (default): squarified market/portfolio treemap chart.
-//! - `equity` (default): equity/return curve and linked underwater drawdown chart.
-//! - `depth` (default): order-book market depth chart.
-//! - `heatmap` (default): monthly and daily calendar returns heatmap chart.
-//! - `term-structure` (default): term structure, yield curve, and IV smile chart.
+//! - `sparkline` (default): stateless transparent [`Sparkline`] element,
+//!   [`SparklineStyle`], [`SparklineDownsample`], and [`paint_sparkline`].
+//! - `treemap` (default): squarified market/portfolio treemap layout,
+//!   [`paint_treemap`], and interactive [`TreemapChart`].
+//! - `equity` (default): equity/return curve math helpers,
+//!   [`paint_equity_curve`], and interactive [`EquityCurveChart`] with linked
+//!   underwater drawdown and range measurement.
+//! - `depth` (default): order-book depth curve aggregation,
+//!   [`paint_depth_chart`], and interactive [`DepthChart`].
+//! - `heatmap` (default): monthly and daily calendar returns heatmap,
+//!   [`monthly_returns_from_daily`], [`paint_returns_heatmap`], and interactive
+//!   [`ReturnsHeatmapChart`].
+//! - `term-structure` (default): yield curve, futures term structure, and IV
+//!   smile chart with Fritsch–Carlson [`sample_monotone_cubic`],
+//!   [`paint_term_structure`], and interactive [`TermStructureChart`].
 //! - `serde` (disabled by default): enables serialization for style and data
 //!   structs (forwarding `gpui-klinechart/serde`).
 //!
@@ -65,5 +73,33 @@ pub mod treemap;
 
 pub use color_scale::DivergingColorScale;
 pub use error::ChartsError;
+
+#[cfg(feature = "depth")]
+pub use depth::{
+    DepthChart, DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthLevel, DepthSide,
+    DepthStyle, DepthValueMode, compute_depth_curve, paint_depth_chart,
+};
+#[cfg(feature = "equity")]
+pub use equity::{
+    DrawdownSummary, EquityCurveChart, EquityCurveStyle, EquityFillMode, EquityHoverState,
+    EquityPoint, EquitySelection, EquitySeries, EquitySeriesRole, PeriodMetrics,
+    compute_period_metrics, cumulative_returns_from_nav, excess_returns, paint_equity_curve,
+    underwater_drawdown,
+};
+#[cfg(feature = "heatmap")]
+pub use heatmap::{
+    DailyReturnCell, HeatmapCellHit, HeatmapStyle, MonthlyReturnCell, ReturnsHeatmapChart,
+    ReturnsHeatmapData, monthly_returns_from_daily, paint_returns_heatmap,
+};
 #[cfg(feature = "sparkline")]
 pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};
+#[cfg(feature = "term-structure")]
+pub use term_structure::{
+    CurveInterpolation, TermHoverInfo, TermPoint, TermReferenceX, TermSeries, TermStructureChart,
+    TermStructureStyle, TermXAxisMode, paint_term_structure, sample_monotone_cubic,
+};
+#[cfg(feature = "treemap")]
+pub use treemap::{
+    TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, TreemapTile,
+    compute_treemap_layout, paint_treemap,
+};

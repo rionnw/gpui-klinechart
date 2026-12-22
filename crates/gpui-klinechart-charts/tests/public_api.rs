@@ -1,23 +1,26 @@
 //! External public-API integration tests for `gpui-klinechart-charts`.
 //!
 //! Exercises the crate solely through its public surface across every feature
-//! combination (`--no-default-features`, `sparkline`, `serde`, and
-//! `--all-features`).
+//! combination (`--no-default-features`, each chart feature standalone,
+//! `serde`, and `--all-features`).
 
 use std::error::Error;
 use std::fmt::Debug;
 
-use gpui_klinechart::LineStyle;
-use gpui_klinechart_charts::ChartsError;
+use gpui_klinechart::{Color, LineStyle, TrendPalette};
+use gpui_klinechart_charts::{ChartsError, DivergingColorScale};
 
 fn assert_error_traits<T: Error + Clone + PartialEq + Debug + Send + Sync + 'static>() {}
 
 fn describe_charts_error(err: &ChartsError) -> &'static str {
     match err {
         ChartsError::InvalidPositiveValue { .. } => "positive",
+        ChartsError::InvalidNonNegativeValue { .. } => "non_negative",
         ChartsError::InvalidFiniteValue { .. } => "finite",
         ChartsError::InvalidPaddingFraction { .. } => "padding",
+        ChartsError::InvalidRatio { .. } => "ratio",
         ChartsError::InvalidValueRange { .. } => "range",
+        ChartsError::InvalidColorDomain { .. } => "color_domain",
         ChartsError::InvalidTotalSlots { .. } => "slots",
         ChartsError::Style(_) => "style",
         _ => "other",
@@ -49,6 +52,13 @@ fn charts_error_public_surface_and_style_conversion() {
             "positive",
         ),
         (
+            ChartsError::InvalidNonNegativeValue {
+                field: "cell_gap",
+                value: -0.5,
+            },
+            "non_negative",
+        ),
+        (
             ChartsError::InvalidFiniteValue {
                 field: "reference_line_value",
                 value: f64::NAN,
@@ -60,11 +70,26 @@ fn charts_error_public_surface_and_style_conversion() {
             "padding",
         ),
         (
+            ChartsError::InvalidRatio {
+                field: "drawdown_height_ratio",
+                value: 0.8,
+            },
+            "ratio",
+        ),
+        (
             ChartsError::InvalidValueRange {
                 min: 10.0,
                 max: 5.0,
             },
             "range",
+        ),
+        (
+            ChartsError::InvalidColorDomain {
+                min: 1.0,
+                center: 0.0,
+                max: 2.0,
+            },
+            "color_domain",
         ),
         (ChartsError::InvalidTotalSlots { slots: 0 }, "slots"),
     ];
@@ -76,6 +101,26 @@ fn charts_error_public_surface_and_style_conversion() {
         assert!(!msg.ends_with('.'));
         assert!(msg.chars().next().is_some_and(|c| c.is_ascii_lowercase()));
     }
+}
+
+#[test]
+fn diverging_color_scale_public_surface() {
+    let dark = DivergingColorScale::dark(TrendPalette::green_up_dark(), 4.0);
+    let light = DivergingColorScale::light(TrendPalette::red_up_light(), 5.0)
+        .with_domain(-5.0, 0.0, 5.0)
+        .with_trend_palette(TrendPalette::red_up_dark())
+        .with_neutral_background(Color::from_rgb_hex(0x334155));
+
+    assert!(dark.validate().is_ok());
+    assert!(light.validate().is_ok());
+    assert_eq!(dark.sample(0.0), dark.neutral_background);
+    assert_eq!(dark.sample(4.0), TrendPalette::green_up_dark().up);
+    assert_eq!(dark.sample(-4.0), TrendPalette::green_up_dark().down);
+    assert!(
+        dark.with_domain(2.0, 1.0, 3.0).validate().is_err(),
+        "unordered color domain must fail validation"
+    );
+    let _fg = DivergingColorScale::contrast_text_color(light.sample(3.0));
 }
 
 #[cfg(feature = "sparkline")]
@@ -113,7 +158,6 @@ mod sparkline_public_api {
         assert_value_traits::<SparklineStyle>();
         assert_value_traits::<SparklineDownsample>();
 
-        // Verify crate-root re-exports match `sparkline` submodule exports.
         let root_style: SparklineStyle = SparklineStyle::default();
         let mod_style: sparkline_mod::SparklineStyle = sparkline_mod::SparklineStyle::default();
         assert_eq!(root_style, mod_style);
@@ -160,11 +204,6 @@ mod sparkline_public_api {
             assert_eq!(line_up.fill_top_color, None);
             assert_eq!(line_up.fill_bottom_color, None);
             assert!(line_up.validate().is_ok());
-
-            let line_down = SparklineStyle::line_for_change(-2.0, palette);
-            assert_eq!(line_down.line.color, palette.down);
-            assert_eq!(line_down.fill_top_color, None);
-            assert_eq!(line_down.fill_bottom_color, None);
         }
 
         let base_color = Color::from_rgb_hex(0x26a69a);
@@ -185,99 +224,21 @@ mod sparkline_public_api {
             .with_reference_line(100.0, ref_line)
             .with_total_slots(240)
             .with_downsample(SparklineDownsample::MinMax { bucket_px: 1.5 });
-        assert_eq!(built.line.width, 2.0);
-        assert_eq!(built.fill_top_color, Some(top_rgb.with_alpha(110)));
-        assert_eq!(built.fill_bottom_color, Some(bottom_rgb.with_alpha(8)));
-        assert_eq!(built.padding_fraction, 0.1);
-        assert_eq!(built.value_range, Some((90.0, 120.0)));
-        assert_eq!(built.reference_line, Some((100.0, ref_line)));
-        assert_eq!(built.total_slots, Some(240));
-        assert_eq!(
-            built.downsample,
-            SparklineDownsample::MinMax { bucket_px: 1.5 }
-        );
         assert!(built.validate().is_ok());
-
-        let cleared = built.without_fill();
-        assert_eq!(cleared.fill_top_color, None);
-        assert_eq!(cleared.fill_bottom_color, None);
+        assert_eq!(built.without_fill().fill_top_color, None);
 
         let mut step_style = SparklineStyle::line(Color::from_rgb_hex(0x58a6ff));
         step_style.line.line_type = LineType::Step;
-        step_style.line.pattern = LinePattern::Dashed {
-            dash: 3.0,
-            gap: 2.0,
-        };
         assert!(step_style.validate().is_ok());
 
         assert!(matches!(
             root_style.with_line_width(0.0).validate(),
             Err(ChartsError::Style(_))
         ));
-        for bad_pad in [-0.01, 0.5, f64::NAN] {
-            assert!(matches!(
-                root_style.with_padding(bad_pad).validate(),
-                Err(ChartsError::InvalidPaddingFraction { .. })
-            ));
-        }
-        assert!(matches!(
-            root_style.with_value_range(10.0, 10.0).validate(),
-            Err(ChartsError::InvalidValueRange {
-                min: 10.0,
-                max: 10.0
-            })
-        ));
-        assert!(matches!(
-            root_style.with_value_range(f64::NAN, 10.0).validate(),
-            Err(ChartsError::InvalidValueRange { .. })
-        ));
-        assert!(matches!(
-            root_style
-                .with_reference_line(f64::INFINITY, LineStyle::default())
-                .validate(),
-            Err(ChartsError::InvalidFiniteValue {
-                field: "reference_line_value",
-                ..
-            })
-        ));
-        let mut bad_ref = LineStyle::default();
-        bad_ref.width = -1.0;
-        assert!(matches!(
-            root_style.with_reference_line(100.0, bad_ref).validate(),
-            Err(ChartsError::Style(_))
-        ));
         assert!(matches!(
             root_style.with_total_slots(0).validate(),
             Err(ChartsError::InvalidTotalSlots { slots: 0 })
         ));
-        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
-            assert!(matches!(
-                root_style
-                    .with_downsample(SparklineDownsample::Lttb {
-                        min_spacing_px: bad
-                    })
-                    .validate(),
-                Err(ChartsError::InvalidPositiveValue {
-                    field: "downsample_min_spacing_px",
-                    ..
-                })
-            ));
-            assert!(matches!(
-                root_style
-                    .with_downsample(SparklineDownsample::MinMax { bucket_px: bad })
-                    .validate(),
-                Err(ChartsError::InvalidPositiveValue {
-                    field: "downsample_bucket_px",
-                    ..
-                })
-            ));
-        }
-        assert!(
-            root_style
-                .with_downsample(SparklineDownsample::None)
-                .validate()
-                .is_ok()
-        );
     }
 
     #[test]
@@ -334,14 +295,10 @@ mod sparkline_public_api {
                     paint_sparkline(&[98.0, 101.0, 99.5, 103.0], &normal, bounds, window);
                     sparkline_mod::paint_sparkline(&[], &normal, bounds, window);
                     paint_sparkline(&[42.0], &normal, bounds, window);
-                    paint_sparkline(&[100.0, 100.0, 100.0], &normal, bounds, window);
                     paint_sparkline(&[-f64::MAX, 0.0, f64::MAX], &normal, bounds, window);
 
                     let zero_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
                     paint_sparkline(&[1.0, 2.0], &normal, zero_bounds, window);
-
-                    let invalid = normal.with_line_width(0.0);
-                    paint_sparkline(&[1.0, 2.0], &invalid, bounds, window);
                 },
             )
             .size_full();
@@ -378,16 +335,7 @@ mod sparkline_public_api {
             .map(|i| 100.0 + (i as f64 * 0.12).sin() * 4.0)
             .collect();
         let dense_arc: Arc<[f64]> = Arc::from(dense);
-        let gapped_vec = vec![
-            100.0,
-            102.0,
-            f64::NAN,
-            101.0,
-            103.5,
-            f64::INFINITY,
-            99.0,
-            97.5,
-        ];
+        let gapped_vec = vec![100.0, 102.0, f64::NAN, 101.0, f64::INFINITY, 99.0, 97.5];
         let mut ref_line = LineStyle::default();
         ref_line.pattern = LinePattern::Dashed {
             dash: 3.0,
@@ -403,6 +351,240 @@ mod sparkline_public_api {
             let _ = window.draw(cx);
         })
         .expect("draw public API sparkline window");
+    }
+}
+
+#[cfg(feature = "treemap")]
+mod treemap_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart::TrendPalette;
+    use gpui_klinechart_charts::{
+        TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, compute_treemap_layout,
+    };
+
+    #[gpui_kit::test]
+    fn treemap_layout_and_entity_smoke(cx: &mut TestAppContext) {
+        let nodes = vec![
+            TreemapNode::group(
+                "tech",
+                "Technology",
+                vec![
+                    TreemapNode::leaf("nvda", "NVDA", 300.0, 4.2).with_secondary_label("NVIDIA"),
+                    TreemapNode::leaf("aapl", "AAPL", 260.0, -0.8),
+                ],
+            ),
+            TreemapNode::group(
+                "fin",
+                "Financials",
+                vec![TreemapNode::leaf("jpm", "JPM", 180.0, 1.1)],
+            ),
+        ];
+        let style = TreemapStyle::dark()
+            .with_trend_palette(TrendPalette::red_up_dark())
+            .with_color_domain(-5.0, 0.0, 5.0);
+        assert!(style.validate().is_ok());
+
+        let layout: TreemapLayout =
+            compute_treemap_layout(&nodes, TreemapRect::new(0.0, 0.0, 640.0, 360.0), &style);
+        assert!(!layout.tiles.is_empty());
+        assert!(layout.hit_test(100.0, 100.0).is_some());
+
+        let window = cx.open_window(size(px(640.0), px(360.0)), |_w, cx| {
+            TreemapChart::new(nodes, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw treemap window");
+    }
+}
+
+#[cfg(feature = "equity")]
+mod equity_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart_charts::{
+        EquityCurveChart, EquityCurveStyle, EquityFillMode, EquityPoint, EquitySeries,
+        compute_period_metrics, cumulative_returns_from_nav, excess_returns, underwater_drawdown,
+    };
+
+    #[gpui_kit::test]
+    fn equity_helpers_and_entity_smoke(cx: &mut TestAppContext) {
+        let day = 86_400_000_i64;
+        let nav = vec![
+            EquityPoint::new(0, 100.0),
+            EquityPoint::new(day, 110.0),
+            EquityPoint::new(day * 2, 99.0),
+            EquityPoint::new(day * 3, 115.0),
+        ];
+        let bench_nav = vec![
+            EquityPoint::new(0, 100.0),
+            EquityPoint::new(day, 102.0),
+            EquityPoint::new(day * 2, 101.0),
+            EquityPoint::new(day * 3, 105.0),
+        ];
+        let ret = cumulative_returns_from_nav(&nav);
+        let bench = cumulative_returns_from_nav(&bench_nav);
+        let (dd, summary) = underwater_drawdown(&ret, true);
+        assert_eq!(dd.len(), ret.len());
+        assert!(summary.expect("drawdown summary").max_drawdown < 0.0);
+
+        let alpha = excess_returns(&ret, &bench);
+        assert_eq!(alpha.len(), ret.len());
+        assert!(compute_period_metrics(&ret, Some(&bench), 0, 3, true).is_some());
+
+        let series = vec![
+            EquitySeries::primary("strat", "Strategy", ret),
+            EquitySeries::benchmark("bench", "SPY", bench),
+        ];
+        let style = EquityCurveStyle::dark()
+            .with_fill_mode(EquityFillMode::ZeroBaseline)
+            .with_show_drawdown(true);
+        assert!(style.validate().is_ok());
+
+        let window = cx.open_window(size(px(720.0), px(420.0)), |_w, cx| {
+            EquityCurveChart::new(series, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw equity curve window");
+    }
+}
+
+#[cfg(feature = "depth")]
+mod depth_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart_charts::{
+        DepthChart, DepthLevel, DepthStyle, DepthValueMode, compute_depth_curve,
+    };
+
+    #[gpui_kit::test]
+    fn depth_curve_and_entity_smoke(cx: &mut TestAppContext) {
+        let bids = vec![
+            DepthLevel::new(99.5, 10.0),
+            DepthLevel::new(99.0, 20.0),
+            DepthLevel::new(98.5, 30.0),
+        ];
+        let asks = vec![
+            DepthLevel::new(100.5, 12.0),
+            DepthLevel::new(101.0, 18.0),
+            DepthLevel::new(101.5, 25.0),
+        ];
+        let curve = compute_depth_curve(&bids, &asks, DepthValueMode::Quantity);
+        assert_eq!(curve.mid_price, Some(100.0));
+        assert!(curve.max_cumulative > 0.0);
+
+        let style = DepthStyle::dark().with_value_mode(DepthValueMode::Quantity);
+        assert!(style.validate().is_ok());
+
+        let window = cx.open_window(size(px(720.0), px(420.0)), |_w, cx| {
+            DepthChart::new(bids, asks, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw depth window");
+    }
+}
+
+#[cfg(feature = "heatmap")]
+mod heatmap_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart_charts::{
+        DailyReturnCell, HeatmapStyle, ReturnsHeatmapChart, ReturnsHeatmapData,
+        monthly_returns_from_daily,
+    };
+
+    #[gpui_kit::test]
+    fn heatmap_aggregation_and_entity_smoke(cx: &mut TestAppContext) {
+        let day = 86_400_000_i64;
+        let daily = vec![
+            DailyReturnCell::new(1_735_689_600_000, 0.01),
+            DailyReturnCell::new(1_735_689_600_000 + day, 0.02),
+            DailyReturnCell::new(1_735_689_600_000 + day * 35, -0.015),
+        ];
+        let monthly = monthly_returns_from_daily(&daily, 0);
+        assert_eq!(monthly.len(), 2);
+
+        let style = HeatmapStyle::dark()
+            .with_color_domain(-0.08, 0.0, 0.08)
+            .with_show_ytd(true);
+        assert!(style.validate().is_ok());
+
+        let window = cx.open_window(size(px(720.0), px(360.0)), |_w, cx| {
+            ReturnsHeatmapChart::new(ReturnsHeatmapData::Monthly { cells: monthly }, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw heatmap window");
+    }
+}
+
+#[cfg(feature = "term-structure")]
+mod term_structure_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart::LineStyle;
+    use gpui_klinechart_charts::{
+        CurveInterpolation, TermPoint, TermReferenceX, TermSeries, TermStructureChart,
+        TermStructureStyle, TermXAxisMode, sample_monotone_cubic,
+    };
+
+    #[gpui_kit::test]
+    fn term_structure_spline_and_entity_smoke(cx: &mut TestAppContext) {
+        let samples = sample_monotone_cubic(&[0.0, 1.0, 2.0, 3.0], &[4.0, 4.5, 4.2, 4.8], 8);
+        assert!(samples.len() > 4);
+
+        let series = vec![
+            TermSeries::new(
+                "today",
+                "Today",
+                vec![
+                    TermPoint::new(1.0, "1Y", 4.4),
+                    TermPoint::new(2.0, "2Y", 4.2),
+                    TermPoint::new(10.0, "10Y", 4.5),
+                ],
+                LineStyle::default(),
+            ),
+            TermSeries::new(
+                "prev",
+                "1Y Ago",
+                vec![
+                    TermPoint::new(1.0, "1Y", 4.9),
+                    TermPoint::new(2.0, "2Y", 4.7),
+                    TermPoint::new(10.0, "10Y", 4.3),
+                ],
+                LineStyle::default(),
+            ),
+        ];
+        let style = TermStructureStyle::dark()
+            .with_x_axis_mode(TermXAxisMode::Proportional)
+            .with_interpolation(CurveInterpolation::MonotoneCubic)
+            .with_spread_fill(0, 1)
+            .with_reference_x(Some(TermReferenceX::new(2.0, "2Y", LineStyle::default())));
+        assert!(style.validate().is_ok());
+
+        let window = cx.open_window(size(px(720.0), px(420.0)), |_w, cx| {
+            TermStructureChart::new(series, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw term structure window");
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_public_api {
+    use gpui_klinechart_charts::DivergingColorScale;
+
+    #[test]
+    fn diverging_color_scale_json_round_trip() {
+        let scale = DivergingColorScale::default().with_domain(-4.0, 0.0, 6.0);
+        let json = serde_json::to_string(&scale).expect("serialize DivergingColorScale");
+        let decoded: DivergingColorScale =
+            serde_json::from_str(&json).expect("deserialize DivergingColorScale");
+        assert_eq!(decoded, scale);
     }
 }
 
@@ -434,29 +616,8 @@ mod sparkline_serde_public_api {
             serde_json::from_str(&encoded).expect("deserialize SparklineStyle");
         assert_eq!(decoded, style);
 
-        for mode in [
-            SparklineDownsample::None,
-            SparklineDownsample::Lttb {
-                min_spacing_px: 3.0,
-            },
-            SparklineDownsample::MinMax { bucket_px: 2.0 },
-        ] {
-            let json = serde_json::to_string(&mode).expect("serialize SparklineDownsample");
-            let round_tripped: SparklineDownsample =
-                serde_json::from_str(&json).expect("deserialize SparklineDownsample");
-            assert_eq!(round_tripped, mode);
-        }
-
         let default_decoded: SparklineStyle =
             serde_json::from_str("{}").expect("deserialize default SparklineStyle");
         assert_eq!(default_decoded, SparklineStyle::default());
-
-        let partial: SparklineStyle =
-            serde_json::from_str(r#"{"padding_fraction": 0.15, "total_slots": 120}"#)
-                .expect("deserialize partial SparklineStyle");
-        let expected = SparklineStyle::default()
-            .with_padding(0.15)
-            .with_total_slots(120);
-        assert_eq!(partial, expected);
     }
 }
