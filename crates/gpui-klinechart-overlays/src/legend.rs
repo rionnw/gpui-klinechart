@@ -337,6 +337,7 @@ impl LegendPrimitive {
         let bounds = ctx.plot_bounds();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         ctx.style().font_family.hash(&mut hasher);
+        ctx.style().tabular_nums.hash(&mut hasher);
         for s in ctx.pane_series() {
             s.id.hash(&mut hasher);
             s.visible.hash(&mut hasher);
@@ -1715,5 +1716,103 @@ mod tests {
         );
         // Non-finite delta returns None.
         assert_eq!(format_change_strings(f64::NAN, 100.0, fmt), None);
+    }
+
+    #[gpui_kit::test]
+    fn cache_key_hashes_tabular_nums(cx: &mut gpui_kit::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Window, px, size};
+        use gpui_klinechart::core::Bar;
+        use gpui_klinechart::{ChartStyle, KLineChart, Primitive, PrimitivePaintContext};
+
+        struct Probe {
+            legend: LegendPrimitive,
+            keys: Rc<RefCell<Vec<CachedHitKey>>>,
+        }
+
+        impl Primitive for Probe {
+            fn paint_plot(
+                &self,
+                ctx: &PrimitivePaintContext<'_>,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::App,
+            ) {
+                self.keys.borrow_mut().push(self.legend.cache_key(ctx));
+            }
+        }
+
+        struct Host {
+            chart: gpui_kit::Entity<KLineChart>,
+        }
+
+        impl gpui_kit::Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                use gpui_kit::{ParentElement as _, Styled as _, div};
+                div().size_full().child(self.chart.clone())
+            }
+        }
+
+        let bars: Vec<Bar> = (0..10)
+            .map(|i| {
+                Bar::new(
+                    1_700_000_000_000 + i * 60_000,
+                    100.0,
+                    102.0,
+                    99.0,
+                    101.0,
+                    10.0,
+                )
+                .unwrap()
+            })
+            .collect();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let probe = Probe {
+            legend: LegendPrimitive::new(),
+            keys: keys.clone(),
+        };
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |c, cx| {
+                c.try_set_bars(&bars, 0.08, cx).unwrap();
+                c.try_add_primitive(Box::new(probe), cx).unwrap();
+                let mut style = ChartStyle::dark();
+                style.tabular_nums = true;
+                c.try_set_style(style, cx).unwrap();
+            });
+            chart
+        });
+        let w_chart = chart.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                chart: w_chart,
+            })
+            .into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        win.update(cx, |_, window, cx| {
+            chart.update(cx, |c, cx| {
+                let mut style = ChartStyle::dark();
+                style.tabular_nums = false;
+                c.try_set_style(style, cx).unwrap();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let captured = keys.borrow();
+        assert!(captured.len() >= 2, "expected at least two paint frames");
+        assert_ne!(
+            captured[0],
+            *captured.last().unwrap(),
+            "toggling tabular_nums must change LegendPrimitive::cache_key"
+        );
     }
 }

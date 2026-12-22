@@ -19,8 +19,8 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   on `gpui-klinechart`'s public extension surface (`BackgroundBandsPrimitive`,
   `WatermarkPrimitive`, `LegendPrimitive`, `PriceLinePrimitive`,
   `MarksPrimitive`, `ExtremesPrimitive`, `BandFillPrimitive`,
-  `VolumeProfilePrimitive`, plus `ShapesPrimitive` / `DrawingTool` /
-  `ShapesInteractionHelper` and `TradingPrimitive`).
+  `VolumeProfilePrimitive`, `CrosshairActionPrimitive`, plus `ShapesPrimitive` /
+  `DrawingTool` / `ShapesInteractionHelper` and `TradingPrimitive`).
 - `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
   walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
   error semantics), `ValueSeries`, `align_timestamps_to_base`,
@@ -75,7 +75,7 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
   Cancel, `Esc` drag restore, executions, category toggles) and
   `PriceLinePrimitive` (`PriceLineSpec.visible` + right-axis tag collision
-  avoidance).
+  avoidance), and `CrosshairActionPrimitive` (pin/unpin crosshair `+` button).
 - `crates/gpui-klinechart-overlays/examples/annotations_and_bands.rs`:
   `BackgroundBandsPrimitive`, `WatermarkPrimitive` anchor cycling,
   `MarksPrimitive` (`BarMark`, `TimescaleMark`, hover tooltips, sub-toggles),
@@ -161,7 +161,7 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
   - `gpui-klinechart-overlays`: official optional `Primitive` plugins built
     solely on `gpui-klinechart`'s public API (`background`, `watermark`,
     `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`,
-    `band-fill`, `volume-profile`).
+    `band-fill`, `volume-profile`, `crosshair-action`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
@@ -274,7 +274,7 @@ cargo test -p gpui-klinechart-indicators --no-default-features
 cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
 RUSTDOCFLAGS="-D warnings" cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
 cargo test -p gpui-klinechart-overlays --no-default-features
-for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
 cargo test --workspace --doc --all-features
