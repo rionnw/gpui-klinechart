@@ -400,10 +400,12 @@ impl ChartRuntime {
         Ok(true)
     }
 
-    pub(crate) fn resolve_crosshair_at(
+    pub(crate) fn resolve_crosshair_with_rects(
         &self,
         cursor_local: (f64, f64),
         mode: CrosshairMode,
+        rects: &[PaneRect],
+        time_projection: Option<&TimeProjection>,
     ) -> Option<ResolvedCrosshair> {
         if mode == CrosshairMode::Hidden || self.panes.is_empty() {
             return None;
@@ -416,9 +418,6 @@ impl ChartRuntime {
         let plot_y = y0 + local_plot_y;
         let stack_bottom = plot_y + stack_height;
         let local_cursor = (cursor_local.0 - local_plot_x, cursor_local.1 - local_plot_y);
-        let mut rects = self.hit_rects_scratch.borrow_mut();
-        pane_rects_into(plot_y, stack_height, &self.panes, &mut rects);
-        let time_projection = self.model.time_projection(plot_x, plot_w);
         let external_series = &self.external_series;
 
         resolve_crosshair(
@@ -429,9 +428,9 @@ impl ChartRuntime {
             plot_w,
             stack_bottom,
             &self.model,
-            time_projection.as_ref(),
+            time_projection,
             &self.panes,
-            &rects,
+            rects,
             Some(self.main_pane_slot),
             self.main_series_style,
             self.main_series_visible,
@@ -453,6 +452,24 @@ impl ChartRuntime {
                 }
             },
         )
+    }
+
+    pub(crate) fn resolve_crosshair_at(
+        &self,
+        cursor_local: (f64, f64),
+        mode: CrosshairMode,
+    ) -> Option<ResolvedCrosshair> {
+        if mode == CrosshairMode::Hidden || self.panes.is_empty() {
+            return None;
+        }
+        let bounds = self.bounds?;
+        let (local_plot_x, local_plot_y, plot_w, stack_height) = self.plot_area()?;
+        let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
+        let plot_y = f32::from(bounds.origin.y) as f64 + local_plot_y;
+        let mut rects = self.hit_rects_scratch.borrow_mut();
+        pane_rects_into(plot_y, stack_height, &self.panes, &mut rects);
+        let time_projection = self.model.time_projection(plot_x, plot_w);
+        self.resolve_crosshair_with_rects(cursor_local, mode, &rects, time_projection.as_ref())
     }
 
     /// Returns `(pane, timestamp, value)` for the LOCAL crosshair under the

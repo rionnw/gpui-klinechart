@@ -281,6 +281,10 @@ impl ChartRuntime {
         self.pane_by_id(pane).map(|axis| axis.auto_scale)
     }
 
+    pub(crate) fn pane_weight_by_id(&self, pane: &PaneId) -> Option<f64> {
+        self.pane_by_id(pane).map(|axis| axis.weight)
+    }
+
     pub(crate) fn has_pane_value_format(&self, pane: &PaneId) -> bool {
         self.pane_by_id(pane)
             .is_some_and(|axis| axis.value_format.is_some())

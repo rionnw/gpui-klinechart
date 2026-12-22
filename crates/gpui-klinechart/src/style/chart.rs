@@ -155,6 +155,10 @@ pub struct ChartStyle {
     /// is GPUI's cross-platform system-font sentinel; hosts may override it
     /// with an explicit family name.
     pub font_family: String,
+    /// When `true`, enables OpenType tabular lining numerals (`tnum=1`) when
+    /// shaping axis, price, crosshair, and primitive text labels so live
+    /// updates do not jitter horizontally (default `true`).
+    pub tabular_nums: bool,
     /// Optional custom time label formatter; default labels Unix millisecond
     /// timestamps (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.mmm`, or weight-based labels
     /// on the time axis). Skipped during `serde` serialization/deserialization.
@@ -241,6 +245,7 @@ impl fmt::Debug for ChartStyle {
             .field("label_font_size", &self.label_font_size)
             .field("small_font_size", &self.small_font_size)
             .field("font_family", &self.font_family)
+            .field("tabular_nums", &self.tabular_nums)
             .field(
                 "time_formatter",
                 &self.time_formatter.as_ref().map(|_| "<formatter>"),
@@ -307,6 +312,7 @@ impl PartialEq for ChartStyle {
             && self.label_font_size == other.label_font_size
             && self.small_font_size == other.small_font_size
             && self.font_family == other.font_family
+            && self.tabular_nums == other.tabular_nums
             && formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
             && formatter_eq(
@@ -391,6 +397,7 @@ impl ChartStyle {
             label_font_size: 12.0,
             small_font_size: 11.5,
             font_family: ".SystemUIFont".to_owned(),
+            tabular_nums: true,
             time_formatter: None,
             time_zone_offset_seconds: 0,
             time_zone_offset_resolver: None,
@@ -465,6 +472,7 @@ impl ChartStyle {
             label_font_size: 12.0,
             small_font_size: 11.5,
             font_family: ".SystemUIFont".to_owned(),
+            tabular_nums: true,
             time_formatter: None,
             time_zone_offset_seconds: 0,
             time_zone_offset_resolver: None,
@@ -837,6 +845,8 @@ pub struct ChartStyleOverrides {
     pub small_font_size: Option<f32>,
     /// Optional replacement font family name.
     pub font_family: Option<String>,
+    /// Optional replacement for OpenType tabular lining numerals (`tnum=1`).
+    pub tabular_nums: Option<bool>,
     /// Optional override for the time formatter; `Some(None)` clears it.
     /// Skipped during `serde` serialization/deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -911,6 +921,7 @@ impl fmt::Debug for ChartStyleOverrides {
             .field("label_font_size", &self.label_font_size)
             .field("small_font_size", &self.small_font_size)
             .field("font_family", &self.font_family)
+            .field("tabular_nums", &self.tabular_nums)
             .field(
                 "time_formatter",
                 &self
@@ -983,6 +994,7 @@ impl PartialEq for ChartStyleOverrides {
             && self.label_font_size == other.label_font_size
             && self.small_font_size == other.small_font_size
             && self.font_family == other.font_family
+            && self.tabular_nums == other.tabular_nums
             && optional_formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
             && optional_formatter_eq(
@@ -1214,6 +1226,13 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::tabular_nums`] and returns `self`.
+    #[must_use]
+    pub fn with_tabular_nums(mut self, enabled: bool) -> Self {
+        self.tabular_nums = Some(enabled);
+        self
+    }
+
     /// Sets [`Self::label_font_size`] and returns `self`.
     #[must_use]
     pub fn with_label_font_size(mut self, size: f32) -> Self {
@@ -1358,6 +1377,9 @@ impl ChartStyleOverrides {
         }
         if let Some(value) = &self.font_family {
             style.font_family = value.clone();
+        }
+        if let Some(value) = self.tabular_nums {
+            style.tabular_nums = value;
         }
         if let Some(value) = &self.time_formatter {
             style.time_formatter = value.clone();
