@@ -15,6 +15,14 @@ pub enum ChartsError {
         /// Rejected value.
         value: f32,
     },
+    /// A floating-point parameter that must be finite and non-negative was invalid.
+    #[error("field '{field}' must be finite and non-negative, got {value}")]
+    InvalidNonNegativeValue {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+    },
     /// A floating-point value that must be finite was `NaN` or infinite.
     #[error("field '{field}' must be finite, got {value}")]
     InvalidFiniteValue {
@@ -29,11 +37,29 @@ pub enum ChartsError {
         /// Rejected padding fraction.
         value: f64,
     },
+    /// A ratio parameter fell outside `[0.0, 0.5]` or was non-finite.
+    #[error("field '{field}' must be finite and in [0.0, 0.5], got {value}")]
+    InvalidRatio {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected ratio value.
+        value: f32,
+    },
     /// Explicit vertical value range was non-finite or had `min >= max`.
     #[error("value_range must be finite with min < max, got ({min}, {max})")]
     InvalidValueRange {
         /// Rejected lower bound.
         min: f64,
+        /// Rejected upper bound.
+        max: f64,
+    },
+    /// Diverging color domain was non-finite or violated `min < center < max`.
+    #[error("color domain must be finite with min < center < max, got ({min}, {center}, {max})")]
+    InvalidColorDomain {
+        /// Rejected lower bound.
+        min: f64,
+        /// Rejected center value.
+        center: f64,
         /// Rejected upper bound.
         max: f64,
     },

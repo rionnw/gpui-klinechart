@@ -7,20 +7,20 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    Bounds, ContentMask, Corners, Hsla, IntoElement, PathBuilder, Pixels, Styled as _, Window,
-    canvas, fill, linear_color_stop, linear_gradient, point, px, rgba, size,
+    Bounds, ContentMask, Corners, IntoElement, PathBuilder, Pixels, Styled as _, Window, canvas,
+    fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use gpui_klinechart::core::{ValueConstraint, fitted_value_range};
 use gpui_klinechart::{Color, LinePattern, LineStyle, LineType, TrendPalette};
 
 use crate::ChartsError;
+use crate::render_util::{color_to_hsla, for_each_lttb_point, resolve_dash_array};
 
 const DEFAULT_LINE_WIDTH: f32 = 1.5;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
 const DEFAULT_FILL_BOTTOM_ALPHA: u8 = 0;
 const DEFAULT_PADDING_FRACTION: f64 = 0.08;
 const DEFAULT_DOWNSAMPLE_SPACING_PX: f32 = 2.5;
-const MAX_DASH_SEGMENTS: f64 = 2_048.0;
 
 /// Downsampling strategy applied per contiguous finite run when painting a
 /// sparkline.
@@ -273,11 +273,6 @@ fn default_line(color: Color) -> LineStyle {
 }
 
 #[inline]
-fn color_to_hsla(color: Color) -> Hsla {
-    Hsla::from(rgba(color.to_rgba_u32()))
-}
-
-#[inline]
 fn vertical_inset(line_width: f32, height: f64) -> f64 {
     (f64::from(line_width) * 0.5).ceil().min(height * 0.25)
 }
@@ -356,90 +351,6 @@ fn emit_run_verbatim(values: &[f64], run: Range<usize>, mut visit: impl FnMut(us
     for (idx, &value) in values[run.clone()].iter().enumerate() {
         visit(run.start + idx, value);
     }
-}
-
-fn for_each_lttb_point(
-    values: &[f64],
-    run: Range<usize>,
-    target: usize,
-    mut visit: impl FnMut(usize, f64),
-) {
-    let run_len = run.len();
-    if run_len <= target {
-        emit_run_verbatim(values, run, visit);
-        return;
-    }
-    if target <= 2 {
-        visit(run.start, values[run.start]);
-        visit(run.end - 1, values[run.end - 1]);
-        return;
-    }
-
-    let first_val = values[run.start];
-    visit(run.start, first_val);
-    let mut prev_x = 0.0_f64;
-    let mut prev_y = first_val;
-
-    let buckets = target - 2;
-    let bucket_size = (run_len - 2) as f64 / buckets as f64;
-    let last_offset = run_len - 1;
-
-    for b in 0..buckets {
-        let cur_start = 1 + (b as f64 * bucket_size).floor() as usize;
-        let cur_end = (1 + ((b + 1) as f64 * bucket_size).floor() as usize)
-            .min(last_offset)
-            .max(cur_start + 1);
-
-        let (avg_x, avg_y) = if b + 1 == buckets {
-            (last_offset as f64, values[run.end - 1])
-        } else {
-            let next_start = cur_end;
-            let next_end = (1 + ((b + 2) as f64 * bucket_size).floor() as usize)
-                .min(last_offset)
-                .max(next_start + 1);
-            let mut mean_x = 0.0_f64;
-            let mut mean_y = 0.0_f64;
-            for (n, offset) in (next_start..next_end).enumerate() {
-                let c = (n + 1) as f64;
-                let keep = (c - 1.0) / c;
-                mean_x = mean_x * keep + (offset as f64) / c;
-                // Divide each term before summing so finite extremes (e.g. f64::MAX) cannot overflow.
-                mean_y = mean_y * keep + values[run.start + offset] / c;
-            }
-            (mean_x, mean_y)
-        };
-
-        let mut max_abs = prev_y.abs().max(avg_y.abs());
-        if max_abs > 1e150 {
-            for offset in cur_start..cur_end {
-                max_abs = max_abs.max(values[run.start + offset].abs());
-            }
-        }
-        let inv_scale = if max_abs > 1e150 { 1.0 / max_abs } else { 1.0 };
-        let py_s = prev_y * inv_scale;
-        let ay_s = avg_y * inv_scale;
-        let dx_pa = prev_x - avg_x;
-        let dy_ap = ay_s - py_s;
-
-        let mut best_offset = cur_start;
-        let mut best_val = values[run.start + cur_start];
-        let mut best_area = -1.0_f64;
-        for offset in cur_start..cur_end {
-            let val = values[run.start + offset];
-            let x = offset as f64;
-            let area = (dx_pa * (val * inv_scale - py_s) - (prev_x - x) * dy_ap).abs();
-            if area > best_area {
-                best_area = area;
-                best_offset = offset;
-                best_val = val;
-            }
-        }
-        visit(run.start + best_offset, best_val);
-        prev_x = best_offset as f64;
-        prev_y = best_val;
-    }
-
-    visit(run.end - 1, values[run.end - 1]);
 }
 
 fn for_each_run_point(
@@ -526,19 +437,6 @@ fn for_each_run_point(
             }
         }
     }
-}
-
-fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32, f32)> {
-    let LinePattern::Dashed { dash, gap } = pattern else {
-        return None;
-    };
-    let dash_clamped = dash.max(1.0);
-    let gap_clamped = gap.max(1.0);
-    let step = f64::from(dash_clamped) + f64::from(gap_clamped);
-    if !estimated_span.is_finite() || step <= 0.0 || (estimated_span / step) > MAX_DASH_SEGMENTS {
-        return None;
-    }
-    Some((dash_clamped, gap_clamped))
 }
 
 fn estimate_curve_span(

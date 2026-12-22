@@ -5,17 +5,22 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords = ["gpui", "kline", "chart", "sparkline", "finance"]
+keywords = ["gpui", "kline", "chart", "finance", "treemap"]
 categories = ["gui", "visualization", "finance"]
-description = "Standalone companion financial charts for gpui-klinechart (watchlist sparklines, with future treemap and depth charts)"
+description = "Standalone companion financial charts for gpui-klinechart (sparkline, treemap, equity curve, order-book depth, returns heatmap, and term structure)"
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["sparkline"]
+default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure"]
 sparkline = []
+treemap = []
+equity = []
+depth = []
+heatmap = []
+term-structure = []
 serde = ["dep:serde", "gpui-klinechart/serde"]
 
 [dependencies]

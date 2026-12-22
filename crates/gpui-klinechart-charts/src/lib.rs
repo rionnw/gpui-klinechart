@@ -2,17 +2,21 @@
 //! alongside `gpui-klinechart`.
 //!
 //! These widgets are intentionally separate from the interactive `KLineChart`
-//! entity so hosts can embed lightweight, stateless visualizations directly in
-//! tables, watchlists, and dense dashboards without spinning up a chart model
-//! or overlay runtime.
+//! entity so hosts can embed purpose-built financial visualizations directly in
+//! watchlists, dashboards, backtest reports, and order-book panels without
+//! spinning up a K-line model or overlay runtime.
 //!
 //! # Features
 //!
-//! - `sparkline` (enabled by default): stateless transparent `Sparkline`
-//!   element, `SparklineStyle`, and low-level `paint_sparkline` renderer.
-//! - `serde` (disabled by default): enables serialization for style structs
-//!   (forwarding `gpui-klinechart/serde`).
-//! - Planned future modules: `treemap` and `depth`.
+//! - `sparkline` (default): stateless transparent `Sparkline` element,
+//!   `SparklineStyle`, and low-level `paint_sparkline` renderer.
+//! - `treemap` (default): squarified market/portfolio treemap chart.
+//! - `equity` (default): equity/return curve and linked underwater drawdown chart.
+//! - `depth` (default): order-book market depth chart.
+//! - `heatmap` (default): monthly and daily calendar returns heatmap chart.
+//! - `term-structure` (default): term structure, yield curve, and IV smile chart.
+//! - `serde` (disabled by default): enables serialization for style and data
+//!   structs (forwarding `gpui-klinechart/serde`).
 //!
 //! # Example
 //!
@@ -34,11 +38,32 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod color_scale;
 mod error;
+#[cfg(any(
+    feature = "sparkline",
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
+mod render_util;
 
+#[cfg(feature = "depth")]
+pub mod depth;
+#[cfg(feature = "equity")]
+pub mod equity;
+#[cfg(feature = "heatmap")]
+pub mod heatmap;
 #[cfg(feature = "sparkline")]
 pub mod sparkline;
+#[cfg(feature = "term-structure")]
+pub mod term_structure;
+#[cfg(feature = "treemap")]
+pub mod treemap;
 
+pub use color_scale::DivergingColorScale;
 pub use error::ChartsError;
 #[cfg(feature = "sparkline")]
 pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};
