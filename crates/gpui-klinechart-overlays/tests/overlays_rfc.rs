@@ -56,7 +56,9 @@ mod trading_helper_tests {
         AppContext as _, KeyDownEvent, Keystroke, Modifiers, MouseButton, TestAppContext, point,
         px, size,
     };
-    use gpui_klinechart::{KLineChart, PaneId, PointerAction};
+    use gpui_klinechart::{
+        ChartPointerEvent, KLineChart, PaneId, PointerAction, PointerEventKind, PrimitiveHit,
+    };
     use gpui_klinechart_overlays::{
         ExecutionMark, OrderLine, PositionLine, TradeSide, TradingAction, TradingHit,
         TradingInteractionHelper, TradingPrimitive,
@@ -164,11 +166,13 @@ mod trading_helper_tests {
         let helper = Rc::new(RefCell::new(TradingInteractionHelper::new()));
         assert!(!helper.borrow().is_dragging());
         assert_eq!(helper.borrow().dragging_order_id(), None);
+        assert_eq!(helper.borrow().dragging_original_price(), None);
         assert!(format!("{:?}", helper.borrow()).contains("TradingInteractionHelper"));
 
         let actions = Rc::new(RefCell::new(Vec::<TradingAction>::new()));
         let last_action = Rc::new(RefCell::new(None::<PointerAction>));
         let last_hit = Rc::new(RefCell::new(None::<String>));
+        let event_template = Rc::new(RefCell::new(None::<ChartPointerEvent>));
         let snap_bad = Arc::new(AtomicBool::new(false));
 
         let snap_bad_fn = snap_bad.clone();
@@ -185,6 +189,7 @@ mod trading_helper_tests {
         let a_ptr = actions.clone();
         let la_ptr = last_action.clone();
         let lh_ptr = last_hit.clone();
+        let tpl_ptr = event_template.clone();
         let t_key = trading.clone();
         let h_key = helper.clone();
         let a_key = actions.clone();
@@ -197,6 +202,9 @@ mod trading_helper_tests {
                     .try_add_primitive(Box::new(trading.clone()), cx)
                     .unwrap();
                 chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.hit.is_some() || tpl_ptr.borrow().is_none() {
+                        *tpl_ptr.borrow_mut() = Some(ev.clone());
+                    }
                     if let Some((_, ref hit)) = ev.hit {
                         *lh_ptr.borrow_mut() = Some(hit.part_id.to_string());
                     }
@@ -486,6 +494,206 @@ mod trading_helper_tests {
             window.pointer_up(point(px(200.0), px(fixed_y)), MouseButton::Left, cx);
         })
         .unwrap();
+        trading.borrow_mut().set_visible(true);
+
+        // 10. Direct synthetic checks: Leave mid-drag, cancel_drag states, and
+        //     mid-drag visibility/shows_orders/draggable guards on Move and Up.
+        trading
+            .borrow_mut()
+            .try_upsert_order(
+                OrderLine::new("ord:tmp", TradeSide::Buy, snapped_price)
+                    .with_label("TMP")
+                    .with_draggable(true),
+            )
+            .unwrap();
+        let hit_ev_tpl = event_template
+            .borrow()
+            .clone()
+            .expect("captured real ChartPointerEvent");
+        let prim_id = hit_ev_tpl.hit.as_ref().expect("captured hit event").0;
+        let mk = |kind: PointerEventKind,
+                  button: Option<MouseButton>,
+                  value: Option<f64>,
+                  hit: Option<&str>| {
+            let mut ev = hit_ev_tpl.clone();
+            ev.kind = kind;
+            ev.button = button;
+            ev.pane = Some(PaneId::Main);
+            ev.value = value;
+            ev.hit = hit.map(|h| (prim_id, PrimitiveHit::new(h.to_owned(), None)));
+            ev
+        };
+
+        // Idle cancel_drag returns None.
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            None
+        );
+
+        // Leave mid-drag consumes without cancelling drag.
+        let down = mk(
+            PointerEventKind::Down,
+            Some(MouseButton::Left),
+            Some(snapped_price),
+            Some("trading:order:ord:tmp:body"),
+        );
+        let mv = mk(
+            PointerEventKind::Move,
+            Some(MouseButton::Left),
+            Some(snapped_price + 2.0),
+            None,
+        );
+        let leave = mk(PointerEventKind::Leave, None, None, None);
+        let up = mk(
+            PointerEventKind::Up,
+            Some(MouseButton::Left),
+            Some(snapped_price + 2.0),
+            None,
+        );
+
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&down, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert_eq!(
+            helper.borrow().dragging_original_price(),
+            Some(snapped_price)
+        );
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&leave, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert!(helper.borrow().is_dragging());
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            Some(TradingAction::OrderMoveCancelled {
+                order_id: "ord:tmp".to_owned(),
+                original_price: snapped_price,
+            })
+        );
+        assert_eq!(helper.borrow().dragging_original_price(), None);
+        assert_eq!(
+            trading
+                .borrow()
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .price,
+            snapped_price
+        );
+
+        // Mid-drag guard: set_visible(false) on Move cancels and restores.
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&down, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        trading.borrow_mut().set_visible(false);
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        trading.borrow_mut().set_visible(true);
+
+        // Mid-drag guard: set_show_orders(false) on Up cancels and restores.
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        trading.borrow_mut().set_show_orders(false);
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&up, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        trading.borrow_mut().set_show_orders(true);
+
+        // Mid-drag guard: order.draggable = false on Move cancels and restores.
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        {
+            let mut t = trading.borrow_mut();
+            let mut ord = t
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .clone();
+            ord.draggable = false;
+            t.try_upsert_order(ord).unwrap();
+        }
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        // cancel_drag after external deletion returns None and clears drag.
+        {
+            let mut t = trading.borrow_mut();
+            let mut ord = t
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .clone();
+            ord.draggable = true;
+            t.try_upsert_order(ord).unwrap();
+        }
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        trading.borrow_mut().remove_order("ord:tmp");
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            None
+        );
+        assert!(!helper.borrow().is_dragging());
     }
 }
 
@@ -501,7 +709,10 @@ mod shapes_rfc_tests {
         px, size,
     };
     use gpui_klinechart::core::{Bar, BarStore, ChartModel};
-    use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, Primitive};
+    use gpui_klinechart::{
+        ChartPointerEvent, ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind,
+        Primitive, PrimitiveHit,
+    };
     use gpui_klinechart_overlays::{
         DrawingTool, MagnetMode, OverlayError, ShapeAnchor, ShapeEntity, ShapeInteractionOutcome,
         ShapeKind, ShapeStyle, ShapesInteractionHelper, ShapesPrimitive, snap_anchor_to_store_weak,
@@ -763,12 +974,14 @@ mod shapes_rfc_tests {
         shapes.borrow_mut().set_show_axis_labels(true);
         let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
         let outcomes = Rc::new(RefCell::new(Vec::<ShapeInteractionOutcome>::new()));
+        let event_template = Rc::new(RefCell::new(None::<ChartPointerEvent>));
         let provide_price_to_y = Rc::new(RefCell::new(true));
 
         let s_ptr = shapes.clone();
         let h_ptr = helper.clone();
         let bs_ptr = store.clone();
         let o_ptr = outcomes.clone();
+        let tpl_ptr = event_template.clone();
         let pty_ptr = provide_price_to_y.clone();
 
         let chart = cx.update(|cx| {
@@ -779,6 +992,9 @@ mod shapes_rfc_tests {
                     .try_add_primitive(Box::new(shapes.clone()), cx)
                     .unwrap();
                 chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.hit.is_some() || tpl_ptr.borrow().is_none() {
+                        *tpl_ptr.borrow_mut() = Some(ev.clone());
+                    }
                     let price_to_y_fn = |p: f64| Some(500.0 - p * 2.0);
                     let to_y: Option<&dyn Fn(f64) -> Option<f64>> = if *pty_ptr.borrow() {
                         Some(&price_to_y_fn)
@@ -848,9 +1064,7 @@ mod shapes_rfc_tests {
                     && o.action == PointerAction::Consume
             }));
 
-            // 2. KLineChart at base 839d436 suppresses DoubleClick when Down returns
-            // PointerAction::Consume (ActiveDrag::ExternalCapture), so verify a
-            // double-click on a locked body does not request text editing.
+            // 2. Verify DoubleClick on locked shape body does not request editing.
             shapes
                 .borrow_mut()
                 .try_mutate(callout_id, |e| e.locked = true)
@@ -1111,6 +1325,266 @@ mod shapes_rfc_tests {
                 "ContextMenu draft cancel must clear draft without deleted: {:?}",
                 outcomes.borrow()
             );
+
+            // 9. Synthetic DoubleClick, Eraser handle/stay mode, cross-pane ShapeId(0)
+            //    isolation, and effective-visibility guards across Delete/DoubleClick/Eraser.
+            let tpl = event_template
+                .borrow()
+                .clone()
+                .expect("captured real ChartPointerEvent");
+            let prim_id = tpl.hit.as_ref().expect("captured hit event").0;
+            let mk_ev = |kind: PointerEventKind,
+                         button: Option<MouseButton>,
+                         pane: Option<PaneId>,
+                         ts: Option<i64>,
+                         val: Option<f64>,
+                         hit: Option<&str>| {
+                let mut ev = tpl.clone();
+                ev.kind = kind;
+                ev.button = button;
+                ev.pane = pane;
+                ev.timestamp = ts;
+                ev.value = val;
+                ev.hit = hit.map(|h| (prim_id, PrimitiveHit::new(h.to_owned(), None)));
+                ev
+            };
+
+            let mut s = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+            let mut h = ShapesInteractionHelper::new();
+            let sid = s
+                .try_add_selected(ShapeEntity::new(ShapeKind::TextCallout {
+                    anchor: ShapeAnchor::new(bars[10].timestamp, bars[10].close),
+                    text: "Hello".to_owned(),
+                    fill_color: None,
+                }))
+                .unwrap();
+            assert_eq!(sid.get(), 0);
+            let body_hit = format!("shape:{}:body", sid.get());
+            let handle_hit = format!("shape:{}:handle:0", sid.get());
+
+            // (a) Unlocked DoubleClick -> Consume + text_edit_requested.
+            let dbl_unlocked = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(dbl_unlocked.action, PointerAction::Consume);
+            assert_eq!(dbl_unlocked.text_edit_requested, Some(sid));
+
+            // (b) Locked DoubleClick -> Propagate + None.
+            s.try_mutate(sid, |e| e.locked = true).unwrap();
+            let dbl_locked = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(dbl_locked.action, PointerAction::Propagate);
+            assert_eq!(dbl_locked.text_edit_requested, None);
+            s.try_mutate(sid, |e| e.locked = false).unwrap();
+
+            // (c) DoubleClick during Polyline placement commits polyline without text edit.
+            h.set_tool(DrawingTool::Polyline, &mut s);
+            let _ = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[5].timestamp),
+                    Some(bars[5].low),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            let _ = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[12].timestamp),
+                    Some(bars[12].high),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            let poly_out = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[12].timestamp),
+                    Some(bars[12].high),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(poly_out.action, PointerAction::Consume);
+            assert!(poly_out.created.is_some());
+            assert_eq!(poly_out.text_edit_requested, None);
+            assert!(!h.is_placing());
+
+            // (d) Cross-pane ShapeId(0) collision must NOT select, edit, or erase Main's ShapeId(0).
+            let other_pane = Some(PaneId::named("rsi"));
+            s.set_selected(Some(sid));
+            let cross_down = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    other_pane.clone(),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_down.action, PointerAction::Propagate);
+            assert_eq!(s.selected(), Some(sid));
+            let cross_dbl = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    other_pane.clone(),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_dbl.action, PointerAction::Propagate);
+            assert_eq!(cross_dbl.text_edit_requested, None);
+            h.set_tool(DrawingTool::Eraser, &mut s);
+            let cross_erase = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    other_pane,
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_erase.action, PointerAction::Propagate);
+            assert!(s.get(sid).is_some());
+
+            // TimeAxis hits (pane: None) remain selectable/editable/erasable.
+            h.set_tool(DrawingTool::Select, &mut s);
+            let time_axis_dbl = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    None,
+                    None,
+                    None,
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(time_axis_dbl.action, PointerAction::Consume);
+            assert_eq!(time_axis_dbl.text_edit_requested, Some(sid));
+
+            // (e) Hidden shapes (entity.visible, primitive visible, visibility_filter)
+            //     ignore Delete/Backspace, DoubleClick, and Eraser.
+            for mode in ["entity", "primitive", "filter"] {
+                match mode {
+                    "entity" => s.try_mutate(sid, |e| e.visible = false).unwrap(),
+                    "primitive" => s.set_visible(false),
+                    "filter" => s.set_visibility_filter(Some(Arc::new(move |id, _| id != sid))),
+                    _ => unreachable!(),
+                }
+                s.set_selected(Some(sid));
+                h.set_tool(DrawingTool::Select, &mut s);
+                let del_hidden =
+                    h.handle_key_down_outcome(&key_event("delete", false, false, false), &mut s);
+                assert_eq!(del_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert_eq!(del_hidden.deleted, None, "mode={mode}");
+                let dbl_hidden = h.handle_pointer_event_outcome(
+                    &mk_ev(
+                        PointerEventKind::DoubleClick,
+                        Some(MouseButton::Left),
+                        Some(PaneId::Main),
+                        Some(bars[10].timestamp),
+                        Some(bars[10].close),
+                        Some(&body_hit),
+                    ),
+                    &mut s,
+                    None,
+                    None,
+                );
+                assert_eq!(dbl_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert_eq!(dbl_hidden.text_edit_requested, None, "mode={mode}");
+                h.set_tool(DrawingTool::Eraser, &mut s);
+                let erase_hidden = h.handle_pointer_event_outcome(
+                    &mk_ev(
+                        PointerEventKind::Down,
+                        Some(MouseButton::Left),
+                        Some(PaneId::Main),
+                        Some(bars[10].timestamp),
+                        Some(bars[10].close),
+                        Some(&body_hit),
+                    ),
+                    &mut s,
+                    None,
+                    None,
+                );
+                assert_eq!(erase_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert!(s.get(sid).is_some(), "mode={mode}");
+
+                s.try_mutate(sid, |e| e.visible = true).unwrap();
+                s.set_visible(true);
+                s.set_visibility_filter(None);
+            }
+
+            // (f) Eraser on ShapeHit::Handle with stay_in_drawing_mode = true keeps Eraser armed.
+            h.set_stay_in_drawing_mode(true);
+            h.set_tool(DrawingTool::Eraser, &mut s);
+            let erase_handle = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&handle_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(erase_handle.action, PointerAction::Consume);
+            assert_eq!(erase_handle.deleted, Some(sid));
+            assert_eq!(erase_handle.tool_changed_to, None);
+            assert_eq!(h.tool(), DrawingTool::Eraser);
+            assert!(s.get(sid).is_none());
         })
         .unwrap();
     }

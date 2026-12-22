@@ -119,6 +119,13 @@ impl TradingInteractionHelper {
         self.drag.as_ref().map(|d| d.order_id.as_str())
     }
 
+    /// Returns the original price of the order when the active drag started,
+    /// if any.
+    #[must_use]
+    pub fn dragging_original_price(&self) -> Option<f64> {
+        self.drag.as_ref().map(|d| d.original_price)
+    }
+
     /// Cancels any active order drag and restores its original price if the
     /// order still exists.
     ///
@@ -160,9 +167,18 @@ impl TradingInteractionHelper {
                         .as_ref()
                         .map(|d| d.order_id.as_str())
                         .unwrap_or_default();
-                    if !trading.orders().iter().any(|o| o.id == order_id) {
+                    let Some(draggable) = trading
+                        .orders()
+                        .iter()
+                        .find(|o| o.id == order_id)
+                        .map(|o| o.draggable)
+                    else {
                         self.drag = None;
                         return (PointerAction::Propagate, None);
+                    };
+                    if !trading.is_visible() || !trading.shows_orders() || !draggable {
+                        let action = self.cancel_drag(trading);
+                        return (PointerAction::Consume, action);
                     }
                     if event.pane.as_ref() == Some(&PaneId::Main)
                         && let Some(raw_price) = event.value.filter(|v| v.is_finite())
@@ -178,15 +194,27 @@ impl TradingInteractionHelper {
                     (PointerAction::Consume, None)
                 }
                 PointerEventKind::Up => {
+                    let order_id = self
+                        .drag
+                        .as_ref()
+                        .map(|d| d.order_id.as_str())
+                        .unwrap_or_default();
+                    let existing = trading
+                        .orders()
+                        .iter()
+                        .find(|o| o.id == order_id)
+                        .map(|o| (o.draggable, o.price));
+                    if let Some((draggable, _)) = existing
+                        && (!trading.is_visible() || !trading.shows_orders() || !draggable)
+                    {
+                        let action = self.cancel_drag(trading);
+                        return (PointerAction::Consume, action);
+                    }
                     let Some(drag) = self.drag.take() else {
                         return (PointerAction::Propagate, None);
                     };
-                    let final_price = trading
-                        .orders()
-                        .iter()
-                        .find(|o| o.id == drag.order_id)
-                        .map(|o| o.price);
-                    let action = final_price
+                    let action = existing
+                        .map(|(_, new_price)| new_price)
                         .filter(|&new_price| !same_price(new_price, drag.original_price))
                         .map(|new_price| TradingAction::OrderMoved {
                             order_id: drag.order_id,
@@ -199,7 +227,6 @@ impl TradingInteractionHelper {
                     let action = self.cancel_drag(trading);
                     (PointerAction::Consume, action)
                 }
-                PointerEventKind::Leave => (PointerAction::Propagate, None),
                 _ => (PointerAction::Consume, None),
             };
         }

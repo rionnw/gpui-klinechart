@@ -25,7 +25,8 @@ pub enum MagnetMode {
     #[default]
     Off,
     /// Snap to the nearest bar's closest OHLC price only when it lies within
-    /// `max_distance_px` vertical logical pixels of the cursor.
+    /// `max_distance_px` vertical logical pixels of the cursor (price-pixel
+    /// threshold; `VerticalLine` snaps timestamps only under [`Self::Strong`]).
     Weak {
         /// Maximum vertical distance in logical pixels (must be finite and `> 0.0`).
         max_distance_px: f64,
@@ -49,7 +50,8 @@ pub struct ShapeInteractionOutcome {
     pub modified: Option<ShapeId>,
     /// Shape ID deleted or undone-from-add by this event.
     pub deleted: Option<ShapeId>,
-    /// New selection state if `shapes.selected()` changed.
+    /// New selection state if `shapes.selected()` changed (reflects draft
+    /// selection/deselection even when `created`/`deleted` are `None`).
     pub selection_changed: Option<Option<ShapeId>>,
     /// Shape ID requesting inline text/price editing.
     pub text_edit_requested: Option<ShapeId>,
@@ -305,6 +307,10 @@ fn maybe_snap_anchor(
             snap_anchor_to_store_weak(raw, store, max_distance_px, to_y)
         }
     }
+}
+
+fn targets_other_pane(event: &ChartPointerEvent, shapes: &ShapesPrimitive) -> bool {
+    event.pane.is_some() && event.pane.as_ref() != Some(shapes.pane())
 }
 
 fn same_anchor(a: ShapeAnchor, b: ShapeAnchor) -> bool {
@@ -720,6 +726,7 @@ impl ShapesInteractionHelper {
                         let mut out = ShapeInteractionOutcome::default();
                         if !self.is_placing()
                             && let Some(id) = shapes.selected()
+                            && shapes.is_shape_effectively_visible(id)
                             && shapes.get(id).is_some_and(|entity| !entity.locked)
                         {
                             let initial_before_drag =
@@ -844,8 +851,12 @@ impl ShapesInteractionHelper {
         let mut outcome = ShapeInteractionOutcome::default();
         match event.kind {
             PointerEventKind::DoubleClick => {
+                if targets_other_pane(event, shapes) {
+                    return outcome;
+                }
                 let parsed = event.hit.as_ref().and_then(|(_, hit)| ShapeHit::parse(hit));
                 if let Some(ShapeHit::Body(shape_id)) = parsed
+                    && shapes.is_shape_effectively_visible(shape_id)
                     && shapes.get(shape_id).is_some_and(|e| !e.locked)
                 {
                     outcome.action = PointerAction::Consume;
@@ -853,6 +864,9 @@ impl ShapesInteractionHelper {
                 }
             }
             PointerEventKind::Down if event.button == Some(MouseButton::Left) => {
+                if targets_other_pane(event, shapes) {
+                    return outcome;
+                }
                 let parsed = event.hit.as_ref().and_then(|(_, hit)| ShapeHit::parse(hit));
                 outcome.action = match parsed {
                     Some(ShapeHit::Handle { shape_id, index }) => {
@@ -1018,6 +1032,9 @@ impl ShapesInteractionHelper {
                 let Some(stage) = self.placement.clone() else {
                     let tool = self.tool;
                     if tool == DrawingTool::Eraser {
+                        if targets_other_pane(event, shapes) {
+                            return outcome;
+                        }
                         let target = event
                             .hit
                             .as_ref()
@@ -1027,6 +1044,7 @@ impl ShapesInteractionHelper {
                                 }
                             });
                         if let Some(id) = target
+                            && shapes.is_shape_effectively_visible(id)
                             && shapes.get(id).is_some_and(|entity| !entity.locked)
                             && let Some(removed) = shapes.remove(id)
                         {

@@ -137,21 +137,33 @@ impl TradingOrdersView {
                     return action;
                 }
 
-                let dragging_id = h_ptr.borrow().dragging_order_id().map(str::to_owned);
-                if let Some(id) = dragging_id {
-                    let current_price = t_ptr
-                        .borrow()
-                        .orders()
-                        .iter()
-                        .find(|o| o.id == id)
-                        .map(|o| o.price);
-                    if let Some(price) = current_price {
-                        *st_ptr.borrow_mut() = if was_dragging {
-                            format!("Dragging {id} -> {price:.2} (Esc restores)")
-                        } else {
-                            format!("Dragging {id} (Esc restores {price:.2})")
-                        };
+                let dragging = {
+                    let h = h_ptr.borrow();
+                    h.dragging_order_id()
+                        .zip(h.dragging_original_price())
+                        .map(|(id, orig)| (id.to_owned(), orig))
+                };
+                if let Some((id, orig)) = dragging {
+                    if !was_dragging {
+                        *st_ptr.borrow_mut() = format!("Dragging {id} (Esc restores {orig:.2})");
+                    } else if ev.pane.as_ref() == Some(&PaneId::Main)
+                        && ev.value.is_some_and(f64::is_finite)
+                    {
+                        let current_price = t_ptr
+                            .borrow()
+                            .orders()
+                            .iter()
+                            .find(|o| o.id == id)
+                            .map(|o| o.price);
+                        if let Some(price) = current_price {
+                            *st_ptr.borrow_mut() =
+                                format!("Dragging {id} -> {price:.2} (Esc restores {orig:.2})");
+                        }
                     }
+                    return action;
+                }
+                if was_dragging {
+                    *st_ptr.borrow_mut() = "Order price unchanged".to_owned();
                     return action;
                 }
 
