@@ -743,7 +743,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::TimeScale`] when `from > to`.
+    /// Returns [`ChartError::InvalidTimeRange`] when `from > to`, or
+    /// [`ChartError::TimeScale`] when the resulting logical range is rejected.
     pub fn try_set_visible_time_range(
         &mut self,
         from: i64,
@@ -982,8 +983,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
-    /// [`ChartError::ValueScaleNotFound`],
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`],
     /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
     pub fn try_set_pane_scale_mode_for(
         &mut self,
@@ -1001,8 +1002,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
-    /// [`ChartError::ValueScaleNotFound`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], or [`ChartError::ValueScaleNotFound`].
     pub fn try_set_pane_scale_inverted_for(
         &mut self,
         pane: &PaneId,
@@ -1040,8 +1041,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::Model`],
-    /// [`ChartError::PaneNotFound`], or [`ChartError::ValueScaleNotFound`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::Model`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScaleNotFound`].
     pub fn try_set_pane_scale_padding_for(
         &mut self,
         pane: &PaneId,
@@ -1059,8 +1061,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
-    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`], or
+    /// [`ChartError::ValueScale`].
     pub fn try_set_pane_scale_range_for(
         &mut self,
         pane: &PaneId,
@@ -1082,7 +1085,7 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`],
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`],
     /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
     pub fn try_set_pane_scale_mode(
         &mut self,
@@ -1105,7 +1108,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] when `pane` is not registered.
+    /// Returns [`ChartError::InvalidPaneId`] for a blank named pane id or
+    /// [`ChartError::PaneNotFound`] when `pane` is not registered.
     pub fn try_set_pane_auto_scale(
         &mut self,
         pane: &PaneId,
@@ -1120,8 +1124,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
-    /// [`ChartError::ValueScaleNotFound`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], or [`ChartError::ValueScaleNotFound`].
     pub fn try_set_pane_auto_scale_for(
         &mut self,
         pane: &PaneId,
@@ -1172,7 +1176,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::Model`] when `padding_fraction` is non-finite or
+    /// Returns [`ChartError::InvalidPaneId`] for a blank named pane id,
+    /// [`ChartError::Model`] when `padding_fraction` is non-finite or
     /// negative, or [`ChartError::PaneNotFound`] when `pane` does not exist.
     pub fn try_set_pane_padding(
         &mut self,
@@ -1190,8 +1195,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`], [`ChartError::InvalidOption`], or
-    /// [`ChartError::ValueScale`] / [`ChartError::Model`] when fitting fails.
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::InvalidOption`], or [`ChartError::ValueScale`] /
+    /// [`ChartError::Model`] when fitting fails.
     pub fn try_reset_pane_scale(
         &mut self,
         pane: &PaneId,
@@ -1208,9 +1214,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
-    /// [`ChartError::ValueScaleNotFound`], [`ChartError::ValueScale`], or
-    /// [`ChartError::Model`] when fitting fails.
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`],
+    /// [`ChartError::ValueScale`], or [`ChartError::Model`] when fitting fails.
     pub fn try_reset_pane_scale_for(
         &mut self,
         pane: &PaneId,
@@ -1244,8 +1250,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] or [`ChartError::ValueScale`] for a
-    /// non-finite or non-positive base.
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScale`] for a non-finite or non-positive base.
     pub fn try_set_pane_scale_base(
         &mut self,
         pane: &PaneId,
@@ -1263,9 +1269,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
-    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`] for a
-    /// non-finite or non-positive base.
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`], or
+    /// [`ChartError::ValueScale`] for a non-finite or non-positive base.
     pub fn try_set_pane_scale_base_for(
         &mut self,
         pane: &PaneId,
@@ -1289,7 +1295,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] when `pane` does not exist.
+    /// Returns [`ChartError::InvalidPaneId`] or [`ChartError::PaneNotFound`]
+    /// when `pane` does not exist.
     pub fn try_set_pane_inverted(
         &mut self,
         pane: &PaneId,
@@ -1348,8 +1355,9 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] when `pane` does not exist or
-    /// [`ChartError::InvalidPaneIndex`] when `target_index >= pane_count()`.
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`] when
+    /// `pane` does not exist, or [`ChartError::InvalidPaneIndex`] when
+    /// `target_index >= pane_count()`.
     pub fn try_move_pane(
         &mut self,
         pane: &PaneId,
@@ -1364,7 +1372,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] or [`ChartError::ValueScale`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScale`].
     pub fn try_set_pane_range(
         &mut self,
         pane: &PaneId,
@@ -1385,7 +1394,8 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::PaneNotFound`] or [`ChartError::InvalidOption`].
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::InvalidOption`].
     pub fn try_set_pane_weight(
         &mut self,
         pane: &PaneId,
@@ -1399,9 +1409,12 @@ impl KLineChart {
     ///
     /// # Errors
     ///
-    /// Returns [`ChartError::CannotRemoveMainPane`] for [`PaneId::Main`],
-    /// [`ChartError::PaneNotFound`] when absent, or [`ChartError::PaneInUse`]
-    /// while series are still mounted on it.
+    /// Returns [`ChartError::InvalidPaneId`],
+    /// [`ChartError::CannotRemoveMainPane`] for [`PaneId::Main`],
+    /// [`ChartError::PaneNotFound`] when absent, [`ChartError::PaneInUse`]
+    /// while series are still mounted on it, or
+    /// [`ChartError::PaneHasPrimitives`] while pane-scoped primitives are still
+    /// attached to it.
     pub fn try_remove_pane(
         &mut self,
         pane: &PaneId,

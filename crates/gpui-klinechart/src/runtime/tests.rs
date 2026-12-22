@@ -4603,3 +4603,629 @@ fn runtime_multi_subpane_separator_drag_preserves_sibling_subpane_height() {
     assert!((after_bot_b0[1].height - rects_bot[1].height).abs() < 1e-9);
     assert!((after_bot_b0[2].height - rects_bot[2].height).abs() < 1e-9);
 }
+
+#[test]
+fn try_set_visible_time_range_rejects_inverted_and_extreme_bounds_atomically() {
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..50).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    runtime
+        .try_set_visible_time_range(10 * 60, 30 * 60)
+        .unwrap();
+    let before = runtime.viewport_snapshot();
+
+    // Start kinetic pan state and verify invalid range returns error without resetting kinetic or viewport.
+    let (plot_x, plot_y, _, _) = runtime.plot_area().unwrap();
+    let start = (plot_x + 200.0, plot_y + 200.0);
+    assert!(runtime.begin_pointer_press(start, 1, 0.0));
+    assert!(runtime.pointer_move((start.0 + 30.0, start.1), 10.0));
+    assert!(runtime.pointer_move((start.0 + 80.0, start.1), 20.0));
+    assert!(runtime.pointer_release(Some(start.0 + 80.0), 25.0, false));
+    let before_after_drag = runtime.viewport_snapshot();
+    assert_ne!(before_after_drag, before);
+
+    // Extreme (i64::MAX, i64::MIN) must NOT overflow or panic.
+    let extreme = runtime.try_set_visible_time_range(i64::MAX, i64::MIN);
+    assert_eq!(
+        extreme,
+        Err(ChartError::InvalidTimeRange {
+            from: i64::MAX,
+            to: i64::MIN,
+        })
+    );
+    assert_eq!(runtime.viewport_snapshot(), before_after_drag);
+
+    // Ordinary inverted range returns InvalidTimeRange and preserves kinetic scroll state.
+    let rev = runtime.try_set_visible_time_range(500, 100);
+    assert_eq!(
+        rev,
+        Err(ChartError::InvalidTimeRange { from: 500, to: 100 })
+    );
+    assert_eq!(runtime.viewport_snapshot(), before_after_drag);
+    assert!(runtime.step_kinetic(41.0));
+}
+
+#[test]
+fn left_axis_width_signature_tracks_weight_changes_on_panes_without_left_scale() {
+    use crate::pane::ValueScaleId;
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    runtime
+        .try_add_series_on_scale(
+            PaneId::Main,
+            ValueScaleId::Left,
+            volume_series(&bars),
+            SeriesAppearance::ThemeLine {
+                palette_slot: 0,
+                overrides: LineStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+    let pane_b = PaneId::named("pane_b");
+    runtime
+        .try_add_series(
+            sma2_series(&bars),
+            pane_b.clone(),
+            SeriesAppearance::ThemeLine {
+                palette_slot: 1,
+                overrides: LineStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+
+    let sig_before = runtime
+        .left_axis_width_signature()
+        .expect("main pane has a left scale");
+    runtime.left_axis_width_sig = Some(sig_before);
+    runtime.axis_width_sig = Some(runtime.axis_width_signature().unwrap());
+
+    runtime.try_set_pane_weight(&pane_b, 2.5).unwrap();
+    assert_eq!(runtime.left_axis_width_sig, None);
+    assert_eq!(runtime.axis_width_sig, None);
+    let sig_after = runtime.left_axis_width_signature().unwrap();
+    assert_ne!(sig_before, sig_after);
+
+    runtime.left_axis_width_sig = Some(sig_after);
+    runtime.axis_width_sig = Some(runtime.axis_width_signature().unwrap());
+    runtime.try_ensure_pane(pane_b.clone(), 0.75).unwrap();
+    assert_eq!(runtime.left_axis_width_sig, None);
+    assert_eq!(runtime.axis_width_sig, None);
+    assert_ne!(sig_after, runtime.left_axis_width_signature().unwrap());
+}
+
+#[test]
+fn try_remove_pane_rejects_attached_primitives_and_allows_clean_recreate() {
+    use crate::primitive::{Primitive, PrimitivePaintContext, PrimitiveScope};
+    use gpui_kit::{App, Window};
+
+    struct PaneStub(PaneId);
+    impl Primitive for PaneStub {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(self.0.clone())
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let mut runtime = ChartRuntime::new();
+    let pane = PaneId::named("osc");
+    runtime.try_ensure_pane(pane.clone(), 0.3).unwrap();
+    let prim_id = runtime
+        .try_add_primitive(Box::new(PaneStub(pane.clone())))
+        .unwrap();
+    // Even a hidden pane-scoped primitive stays attached and blocks removal.
+    runtime.try_set_primitive_visible(prim_id, false).unwrap();
+
+    assert_eq!(
+        runtime.try_remove_pane(&pane),
+        Err(ChartError::PaneHasPrimitives {
+            pane: pane.clone(),
+            primitive_count: 1,
+        })
+    );
+    assert!(runtime.pane_by_id(&pane).is_some());
+
+    runtime.try_remove_primitive(prim_id).unwrap();
+    runtime.try_remove_pane(&pane).unwrap();
+    assert!(runtime.pane_by_id(&pane).is_none());
+
+    runtime.try_ensure_pane(pane.clone(), 0.4).unwrap();
+    assert_eq!(runtime.primitive_count(), 0);
+    assert!(
+        runtime
+            .primitives
+            .iter()
+            .all(|entry| entry.pane_slot.is_none())
+    );
+}
+
+#[test]
+fn resolve_crosshair_rejects_cursor_beyond_axis_right() {
+    use crate::layout::pane_rects;
+    use crate::options::CrosshairMode;
+    use crate::runtime::crosshair::resolve_crosshair;
+    use crate::style::MainSeriesStyle;
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    let (plot_x, plot_y, plot_w, stack_h) = runtime.plot_area().unwrap();
+    let axis_w = runtime.effective_value_axis_width();
+    let axis_right = plot_x + plot_w + axis_w;
+    let rects = pane_rects(plot_y, stack_h, &runtime.panes);
+    let tproj = runtime.model.time_projection(plot_x, plot_w);
+
+    let on_axis = resolve_crosshair(
+        (plot_w + axis_w * 0.5, stack_h * 0.5),
+        CrosshairMode::Normal,
+        plot_x,
+        plot_y,
+        plot_w,
+        axis_right,
+        plot_y + stack_h,
+        &runtime.model,
+        tproj.as_ref(),
+        &runtime.panes,
+        &rects,
+        Some(0),
+        MainSeriesStyle::Candlestick,
+        true,
+        12.0,
+        |_| None,
+        |_, _, _| {},
+    );
+    assert!(on_axis.is_some());
+    assert!(!on_axis.unwrap().in_plot_x);
+
+    let beyond_axis = resolve_crosshair(
+        (plot_w + axis_w + 10.0, stack_h * 0.5),
+        CrosshairMode::Normal,
+        plot_x,
+        plot_y,
+        plot_w,
+        axis_right,
+        plot_y + stack_h,
+        &runtime.model,
+        tproj.as_ref(),
+        &runtime.panes,
+        &rects,
+        Some(0),
+        MainSeriesStyle::Candlestick,
+        true,
+        12.0,
+        |_| None,
+        |_, _, _| {},
+    );
+    assert_eq!(beyond_axis, None);
+
+    // When axis_right == plot_right (hidden value axis), right-side overshoot returns None.
+    let hidden_axis = resolve_crosshair(
+        (plot_w + 4.0, stack_h * 0.5),
+        CrosshairMode::Normal,
+        plot_x,
+        plot_y,
+        plot_w,
+        plot_x + plot_w,
+        plot_y + stack_h,
+        &runtime.model,
+        tproj.as_ref(),
+        &runtime.panes,
+        &rects,
+        Some(0),
+        MainSeriesStyle::Candlestick,
+        true,
+        12.0,
+        |_| None,
+        |_, _, _| {},
+    );
+    assert_eq!(hidden_axis, None);
+}
+
+#[test]
+fn first_visible_positive_value_falls_back_to_external_series_on_main_pane() {
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let mut main_zero = ValueSeries::new();
+    main_zero
+        .try_replace_all(&[(0, Some(0.0)), (60, Some(-5.0)), (120, Some(0.0))])
+        .unwrap();
+    runtime
+        .try_set_main_series(
+            main_zero,
+            SeriesAppearance::ThemeLine {
+                palette_slot: 0,
+                overrides: LineStyleOverrides::default(),
+            },
+            0.07,
+        )
+        .unwrap();
+    let mut ext = ValueSeries::new();
+    ext.try_replace_all(&[(0, Some(42.5)), (60, Some(50.0)), (120, Some(60.0))])
+        .unwrap();
+    runtime
+        .try_add_series(
+            ext,
+            PaneId::Main,
+            SeriesAppearance::ThemeLine {
+                palette_slot: 1,
+                overrides: LineStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+    runtime.fit_content();
+
+    runtime
+        .try_set_pane_scale_mode(&PaneId::Main, ValueScaleMode::Percentage)
+        .unwrap();
+    assert_eq!(runtime.pane_scale_base(&PaneId::Main), Some(42.5));
+
+    runtime
+        .try_set_pane_scale_mode(&PaneId::Main, ValueScaleMode::IndexedTo100)
+        .unwrap();
+    assert_eq!(runtime.pane_scale_base(&PaneId::Main), Some(42.5));
+
+    // Also falls through when a positive main series is hidden.
+    let mut rt2 = ChartRuntime::new();
+    rt2.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars = [bar(0, 100.0), bar(60, 110.0)];
+    rt2.try_set_bars(&bars, 0.07).unwrap();
+    let mut ext2 = ValueSeries::new();
+    ext2.try_replace_all(&[(0, Some(25.0)), (60, Some(30.0))])
+        .unwrap();
+    rt2.try_add_series(
+        ext2,
+        PaneId::Main,
+        SeriesAppearance::ThemeLine {
+            palette_slot: 1,
+            overrides: LineStyleOverrides::default(),
+        },
+    )
+    .unwrap();
+    rt2.set_main_series_visible(false);
+    rt2.fit_content();
+    rt2.try_set_pane_scale_mode(&PaneId::Main, ValueScaleMode::Percentage)
+        .unwrap();
+    assert_eq!(rt2.pane_scale_base(&PaneId::Main), Some(25.0));
+}
+
+#[test]
+fn blank_pane_and_scale_ids_fail_consistently_across_try_apis() {
+    use crate::options::PinnedCrosshair;
+    use crate::pane::ValueScaleId;
+    use crate::primitive::{Primitive, PrimitivePaintContext, PrimitiveScope};
+    use gpui_kit::{App, Window};
+
+    struct BlankScopePrim(PaneId);
+    impl Primitive for BlankScopePrim {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(self.0.clone())
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let mut runtime = ChartRuntime::new();
+    let bars = [bar(0, 100.0), bar(60, 105.0)];
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    let sid = runtime
+        .try_add_series(
+            sma2_series(&bars),
+            PaneId::Main,
+            SeriesAppearance::ThemeLine {
+                palette_slot: 0,
+                overrides: LineStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+
+    for blank_pane in [PaneId::named(""), PaneId::named("   ")] {
+        assert_eq!(
+            runtime.try_ensure_pane(blank_pane.clone(), 1.0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_move_pane(&blank_pane, 0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_remove_pane(&blank_pane),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_weight(&blank_pane, -1.0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_range(&blank_pane, 0.0, 1.0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_range_for(&blank_pane, &ValueScaleId::Right, 0.0, 1.0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_auto_scale(&blank_pane, true),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_auto_scale_for(&blank_pane, &ValueScaleId::Right, true),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_padding(&blank_pane, Some(-1.0)),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_padding_for(&blank_pane, &ValueScaleId::Right, Some(-1.0)),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_reset_pane_scale(&blank_pane, -1.0),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_reset_pane_scale_for(&blank_pane, &ValueScaleId::Right),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_mode(&blank_pane, ValueScaleMode::Linear),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_mode_for(
+                &blank_pane,
+                &ValueScaleId::Right,
+                ValueScaleMode::Linear,
+            ),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_inverted(&blank_pane, true),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_inverted_for(&blank_pane, &ValueScaleId::Right, true),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_base(&blank_pane, Some(10.0)),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_base_for(&blank_pane, &ValueScaleId::Right, Some(10.0)),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_value_format(&blank_pane, None),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_value_format_for(&blank_pane, &ValueScaleId::Right, None),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_pinned_crosshair(Some(PinnedCrosshair::new(
+                blank_pane.clone(),
+                None,
+                100.0
+            ))),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_add_series_on_scale(
+                blank_pane.clone(),
+                ValueScaleId::Right,
+                sma2_series(&bars),
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 0,
+                    overrides: LineStyleOverrides::default(),
+                },
+            ),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_set_series_pane(sid, blank_pane.clone()),
+            Err(ChartError::InvalidPaneId)
+        );
+        assert_eq!(
+            runtime.try_add_primitive(Box::new(BlankScopePrim(blank_pane))),
+            Err(ChartError::InvalidPaneId)
+        );
+    }
+
+    for blank_scale in [ValueScaleId::overlay(""), ValueScaleId::overlay("  ")] {
+        assert_eq!(
+            runtime.try_set_pane_scale_range_for(&PaneId::Main, &blank_scale, 0.0, 1.0),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_auto_scale_for(&PaneId::Main, &blank_scale, true),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_padding_for(&PaneId::Main, &blank_scale, Some(0.1)),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_reset_pane_scale_for(&PaneId::Main, &blank_scale),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &blank_scale,
+                ValueScaleMode::Linear
+            ),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_inverted_for(&PaneId::Main, &blank_scale, true),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_scale_base_for(&PaneId::Main, &blank_scale, Some(10.0)),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_pane_value_format_for(&PaneId::Main, &blank_scale, None),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_add_series_on_scale(
+                PaneId::Main,
+                blank_scale.clone(),
+                sma2_series(&bars),
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 0,
+                    overrides: LineStyleOverrides::default(),
+                },
+            ),
+            Err(ChartError::InvalidScaleId)
+        );
+        assert_eq!(
+            runtime.try_set_series_scale(sid, blank_scale),
+            Err(ChartError::InvalidScaleId)
+        );
+    }
+}
+
+#[test]
+fn frame_pane_policy_matches_runtime_for_non_negative_histogram_pane() {
+    use crate::pane::{PaneAxis, ValueScaleId, compute_pane_policies};
+    use crate::style::MainSeriesStyle;
+
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    let vol = volume_series(&bars);
+    let vol_pane_id = PaneId::named("volume");
+    let mut runtime = ChartRuntime::new();
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    runtime
+        .try_add_series(
+            vol.clone(),
+            vol_pane_id.clone(),
+            SeriesAppearance::ThemeHistogram {
+                use_candle_colors: true,
+                overrides: HistogramStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+    let rt_vol = runtime.pane_by_id(&vol_pane_id).unwrap();
+    let vol_style = runtime.external_series[0].style;
+
+    // Fresh uninitialized PaneAxis fed through the shared helper used by paint_core for ChartFrame.
+    let mut frame_panes = vec![
+        PaneAxis::new(PaneId::Main, runtime.panes[0].scale.clone(), 1.0),
+        PaneAxis::new(vol_pane_id.clone(), rt_vol.scale.clone(), 0.3),
+    ];
+    compute_pane_policies(
+        &mut frame_panes,
+        Some(0),
+        &runtime.model,
+        MainSeriesStyle::Candlestick,
+        true,
+        [(1usize, &ValueScaleId::Right, vol.constraint(), vol_style)],
+    );
+
+    let frame_vol = &frame_panes[1];
+    assert_eq!(frame_vol.has_histogram, rt_vol.has_histogram);
+    assert_eq!(frame_vol.all_non_negative, rt_vol.all_non_negative);
+    assert_eq!(frame_vol.baseline, rt_vol.baseline);
+    assert_eq!(frame_vol.baseline_low, rt_vol.baseline_low);
+    assert_eq!(frame_vol.baseline_high, rt_vol.baseline_high);
+    assert_eq!(
+        frame_vol.min_move(runtime.style.value_min_move),
+        rt_vol.min_move(runtime.style.value_min_move)
+    );
+    assert_eq!(frame_vol.min_move(runtime.style.value_min_move), 1.0);
+    assert!(frame_vol.all_non_negative);
+    assert!(frame_vol.has_histogram);
+    assert_eq!(
+        frame_vol.is_non_negative(&runtime.model, MainSeriesStyle::Candlestick, true),
+        rt_vol.is_non_negative(&runtime.model, MainSeriesStyle::Candlestick, true)
+    );
+}
+
+#[test]
+fn primitive_layer_cached_once_at_registration_for_hit_test() {
+    use crate::primitive::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+    use gpui_kit::{App, Bounds, Pixels, Point, Window, point, px, size};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPrim {
+        layer_calls: Arc<AtomicUsize>,
+    }
+    impl Primitive for CountingPrim {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            self.layer_calls.fetch_add(1, Ordering::Relaxed);
+            PrimitiveLayer::AboveSeries
+        }
+        fn is_hit_testable(&self) -> bool {
+            true
+        }
+        fn hit_test(
+            &self,
+            _pos: Point<Pixels>,
+            _pass: PrimitiveHitPass,
+            _ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            Some(PrimitiveHit::new("hit", None))
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.07).unwrap();
+    runtime
+        .try_add_primitive(Box::new(CountingPrim {
+            layer_calls: calls.clone(),
+        }))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let (plot_x, plot_y, plot_w, plot_h) = runtime.plot_area().unwrap();
+    let mid = point(
+        px((plot_x + plot_w * 0.5) as f32),
+        px((plot_y + plot_h * 0.5) as f32),
+    );
+    for _ in 0..5 {
+        assert!(runtime.hit_test_primitives(mid).is_some());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

@@ -1,27 +1,34 @@
 //! Unified [`Primitive`] registry, pane-slot binding, and strict 12-stage
 //! reverse hit-testing.
 
+use std::cell::RefCell;
+use std::ops::Range;
+
 use gpui_kit::{Bounds, Pixels, Point, point, px, size};
+use gpui_klinechart_core::{ChartModel, TimeProjection, ValueProjection};
 
 use crate::error::ChartError;
 use crate::layout::{PaneRect, pane_effective_height, pane_index_at_y, pane_rects_into};
 use crate::options::CrosshairMode;
-use crate::pane::{PaneId, main_pane_last_value};
+use crate::pane::{PaneAxis, PaneId, main_pane_last_value};
 use crate::primitive::{
     Primitive, PrimitiveContextSpec, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer,
-    PrimitivePaintContext, PrimitiveScope, VALUE_AXIS_TAG_GAP, last_price_tag_height,
-    value_axis_tag_height,
+    PrimitivePaintContext, PrimitiveScope, RenderPalette, SeriesList, TextShapeCache,
+    VALUE_AXIS_TAG_GAP, last_price_tag_height, value_axis_tag_height,
 };
-use crate::style::value_tick_metrics;
+use crate::style::{ChartStyle, MainSeriesStyle, value_tick_metrics};
 
 use super::ChartRuntime;
-use super::crosshair::{resolve_external_crosshair, resolve_pinned_crosshair};
+use super::crosshair::{ResolvedCrosshair, resolve_external_crosshair, resolve_pinned_crosshair};
 
 pub(crate) struct PrimitiveEntry {
     pub(crate) id: PrimitiveId,
     /// Cached once at [`ChartRuntime::try_add_primitive`] so render and
     /// hit-test loops never re-query `primitive.scope()`.
     pub(crate) scope: PrimitiveScope,
+    /// Cached once at [`ChartRuntime::try_add_primitive`] so render and
+    /// hit-test loops never re-query `primitive.layer()`.
+    pub(crate) layer: PrimitiveLayer,
     pub(crate) primitive: Box<dyn Primitive>,
     /// Cached once at [`ChartRuntime::try_add_primitive`] so non-interactive
     /// overlays skip hit-test geometry setup and traversal on pointer move.
@@ -32,6 +39,191 @@ pub(crate) struct PrimitiveEntry {
     /// `None` for `FullStack` or an unresolved pane; `Some(slot)` indexing
     /// [`ChartRuntime::panes`].
     pub(crate) pane_slot: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_primitive_context_inner<'a>(
+    model: &'a ChartModel,
+    time_projection: Option<&'a TimeProjection>,
+    value_projection: &'a ValueProjection,
+    style: &'a ChartStyle,
+    palette: RenderPalette,
+    pane_axes: &'a [PaneAxis],
+    slot: usize,
+    pane: Option<&'a PaneId>,
+    plot_bounds: Bounds<Pixels>,
+    rect: PaneRect,
+    stack_bounds: Bounds<Pixels>,
+    pane_bounds: &'a [Bounds<Pixels>],
+    value_axis_bounds: Bounds<Pixels>,
+    left_value_axis_bounds: Option<Bounds<Pixels>>,
+    time_axis_bounds: Bounds<Pixels>,
+    visible_range: Range<usize>,
+    scale_factor: f64,
+    value_step: f64,
+    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    resolved_crosshair: Option<ResolvedCrosshair>,
+    crosshair_pinned: bool,
+    cursor_position: Option<Point<Pixels>>,
+    series: &'a dyn SeriesList,
+) -> Option<PrimitivePaintContext<'a>> {
+    let axis = pane_axes.get(slot)?;
+    let horiz_crosshair = resolved_crosshair.filter(|c| c.show_horizontal);
+    let crosshair_pane =
+        horiz_crosshair.and_then(|c| pane_axes.get(c.pane_index).map(|axis| &axis.id));
+    let scoped_crosshair = match pane {
+        None => horiz_crosshair,
+        Some(_) => horiz_crosshair.filter(|c| c.pane_index == slot),
+    };
+    Some(PrimitivePaintContext::from_spec(PrimitiveContextSpec {
+        model,
+        time_projection,
+        value_projection,
+        style,
+        palette,
+        pane,
+        plot_bounds,
+        stack_bounds,
+        pane_bounds,
+        value_axis_bounds,
+        left_value_axis_bounds,
+        extra_scales: axis.extra_scales.as_slice(),
+        pane_rect_top: rect.top,
+        pane_rect_height: rect.height,
+        time_axis_bounds,
+        visible_range,
+        scale_factor,
+        hairline: 1.0 / scale_factor,
+        value_mode: axis.scale.mode(),
+        value_base: axis.scale.base(),
+        value_step,
+        value_format: axis.value_format.as_ref(),
+        text_cache,
+        main_series_style,
+        main_series_visible,
+        crosshair_index: resolved_crosshair.and_then(|c| c.nearest_index),
+        crosshair_pane,
+        crosshair_y: scoped_crosshair.map(|c| c.y),
+        crosshair_value: scoped_crosshair.and_then(|c| c.value),
+        crosshair_pinned,
+        cursor_position,
+        series,
+        resolved_axis_tag_ys: &[],
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fullstack_primitive_context<'a>(
+    model: &'a ChartModel,
+    time_projection: Option<&'a TimeProjection>,
+    value_projection: &'a ValueProjection,
+    style: &'a ChartStyle,
+    palette: RenderPalette,
+    pane_axes: &'a [PaneAxis],
+    primary_slot: usize,
+    primary_rect: PaneRect,
+    stack_bounds: Bounds<Pixels>,
+    pane_bounds: &'a [Bounds<Pixels>],
+    value_axis_bounds: Bounds<Pixels>,
+    left_value_axis_bounds: Option<Bounds<Pixels>>,
+    time_axis_bounds: Bounds<Pixels>,
+    visible_range: Range<usize>,
+    scale_factor: f64,
+    value_step: f64,
+    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    resolved_crosshair: Option<ResolvedCrosshair>,
+    crosshair_pinned: bool,
+    cursor_position: Option<Point<Pixels>>,
+    series: &'a dyn SeriesList,
+) -> Option<PrimitivePaintContext<'a>> {
+    build_primitive_context_inner(
+        model,
+        time_projection,
+        value_projection,
+        style,
+        palette,
+        pane_axes,
+        primary_slot,
+        None,
+        stack_bounds,
+        primary_rect,
+        stack_bounds,
+        pane_bounds,
+        value_axis_bounds,
+        left_value_axis_bounds,
+        time_axis_bounds,
+        visible_range,
+        scale_factor,
+        value_step,
+        text_cache,
+        main_series_style,
+        main_series_visible,
+        resolved_crosshair,
+        crosshair_pinned,
+        cursor_position,
+        series,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pane_primitive_context<'a>(
+    model: &'a ChartModel,
+    time_projection: Option<&'a TimeProjection>,
+    value_projection: &'a ValueProjection,
+    style: &'a ChartStyle,
+    palette: RenderPalette,
+    pane_axes: &'a [PaneAxis],
+    pane_slot: usize,
+    pane_rect: PaneRect,
+    stack_bounds: Bounds<Pixels>,
+    pane_bounds: &'a [Bounds<Pixels>],
+    value_axis_bounds: Bounds<Pixels>,
+    left_value_axis_bounds: Option<Bounds<Pixels>>,
+    time_axis_bounds: Bounds<Pixels>,
+    visible_range: Range<usize>,
+    scale_factor: f64,
+    value_step: f64,
+    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    resolved_crosshair: Option<ResolvedCrosshair>,
+    crosshair_pinned: bool,
+    cursor_position: Option<Point<Pixels>>,
+    series: &'a dyn SeriesList,
+) -> Option<PrimitivePaintContext<'a>> {
+    let axis = pane_axes.get(pane_slot)?;
+    let plot_bounds = *pane_bounds.get(pane_slot)?;
+    build_primitive_context_inner(
+        model,
+        time_projection,
+        value_projection,
+        style,
+        palette,
+        pane_axes,
+        pane_slot,
+        Some(&axis.id),
+        plot_bounds,
+        pane_rect,
+        stack_bounds,
+        pane_bounds,
+        value_axis_bounds,
+        left_value_axis_bounds,
+        time_axis_bounds,
+        visible_range,
+        scale_factor,
+        value_step,
+        text_cache,
+        main_series_style,
+        main_series_visible,
+        resolved_crosshair,
+        crosshair_pinned,
+        cursor_position,
+        series,
+    )
 }
 
 fn bounds_contains(bounds: Bounds<Pixels>, pt: Point<Pixels>) -> bool {
@@ -120,6 +312,7 @@ impl ChartRuntime {
         if let PrimitiveScope::Pane(ref pane) = scope {
             Self::validate_pane(pane)?;
         }
+        let layer = primitive.layer();
         let hit_testable = primitive.is_hit_testable();
         let id = PrimitiveId::new(self.next_primitive_id);
         self.next_primitive_id = self.next_primitive_id.wrapping_add(1);
@@ -127,6 +320,7 @@ impl ChartRuntime {
         self.primitives.push(PrimitiveEntry {
             id,
             scope,
+            layer,
             primitive,
             hit_testable,
             visible: true,
@@ -220,7 +414,6 @@ impl ChartRuntime {
 
         let palette = self.cached_palette;
         let sf = self.scale_factor.max(1.0);
-        let hairline = 1.0 / sf;
         let series_slice = self.external_series.as_slice();
         let series_list: &dyn crate::primitive::SeriesList = &series_slice;
         let crosshair_mode = self.effective_crosshair_mode();
@@ -276,12 +469,6 @@ impl ChartRuntime {
                     )
                 })
         };
-        let crosshair_index = resolved_crosshair.and_then(|c| c.nearest_index);
-        let horiz_crosshair = resolved_crosshair.filter(|c| c.show_horizontal);
-        let crosshair_pane =
-            horiz_crosshair.and_then(|c| self.panes.get(c.pane_index).map(|axis| &axis.id));
-        let full_crosshair_y = horiz_crosshair.map(|c| c.y);
-        let full_crosshair_value = horiz_crosshair.and_then(|c| c.value);
 
         let pane_proj_and_step = |slot: usize| {
             let rect = *rects.get(slot)?;
@@ -308,7 +495,7 @@ impl ChartRuntime {
                 mark_height,
                 axis.min_move(self.style.value_min_move),
             );
-            Some((axis, rect, proj, step))
+            Some((slot, rect, proj, step))
         };
 
         // Pick primary pane projection for FullStack; fall back to any valid pane so a
@@ -323,51 +510,41 @@ impl ChartRuntime {
                 entry.visible
                     && entry.hit_testable
                     && entry.scope == PrimitiveScope::FullStack
-                    && layer.is_none_or(|l| entry.primitive.layer() == l)
+                    && layer.is_none_or(|l| entry.layer == l)
             }) {
                 return None;
             }
-            let (axis, rect, proj, step) = full_axis_info.as_ref()?;
-            let ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
-                model: &self.model,
-                time_projection: time_projection.as_ref(),
-                value_projection: proj,
-                style: &self.style,
+            let (primary_slot, rect, proj, step) = full_axis_info.as_ref()?;
+            let ctx = build_fullstack_primitive_context(
+                &self.model,
+                time_projection.as_ref(),
+                proj,
+                &self.style,
                 palette,
-                pane: None,
-                plot_bounds: stack_bounds,
+                &self.panes,
+                *primary_slot,
+                *rect,
                 stack_bounds,
                 pane_bounds,
-                value_axis_bounds: full_axis_bounds,
-                left_value_axis_bounds: full_left_axis_bounds,
-                extra_scales: &axis.extra_scales,
-                pane_rect_top: rect.top,
-                pane_rect_height: rect.height,
+                full_axis_bounds,
+                full_left_axis_bounds,
                 time_axis_bounds,
-                visible_range: visible.clone(),
-                scale_factor: sf,
-                hairline,
-                value_mode: axis.scale.mode(),
-                value_base: axis.scale.base(),
-                value_step: *step,
-                value_format: axis.value_format.as_ref(),
-                text_cache: None,
-                main_series_style: self.main_series_style,
-                main_series_visible: self.main_series_visible,
-                crosshair_index,
-                crosshair_pane,
-                crosshair_y: full_crosshair_y,
-                crosshair_value: full_crosshair_value,
+                visible.clone(),
+                sf,
+                *step,
+                None,
+                self.main_series_style,
+                self.main_series_visible,
+                resolved_crosshair,
                 crosshair_pinned,
                 cursor_position,
-                series: series_list,
-                resolved_axis_tag_ys: &[],
-            });
+                series_list,
+            )?;
             for entry in self.primitives.iter().rev() {
                 if entry.visible
                     && entry.hit_testable
                     && entry.scope == PrimitiveScope::FullStack
-                    && layer.is_none_or(|l| entry.primitive.layer() == l)
+                    && layer.is_none_or(|l| entry.layer == l)
                     && let Some(hit) = entry.primitive.hit_test(window_pos, pass, &ctx)
                 {
                     return Some((entry.id, hit));
@@ -385,12 +562,12 @@ impl ChartRuntime {
                 entry.visible
                     && entry.hit_testable
                     && entry.pane_slot == Some(pane_slot)
-                    && layer.is_none_or(|l| entry.primitive.layer() == l)
+                    && layer.is_none_or(|l| entry.layer == l)
             }) {
                 return None;
             }
-            let (axis, rect, proj, step) = pane_proj_and_step(pane_slot)?;
-            let pane_crosshair = horiz_crosshair.filter(|c| c.pane_index == pane_slot);
+            let (_, rect, proj, step) = pane_proj_and_step(pane_slot)?;
+            let axis = self.panes.get(pane_slot)?;
             let p_axis = Bounds::new(
                 point(px(plot_right as f32), px(rect.top as f32)),
                 size(px(axis_w as f32), px(rect.height as f32)),
@@ -401,41 +578,31 @@ impl ChartRuntime {
                     size(px(left_axis_w as f32), px(rect.height as f32)),
                 )
             });
-            let ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
-                model: &self.model,
-                time_projection: time_projection.as_ref(),
-                value_projection: &proj,
-                style: &self.style,
+            let ctx = build_pane_primitive_context(
+                &self.model,
+                time_projection.as_ref(),
+                &proj,
+                &self.style,
                 palette,
-                pane: Some(&axis.id),
-                plot_bounds: pane_bounds[pane_slot],
+                &self.panes,
+                pane_slot,
+                rect,
                 stack_bounds,
                 pane_bounds,
-                value_axis_bounds: p_axis,
-                left_value_axis_bounds: p_left_axis,
-                extra_scales: &axis.extra_scales,
-                pane_rect_top: rect.top,
-                pane_rect_height: rect.height,
+                p_axis,
+                p_left_axis,
                 time_axis_bounds,
-                visible_range: visible.clone(),
-                scale_factor: sf,
-                hairline,
-                value_mode: axis.scale.mode(),
-                value_base: axis.scale.base(),
-                value_step: step,
-                value_format: axis.value_format.as_ref(),
-                text_cache: None,
-                main_series_style: self.main_series_style,
-                main_series_visible: self.main_series_visible,
-                crosshair_index,
-                crosshair_pane,
-                crosshair_y: pane_crosshair.map(|c| c.y),
-                crosshair_value: pane_crosshair.and_then(|c| c.value),
+                visible.clone(),
+                sf,
+                step,
+                None,
+                self.main_series_style,
+                self.main_series_visible,
+                resolved_crosshair,
                 crosshair_pinned,
                 cursor_position,
-                series: series_list,
-                resolved_axis_tag_ys: &[],
-            });
+                series_list,
+            )?;
             if pass == PrimitiveHitPass::ValueAxis {
                 let mut tag_scratch = self.hit_axis_tags_scratch.borrow_mut();
                 tag_scratch.clear();
@@ -482,7 +649,7 @@ impl ChartRuntime {
                         continue;
                     }
                     range_idx = range_idx.saturating_sub(1);
-                    if !entry.hit_testable || layer.is_some_and(|l| entry.primitive.layer() != l) {
+                    if !entry.hit_testable || layer.is_some_and(|l| entry.layer != l) {
                         continue;
                     }
                     let range = tag_scratch.ranges.get(range_idx).copied().unwrap_or((0, 0));
@@ -501,7 +668,7 @@ impl ChartRuntime {
                 if entry.visible
                     && entry.hit_testable
                     && entry.pane_slot == Some(pane_slot)
-                    && layer.is_none_or(|l| entry.primitive.layer() == l)
+                    && layer.is_none_or(|l| entry.layer == l)
                     && let Some(hit) = entry.primitive.hit_test(window_pos, pass, &ctx)
                 {
                     return Some((entry.id, hit));

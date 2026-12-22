@@ -200,13 +200,14 @@ pub(crate) fn measure_runtime_value_axis_width(
 
 pub(super) fn measure_frame_value_axis_width(
     frame: &ChartFrame<'_>,
+    panes: &[PaneAxis],
     stack_height: f64,
     window: &mut Window,
 ) -> f64 {
     measure_optimal_value_axis_width(
         frame.model,
         frame.style,
-        frame.panes,
+        panes,
         frame.main_series_style,
         frame.main_series_visible,
         frame.last_price_subtitle,
@@ -313,12 +314,13 @@ pub(crate) fn measure_runtime_left_value_axis_width(
 
 pub(super) fn measure_frame_left_value_axis_width(
     frame: &ChartFrame<'_>,
+    panes: &[PaneAxis],
     stack_height: f64,
     window: &mut Window,
 ) -> f64 {
     measure_optimal_left_value_axis_width(
         frame.style,
-        frame.panes,
+        panes,
         stack_height,
         frame.text_cache,
         window,

@@ -21,6 +21,7 @@ mod overlay;
 mod series;
 mod time_axis;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use gpui_kit::{App, Bounds, Pixels, Window, fill, point, px, size};
@@ -31,7 +32,7 @@ use crate::layout::{
     PANE_SEPARATOR_HIT_RADIUS, PANE_SEPARATOR_HOVER_THICKNESS, PaneRect, pane_effective_height,
     pane_rects_into, plot_area_for_dual_layout, separator_index_at_y, time_axis_height,
 };
-use crate::pane::PaneAxis;
+use crate::pane::{PaneAxis, compute_pane_policies};
 use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList, TextShapeCache};
 use crate::runtime::ChartRuntime;
 use crate::runtime::crosshair::{
@@ -172,23 +173,47 @@ fn paint_core(
     let crosshair_label_text = cache.crosshair_label_text;
     let last_price_line_color = cache.last_price_line_color;
     let main_series_colors = cache.main_series_colors;
+    let effective_panes: Cow<'_, [PaneAxis]> = match series_source {
+        SeriesSource::Runtime(_) => Cow::Borrowed(frame.panes),
+        SeriesSource::Frame(frames) => {
+            let mut panes = frame.panes.to_vec();
+            let main_slot = panes.iter().position(|axis| axis.id.is_main());
+            let visible_series = frames.iter().filter(|f| f.visible).filter_map(|f| {
+                let slot = frame.panes.iter().position(|axis| axis.id == *f.pane)?;
+                Some((slot, f.value_scale, f.constraint, f.style))
+            });
+            compute_pane_policies(
+                &mut panes,
+                main_slot,
+                frame.model,
+                frame.main_series_style,
+                frame.main_series_visible,
+                visible_series,
+            );
+            Cow::Owned(panes)
+        }
+    };
+    let panes: &[PaneAxis] = effective_panes.as_ref();
     let time_h = if frame.style.show_time_axis {
         time_axis_height(frame.style.small_font_size)
     } else {
         0.0
     };
-    let left_axis_w = if frame.style.show_value_axis
-        && frame.panes.iter().any(PaneAxis::has_left_scale)
-    {
+    let left_axis_w = if frame.style.show_value_axis && panes.iter().any(PaneAxis::has_left_scale) {
         frame.left_value_axis_width.unwrap_or_else(|| {
-            axis::measure_frame_left_value_axis_width(&frame, (height - time_h).max(0.0), window)
+            axis::measure_frame_left_value_axis_width(
+                &frame,
+                panes,
+                (height - time_h).max(0.0),
+                window,
+            )
         })
     } else {
         0.0
     };
     let axis_w = if frame.style.show_value_axis {
         frame.value_axis_width.unwrap_or_else(|| {
-            axis::measure_frame_value_axis_width(&frame, (height - time_h).max(0.0), window)
+            axis::measure_frame_value_axis_width(&frame, panes, (height - time_h).max(0.0), window)
         })
     } else {
         0.0
@@ -208,7 +233,7 @@ fn paint_core(
 
     // Stage 1: Whole-view and panel backgrounds.
     paint_background(window, bounds, palette);
-    if frame.panes.is_empty() {
+    if panes.is_empty() {
         return;
     }
     paint_plot_panel(
@@ -224,23 +249,17 @@ fn paint_core(
     let visible = time_projection
         .as_ref()
         .map_or(0..0, |proj| proj.visible_range());
-    pane_rects_into(
-        stack_top,
-        stack_height,
-        frame.panes,
-        &mut cache.rects_scratch,
-    );
-    let main_pane_slot = frame.panes.iter().position(|axis| axis.id.is_main());
+    pane_rects_into(stack_top, stack_height, panes, &mut cache.rects_scratch);
+    let main_pane_slot = panes.iter().position(|axis| axis.id.is_main());
     let (mark_height, _) = value_tick_metrics(frame.style);
     let plot_right = plot_x + plot_w;
 
     cache.resolved_panes_scratch.clear();
-    cache.resolved_panes_scratch.reserve(frame.panes.len());
+    cache.resolved_panes_scratch.reserve(panes.len());
     cache.resolved_extra_scales_scratch.clear();
     cache.pane_bounds_scratch.clear();
-    cache.pane_bounds_scratch.reserve(frame.panes.len());
-    for (slot, (axis, rect)) in frame
-        .panes
+    cache.pane_bounds_scratch.reserve(panes.len());
+    for (slot, (axis, rect)) in panes
         .iter()
         .zip(cache.rects_scratch.iter().copied())
         .enumerate()
@@ -358,6 +377,9 @@ fn paint_core(
         axis_w,
     };
 
+    let cursor_in_bounds = frame
+        .cursor_local
+        .filter(|&(lx, ly)| lx >= 0.0 && lx <= width && ly >= 0.0 && ly <= height);
     let mut crosshair_pinned = false;
     let resolved_crosshair = frame
         .pinned_crosshair
@@ -369,7 +391,7 @@ fn paint_core(
                 plot_w,
                 frame.model,
                 time_projection.as_ref(),
-                frame.panes,
+                panes,
                 rects,
                 frame.main_series_style,
                 frame.main_series_visible,
@@ -386,17 +408,18 @@ fn paint_core(
             resolved
         })
         .or_else(|| {
-            frame.cursor_local.and_then(|(local_x, local_y)| {
+            cursor_in_bounds.and_then(|(local_x, local_y)| {
                 resolve_crosshair(
                     (local_x - local_plot_x, local_y - local_plot_y),
                     frame.crosshair_mode,
                     plot_x,
                     stack_top,
                     plot_w,
+                    plot_right + axis_w,
                     stack_bottom,
                     frame.model,
                     time_projection.as_ref(),
-                    frame.panes,
+                    panes,
                     rects,
                     main_pane_slot,
                     frame.main_series_style,
@@ -410,7 +433,7 @@ fn paint_core(
                     |pane_slot, source_index, visit| {
                         series_source.for_each_in_pane(
                             pane_slot,
-                            frame.panes,
+                            panes,
                             |_, value_scale, _, values, _, _| {
                                 if value_scale.is_right()
                                     && let Some(value) = values.get(source_index)
@@ -434,11 +457,8 @@ fn paint_core(
                 time_projection.as_ref(),
             )
         });
-    let crosshair_index = resolved_crosshair.and_then(|c| c.nearest_index);
-    let cursor_position = frame.cursor_local.and_then(|(lx, ly)| {
-        (lx >= 0.0 && lx <= width && ly >= 0.0 && ly <= height)
-            .then(|| point(px((x0 + lx) as f32), px((y0 + ly) as f32)))
-    });
+    let cursor_position =
+        cursor_in_bounds.map(|(lx, ly)| point(px((x0 + lx) as f32), px((y0 + ly) as f32)));
 
     let primitive_series: &dyn SeriesList = match &series_source {
         SeriesSource::Frame(frames) => frames,
@@ -449,7 +469,7 @@ fn paint_core(
         model: frame.model,
         main_series_colors,
         series_colors,
-        pane_axes: frame.panes,
+        pane_axes: panes,
         panes: resolved_panes,
         extra_scales: resolved_extra_scales,
         main_pane_slot,
@@ -481,7 +501,6 @@ fn paint_core(
         external_series: series_source,
         primitives: primitive_source,
         primitive_series,
-        crosshair_index,
         resolved_crosshair,
         crosshair_pinned,
         cursor_position,
@@ -536,7 +555,7 @@ fn paint_core(
                     separator_index_at_y(
                         stack_top,
                         stack_height,
-                        frame.panes,
+                        panes,
                         wy,
                         PANE_SEPARATOR_HIT_RADIUS,
                     )

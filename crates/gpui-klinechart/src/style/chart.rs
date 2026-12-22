@@ -1141,6 +1141,52 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::up_wick`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_up_wick(mut self, color: Option<Color>) -> Self {
+        self.up_wick = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_wick`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_down_wick(mut self, color: Option<Color>) -> Self {
+        self.down_wick = Some(color);
+        self
+    }
+
+    /// Sets [`Self::up_border`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_up_border(mut self, color: Option<Color>) -> Self {
+        self.up_border = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_border`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_down_border(mut self, color: Option<Color>) -> Self {
+        self.down_border = Some(color);
+        self
+    }
+
+    /// Sets [`Self::show_horizontal_grid`] and returns `self`.
+    #[must_use]
+    pub fn with_show_horizontal_grid(mut self, show: bool) -> Self {
+        self.show_horizontal_grid = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_vertical_grid`] and returns `self`.
+    #[must_use]
+    pub fn with_show_vertical_grid(mut self, show: bool) -> Self {
+        self.show_vertical_grid = Some(show);
+        self
+    }
+
     /// Sets both [`Self::show_horizontal_grid`] and
     /// [`Self::show_vertical_grid`] and returns `self`.
     #[must_use]
@@ -1201,6 +1247,14 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::crosshair_color`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_crosshair_color(mut self, color: Option<Color>) -> Self {
+        self.crosshair_color = Some(color);
+        self
+    }
+
     /// Sets [`Self::crosshair_width`] and returns `self`.
     #[must_use]
     pub fn with_crosshair_width(mut self, width: f32) -> Self {
@@ -1231,6 +1285,27 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::show_crosshair_horizontal`] and returns `self`.
+    #[must_use]
+    pub fn with_show_crosshair_horizontal(mut self, show: bool) -> Self {
+        self.show_crosshair_horizontal = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_crosshair_vertical`] and returns `self`.
+    #[must_use]
+    pub fn with_show_crosshair_vertical(mut self, show: bool) -> Self {
+        self.show_crosshair_vertical = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_last_price_line`] and returns `self`.
+    #[must_use]
+    pub fn with_show_last_price_line(mut self, show: bool) -> Self {
+        self.show_last_price_line = Some(show);
+        self
+    }
+
     /// Sets [`Self::last_price_line_color`] (`Some(c)` sets it; `None` clears
     /// it) and returns `self`.
     #[must_use]
@@ -1250,6 +1325,41 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_last_price_line_pattern(mut self, pattern: LinePattern) -> Self {
         self.last_price_line_pattern = Some(pattern);
+        self
+    }
+
+    /// Sets [`Self::show_last_price_label`] and returns `self`.
+    #[must_use]
+    pub fn with_show_last_price_label(mut self, show: bool) -> Self {
+        self.show_last_price_label = Some(show);
+        self
+    }
+
+    /// Sets [`Self::line_palette`] and returns `self`.
+    #[must_use]
+    pub fn with_line_palette(mut self, palette: Vec<Color>) -> Self {
+        self.line_palette = Some(palette);
+        self
+    }
+
+    /// Sets [`Self::default_line`] and returns `self`.
+    #[must_use]
+    pub fn with_default_line(mut self, overrides: LineStyleOverrides) -> Self {
+        self.default_line = Some(overrides);
+        self
+    }
+
+    /// Sets [`Self::default_histogram`] and returns `self`.
+    #[must_use]
+    pub fn with_default_histogram(mut self, overrides: HistogramStyleOverrides) -> Self {
+        self.default_histogram = Some(overrides);
+        self
+    }
+
+    /// Sets [`Self::last_price_line_alpha`] and returns `self`.
+    #[must_use]
+    pub fn with_last_price_line_alpha(mut self, alpha: u8) -> Self {
+        self.last_price_line_alpha = Some(alpha);
         self
     }
 
@@ -1306,6 +1416,27 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_label_font_size(mut self, size: f32) -> Self {
         self.label_font_size = Some(size);
+        self
+    }
+
+    /// Sets [`Self::small_font_size`] and returns `self`.
+    #[must_use]
+    pub fn with_small_font_size(mut self, size: f32) -> Self {
+        self.small_font_size = Some(size);
+        self
+    }
+
+    /// Sets [`Self::tick_mark_density`] and returns `self`.
+    #[must_use]
+    pub fn with_tick_mark_density(mut self, density: f32) -> Self {
+        self.tick_mark_density = Some(density);
+        self
+    }
+
+    /// Sets [`Self::entire_text_only`] and returns `self`.
+    #[must_use]
+    pub fn with_entire_text_only(mut self, enabled: bool) -> Self {
+        self.entire_text_only = Some(enabled);
         self
     }
 

@@ -7275,3 +7275,379 @@ fn entity_candle_width_ratio_renders_and_rejects_invalid_atomically(cx: &mut Tes
         assert_eq!(chart.read(cx).style().candle_width_ratio, 0.35);
     });
 }
+
+#[gpui_kit::test]
+fn entity_chart_frame_volume_policy_and_cursor_bounds_parity(cx: &mut TestAppContext) {
+    use crate::render::{ChartFrame, PrimitiveFrame, SeriesFrame, paint_chart_frame};
+    use crate::{
+        ChartStyle, MainSeriesStyle, PaneAxis, Primitive, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope, ValueScaleId,
+    };
+    use gpui_kit::{Bounds, Window, canvas};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Snapshot {
+        pane: Option<PaneId>,
+        plot_bounds: gpui_kit::Bounds<Pixels>,
+        formatted_tick: String,
+        y_zero: Option<f64>,
+        crosshair_value: Option<f64>,
+        cursor_present: bool,
+    }
+
+    struct CapturePrim {
+        scope: PrimitiveScope,
+        out: Rc<RefCell<Option<Snapshot>>>,
+    }
+
+    impl Primitive for CapturePrim {
+        fn scope(&self) -> PrimitiveScope {
+            self.scope.clone()
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            PrimitiveLayer::AboveSeries
+        }
+        fn paint_plot(
+            &self,
+            ctx: &PrimitivePaintContext<'_>,
+            _w: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            *self.out.borrow_mut() = Some(Snapshot {
+                pane: ctx.pane().cloned(),
+                plot_bounds: ctx.plot_bounds(),
+                formatted_tick: ctx.format_value(1234.0),
+                y_zero: ctx.value_to_y(0.0),
+                crosshair_value: ctx.crosshair_value(),
+                cursor_present: ctx.cursor_position().is_some(),
+            });
+        }
+    }
+
+    let bars = demo_bars();
+    let vol = volume_series(&bars);
+    let vol_id = PaneId::named("volume");
+    let rt_snap = Rc::new(RefCell::new(None));
+    let frame_snap = Rc::new(RefCell::new(None));
+    let overshoot_snap = Rc::new(RefCell::new(None));
+
+    // Stateful KLineChart capture.
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_add_series(vol.clone(), vol_id.clone(), theme_hist(), cx)
+                .unwrap();
+            c.try_add_primitive(
+                Box::new(CapturePrim {
+                    scope: PrimitiveScope::Pane(vol_id.clone()),
+                    out: rt_snap.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+        });
+        chart
+    });
+    let wc = chart.clone();
+    let handle = cx.open_window(size(px(800.0), px(600.0)), move |_, _| ChartHost {
+        chart: wc,
+    });
+    let (model_clone, panes_fresh, style_clone, vol_style, vol_index_map, cursor_in_vol) = {
+        let window = handle.into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let rect = chart
+                .read(cx)
+                .pane_rects()
+                .unwrap()
+                .into_iter()
+                .find(|(id, _)| id == &vol_id)
+                .unwrap()
+                .1;
+            let cursor = (
+                f32::from(rect.origin.x + rect.size.width * 0.5) as f64,
+                f32::from(rect.origin.y + rect.size.height - px(2.0)) as f64,
+            );
+            let state = chart.read(cx).state.borrow();
+            let panes_fresh = vec![
+                PaneAxis::new(
+                    PaneId::Main,
+                    state.panes[0].scale.clone(),
+                    state.panes[0].weight,
+                ),
+                PaneAxis::new(
+                    vol_id.clone(),
+                    state.panes[1].scale.clone(),
+                    state.panes[1].weight,
+                ),
+            ];
+            (
+                state.model.clone(),
+                panes_fresh,
+                state.style.clone(),
+                state.external_series[0].style,
+                state.external_series[0].index_map.clone(),
+                cursor,
+            )
+        })
+        .unwrap()
+    };
+    let rt_captured = {
+        let mut s = chart.read_with(cx, |c, _| c.state.borrow().pointer.cursor_local);
+        let _ = s.take();
+        let window = handle.into();
+        cx.update_window(window, |_, window, cx| {
+            chart.update(cx, |c, cx| {
+                c.state.borrow_mut().pointer.cursor_local = Some(cursor_in_vol);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        rt_snap.borrow().clone().expect("runtime capture")
+    };
+
+    // Stateless ChartFrame capture with fresh un-refreshed PaneAxis descriptors.
+    struct FrameView {
+        model: gpui_klinechart_core::ChartModel,
+        panes: Vec<PaneAxis>,
+        style: ChartStyle,
+        vol_values: Vec<Option<f64>>,
+        vol_index_map: Vec<Option<usize>>,
+        vol_style: crate::SeriesStyle,
+        vol_id: PaneId,
+        cursor: (f64, f64),
+        out: Rc<RefCell<Option<Snapshot>>>,
+    }
+    impl Render for FrameView {
+        fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let model = self.model.clone();
+            let panes = self.panes.clone();
+            let style = self.style.clone();
+            let vol_values = self.vol_values.clone();
+            let vol_index_map = self.vol_index_map.clone();
+            let vol_style = self.vol_style;
+            let vol_id = self.vol_id.clone();
+            let cursor = self.cursor;
+            let out = self.out.clone();
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds: Bounds<Pixels>, _, window, cx| {
+                    let scale_id = ValueScaleId::Right;
+                    let series_frames = [SeriesFrame {
+                        id: None,
+                        title: None,
+                        pane: &vol_id,
+                        value_scale: &scale_id,
+                        constraint: gpui_klinechart_core::ValueConstraint::NonNegative,
+                        values: &vol_values,
+                        index_map: &vol_index_map,
+                        style: vol_style,
+                        point_colors: &[],
+                        visible: true,
+                    }];
+                    let scope = PrimitiveScope::Pane(vol_id.clone());
+                    let prim = CapturePrim {
+                        scope: scope.clone(),
+                        out: out.clone(),
+                    };
+                    let prim_frames = [PrimitiveFrame::new(&scope, &prim)];
+                    let frame = ChartFrame::new(&model, &panes, &style)
+                        .with_main_series_style(MainSeriesStyle::Candlestick)
+                        .with_series(&series_frames)
+                        .with_primitives(&prim_frames)
+                        .with_cursor(Some(cursor));
+                    paint_chart_frame(frame, bounds, window, cx);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let frame_out = frame_snap.clone();
+    let fv_handle = cx.open_window(size(px(800.0), px(600.0)), move |_, _| FrameView {
+        model: model_clone.clone(),
+        panes: panes_fresh.clone(),
+        style: style_clone.clone(),
+        vol_values: vol.values().to_vec(),
+        vol_index_map: vol_index_map.clone(),
+        vol_style,
+        vol_id: vol_id.clone(),
+        cursor: cursor_in_vol,
+        out: frame_out.clone(),
+    });
+    cx.update_window(fv_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let frame_captured = frame_snap.borrow().clone().expect("frame capture");
+    assert_eq!(frame_captured, rt_captured);
+    assert!(frame_captured.crosshair_value.unwrap_or(-1.0) >= 0.0);
+
+    // Overshooting cursor beyond window width must produce no crosshair / cursor_position.
+    let (ov_model, ov_panes, ov_style) = chart.read_with(cx, |c, _| {
+        let s = c.state.borrow();
+        (
+            s.model.clone(),
+            vec![PaneAxis::new(
+                PaneId::Main,
+                s.panes[0].scale.clone(),
+                s.panes[0].weight,
+            )],
+            s.style.clone(),
+        )
+    });
+    let ov_out = overshoot_snap.clone();
+    let ov_handle = cx.open_window(size(px(800.0), px(600.0)), move |_, _| FrameView {
+        model: ov_model.clone(),
+        panes: ov_panes.clone(),
+        style: ov_style.clone(),
+        vol_values: Vec::new(),
+        vol_index_map: Vec::new(),
+        vol_style,
+        vol_id: PaneId::Main,
+        cursor: (900.0, 300.0),
+        out: ov_out.clone(),
+    });
+    cx.update_window(ov_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let overshoot = overshoot_snap.borrow().clone().expect("overshoot capture");
+    assert_eq!(overshoot.crosshair_value, None);
+    assert!(!overshoot.cursor_present);
+}
+
+#[gpui_kit::test]
+fn entity_primitive_layer_cached_and_paint_matches_hit_test_context(cx: &mut TestAppContext) {
+    use crate::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+    use gpui_kit::{App, Window};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct CtxSnapshot {
+        pane: Option<PaneId>,
+        plot_bounds: gpui_kit::Bounds<Pixels>,
+        stack_bounds: gpui_kit::Bounds<Pixels>,
+        value_axis_bounds: gpui_kit::Bounds<Pixels>,
+        time_axis_bounds: gpui_kit::Bounds<Pixels>,
+        y_probe: Option<f64>,
+        formatted_probe: String,
+        crosshair_index: Option<usize>,
+        crosshair_pane: Option<PaneId>,
+        crosshair_y: Option<f64>,
+        crosshair_value: Option<f64>,
+        crosshair_pinned: bool,
+    }
+
+    fn capture(ctx: &PrimitivePaintContext<'_>) -> CtxSnapshot {
+        CtxSnapshot {
+            pane: ctx.pane().cloned(),
+            plot_bounds: ctx.plot_bounds(),
+            stack_bounds: ctx.stack_bounds(),
+            value_axis_bounds: ctx.value_axis_bounds(),
+            time_axis_bounds: ctx.time_axis_bounds(),
+            y_probe: ctx.value_to_y(100.0),
+            formatted_probe: ctx.format_value(100.0),
+            crosshair_index: ctx.crosshair_index(),
+            crosshair_pane: ctx.crosshair_pane().cloned(),
+            crosshair_y: ctx.crosshair_y(),
+            crosshair_value: ctx.crosshair_value(),
+            crosshair_pinned: ctx.is_crosshair_pinned(),
+        }
+    }
+
+    struct ParityPrim {
+        scope: PrimitiveScope,
+        layer_calls: Arc<AtomicUsize>,
+        paint_snap: Rc<RefCell<Option<CtxSnapshot>>>,
+        hit_snap: Rc<RefCell<Option<CtxSnapshot>>>,
+    }
+    impl Primitive for ParityPrim {
+        fn scope(&self) -> PrimitiveScope {
+            self.scope.clone()
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            self.layer_calls.fetch_add(1, Ordering::Relaxed);
+            PrimitiveLayer::AboveSeries
+        }
+        fn is_hit_testable(&self) -> bool {
+            true
+        }
+        fn hit_test(
+            &self,
+            _pos: Point<Pixels>,
+            pass: PrimitiveHitPass,
+            ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            if pass == PrimitiveHitPass::Plot {
+                *self.hit_snap.borrow_mut() = Some(capture(ctx));
+            }
+            None
+        }
+        fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {
+            *self.paint_snap.borrow_mut() = Some(capture(ctx));
+        }
+    }
+
+    let harness = open_chart(cx);
+    let layer_calls_main = Arc::new(AtomicUsize::new(0));
+    let paint_main = Rc::new(RefCell::new(None));
+    let hit_main = Rc::new(RefCell::new(None));
+    let layer_calls_full = Arc::new(AtomicUsize::new(0));
+    let paint_full = Rc::new(RefCell::new(None));
+    let hit_full = Rc::new(RefCell::new(None));
+
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_add_primitive(
+                Box::new(ParityPrim {
+                    scope: PrimitiveScope::Pane(PaneId::Main),
+                    layer_calls: layer_calls_main.clone(),
+                    paint_snap: paint_main.clone(),
+                    hit_snap: hit_main.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+            c.try_add_primitive(
+                Box::new(ParityPrim {
+                    scope: PrimitiveScope::FullStack,
+                    layer_calls: layer_calls_full.clone(),
+                    paint_snap: paint_full.clone(),
+                    hit_snap: hit_full.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+        });
+        assert_eq!(layer_calls_main.load(Ordering::Relaxed), 1);
+        assert_eq!(layer_calls_full.load(Ordering::Relaxed), 1);
+
+        window.render_frame(cx);
+        let probe = {
+            let rect = chart.read(cx).pane_rects().unwrap()[0].1;
+            point(
+                rect.origin.x + rect.size.width * 0.5,
+                rect.origin.y + rect.size.height * 0.5,
+            )
+        };
+        chart.update(cx, |c, cx| {
+            let local = (f32::from(probe.x) as f64, f32::from(probe.y) as f64);
+            c.state.borrow_mut().pointer.cursor_local = Some(local);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        chart.read(cx).state.borrow().hit_test_primitives(probe);
+
+        assert_eq!(layer_calls_main.load(Ordering::Relaxed), 1);
+        assert_eq!(layer_calls_full.load(Ordering::Relaxed), 1);
+        assert_eq!(paint_main.borrow().clone(), hit_main.borrow().clone());
+        assert_eq!(paint_full.borrow().clone(), hit_full.borrow().clone());
+    });
+}

@@ -8,7 +8,7 @@ use gpui_klinechart_core::{
 use crate::layout::PaneRect;
 use crate::pane::{PaneAxis, PaneId, ValueScaleId};
 pub use crate::primitive::SeriesFrame;
-use crate::primitive::{Primitive, PrimitiveScope, RenderPalette, SeriesList};
+use crate::primitive::{Primitive, PrimitiveLayer, PrimitiveScope, RenderPalette, SeriesList};
 use crate::runtime::crosshair::ResolvedCrosshair;
 use crate::runtime::overlay::PrimitiveEntry;
 use crate::runtime::series::ExternalSeriesEntry;
@@ -225,20 +225,47 @@ impl<'a> PrimitiveSource<'a> {
         }
     }
 
+    pub(super) fn for_each_fullstack_in_layer(
+        self,
+        layer: PrimitiveLayer,
+        mut visit: impl FnMut(&'a dyn Primitive),
+    ) {
+        match self {
+            Self::Runtime(entries) => {
+                for entry in entries {
+                    if entry.visible
+                        && entry.scope == PrimitiveScope::FullStack
+                        && entry.layer == layer
+                    {
+                        visit(entry.primitive.as_ref());
+                    }
+                }
+            }
+            Self::Frame(frames) => {
+                for frame in frames {
+                    if *frame.scope == PrimitiveScope::FullStack && frame.primitive.layer() == layer
+                    {
+                        visit(frame.primitive);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn for_each_in_pane(
         self,
         pane_slot: usize,
         panes: &[PaneAxis],
-        mut visit: impl FnMut(&'a PaneId, &'a dyn Primitive),
+        mut visit: impl FnMut(&'a dyn Primitive),
     ) {
         match self {
             Self::Runtime(entries) => {
                 for entry in entries {
                     if entry.visible
                         && entry.pane_slot == Some(pane_slot)
-                        && let PrimitiveScope::Pane(ref pane) = entry.scope
+                        && matches!(entry.scope, PrimitiveScope::Pane(_))
                     {
-                        visit(pane, entry.primitive.as_ref());
+                        visit(entry.primitive.as_ref());
                     }
                 }
             }
@@ -247,7 +274,39 @@ impl<'a> PrimitiveSource<'a> {
                     if let PrimitiveScope::Pane(pane) = frame.scope
                         && resolve_pane_slot(pane, panes) == Some(pane_slot)
                     {
-                        visit(pane, frame.primitive);
+                        visit(frame.primitive);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn for_each_in_pane_layer(
+        self,
+        pane_slot: usize,
+        panes: &[PaneAxis],
+        layer: PrimitiveLayer,
+        mut visit: impl FnMut(&'a dyn Primitive),
+    ) {
+        match self {
+            Self::Runtime(entries) => {
+                for entry in entries {
+                    if entry.visible
+                        && entry.pane_slot == Some(pane_slot)
+                        && entry.layer == layer
+                        && matches!(entry.scope, PrimitiveScope::Pane(_))
+                    {
+                        visit(entry.primitive.as_ref());
+                    }
+                }
+            }
+            Self::Frame(frames) => {
+                for frame in frames {
+                    if let PrimitiveScope::Pane(pane) = frame.scope
+                        && resolve_pane_slot(pane, panes) == Some(pane_slot)
+                        && frame.primitive.layer() == layer
+                    {
+                        visit(frame.primitive);
                     }
                 }
             }
@@ -310,7 +369,6 @@ pub(super) struct RenderContext<'a> {
     pub(super) external_series: SeriesSource<'a>,
     pub(super) primitives: PrimitiveSource<'a>,
     pub(super) primitive_series: &'a dyn SeriesList,
-    pub(super) crosshair_index: Option<usize>,
     pub(super) resolved_crosshair: Option<ResolvedCrosshair>,
     pub(super) crosshair_pinned: bool,
     pub(super) cursor_position: Option<Point<Pixels>>,

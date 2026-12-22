@@ -48,6 +48,7 @@ pub(crate) fn resolve_crosshair(
     plot_x: f64,
     plot_y: f64,
     plot_w: f64,
+    axis_right: f64,
     stack_bottom: f64,
     model: &ChartModel,
     time_projection: Option<&TimeProjection>,
@@ -67,7 +68,7 @@ pub(crate) fn resolve_crosshair(
     let wy = plot_y + cursor_local.1;
     let plot_right = plot_x + plot_w;
     let in_plot_x = wx.is_finite() && wx >= plot_x && wx <= plot_right;
-    let in_axis_x = wx.is_finite() && wx > plot_right;
+    let in_axis_x = wx.is_finite() && wx > plot_right && wx <= axis_right;
     if !(in_plot_x || in_axis_x) || !wy.is_finite() {
         return None;
     }
@@ -426,6 +427,7 @@ impl ChartRuntime {
             plot_x,
             plot_y,
             plot_w,
+            plot_x + plot_w + self.effective_value_axis_width(),
             stack_bottom,
             &self.model,
             time_projection,
@@ -688,6 +690,7 @@ mod tests {
             sx,
             sy,
             sw,
+            sx + sw,
             sy + sh,
             &scalar_runtime.model,
             stproj.as_ref(),

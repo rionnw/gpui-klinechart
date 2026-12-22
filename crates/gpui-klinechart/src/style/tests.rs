@@ -1686,3 +1686,171 @@ fn candle_width_ratio_defaults_validates_overrides_and_serde() {
         assert_eq!(default_decoded.candle_width_ratio, 0.64);
     }
 }
+
+#[test]
+fn chart_style_overrides_all_with_builders_apply_and_compare() {
+    use std::sync::Arc;
+
+    let base = ChartStyle::dark();
+    let c = |hex| Color::from_rgb_hex(hex);
+    let time_fmt: crate::style::TimeFormatter = Arc::new(|ts| format!("t{ts}"));
+    let tz_resolver: crate::style::TimeZoneOffsetResolver = Arc::new(|_| 3_600);
+    let value_fmt: crate::style::ValueFormatter = Arc::new(|v| format!("{v:.3}"));
+    let dashed_grid = LinePattern::Dashed {
+        dash: 4.0,
+        gap: 2.0,
+    };
+    let dashed_cross = LinePattern::Dashed {
+        dash: 3.0,
+        gap: 3.0,
+    };
+    let dashed_last = LinePattern::Dashed {
+        dash: 2.0,
+        gap: 1.0,
+    };
+    let palette = vec![c(0x111111), c(0x222222)];
+    let line_ov = LineStyleOverrides::default().with_width(2.5);
+    let hist_ov = HistogramStyleOverrides::default()
+        .with_baseline(1.5)
+        .with_width_ratio(0.5);
+
+    let ov = ChartStyleOverrides::default()
+        .with_background(c(0x010203))
+        .with_panel_background(c(0x040506))
+        .with_grid_line(c(0x070809))
+        .with_border(c(0x0a0b0c))
+        .with_text(c(0x0d0e0f))
+        .with_muted_text(c(0x101112))
+        .with_up_candle(c(0x131415))
+        .with_down_candle(c(0x161718))
+        .with_hollow_up_candles(true)
+        .with_up_wick(Some(c(0x191a1b)))
+        .with_down_wick(Some(c(0x1c1d1e)))
+        .with_up_border(Some(c(0x1f2021)))
+        .with_down_border(Some(c(0x222324)))
+        .with_candle_width_ratio(0.8)
+        .with_show_horizontal_grid(false)
+        .with_show_vertical_grid(false)
+        .with_grid_line_pattern(dashed_grid)
+        .with_pane_separator_color(Some(c(0x252627)))
+        .with_pane_separator_thickness(5.0)
+        .with_flat_candle(Some(c(0x28292a)))
+        .with_crosshair_color(Some(c(0x2b2c2d)))
+        .with_crosshair_width(2.0)
+        .with_crosshair_pattern(dashed_cross)
+        .with_crosshair_label_background(Some(c(0x2e2f30)))
+        .with_crosshair_label_text(Some(c(0x313233)))
+        .with_crosshair_label_corner_radius(4.0)
+        .with_show_crosshair_horizontal(false)
+        .with_show_crosshair_vertical(false)
+        .with_show_last_price_line(false)
+        .with_last_price_line_color(Some(c(0x343536)))
+        .with_last_price_line_width(1.75)
+        .with_last_price_line_pattern(dashed_last)
+        .with_show_last_price_label(false)
+        .with_show_value_axis(false)
+        .with_show_time_axis(false)
+        .with_line_palette(palette.clone())
+        .with_default_line(line_ov)
+        .with_default_histogram(hist_ov)
+        .with_last_price_line_alpha(123)
+        .with_label_font_size(14.0)
+        .with_small_font_size(10.0)
+        .with_font_family("JetBrains Mono")
+        .with_tabular_nums(false)
+        .with_time_formatter(Some(time_fmt.clone()))
+        .with_time_zone_offset_seconds(7_200)
+        .with_time_zone_offset_resolver(Some(tz_resolver.clone()))
+        .with_value_formatter(Some(value_fmt.clone()))
+        .with_tick_mark_density(4.5)
+        .with_entire_text_only(false)
+        .with_value_min_move(0.001);
+
+    let applied = ov.try_apply(&base).expect("all overrides must be valid");
+    assert_eq!(applied.background, c(0x010203));
+    assert_eq!(applied.panel_background, c(0x040506));
+    assert_eq!(applied.grid_line, c(0x070809));
+    assert_eq!(applied.border, c(0x0a0b0c));
+    assert_eq!(applied.text, c(0x0d0e0f));
+    assert_eq!(applied.muted_text, c(0x101112));
+    assert_eq!(applied.up_candle, c(0x131415));
+    assert_eq!(applied.down_candle, c(0x161718));
+    assert!(applied.hollow_up_candles);
+    assert_eq!(applied.up_wick, Some(c(0x191a1b)));
+    assert_eq!(applied.down_wick, Some(c(0x1c1d1e)));
+    assert_eq!(applied.up_border, Some(c(0x1f2021)));
+    assert_eq!(applied.down_border, Some(c(0x222324)));
+    assert_eq!(applied.candle_width_ratio, 0.8);
+    assert!(!applied.show_horizontal_grid);
+    assert!(!applied.show_vertical_grid);
+    assert_eq!(applied.grid_line_pattern, dashed_grid);
+    assert_eq!(applied.pane_separator_color, Some(c(0x252627)));
+    assert_eq!(applied.pane_separator_thickness, 5.0);
+    assert_eq!(applied.flat_candle, Some(c(0x28292a)));
+    assert_eq!(applied.crosshair_color, Some(c(0x2b2c2d)));
+    assert_eq!(applied.crosshair_width, 2.0);
+    assert_eq!(applied.crosshair_pattern, dashed_cross);
+    assert_eq!(applied.crosshair_label_background, Some(c(0x2e2f30)));
+    assert_eq!(applied.crosshair_label_text, Some(c(0x313233)));
+    assert_eq!(applied.crosshair_label_corner_radius, 4.0);
+    assert!(!applied.show_crosshair_horizontal);
+    assert!(!applied.show_crosshair_vertical);
+    assert!(!applied.show_last_price_line);
+    assert_eq!(applied.last_price_line_color, Some(c(0x343536)));
+    assert_eq!(applied.last_price_line_width, 1.75);
+    assert_eq!(applied.last_price_line_pattern, dashed_last);
+    assert!(!applied.show_last_price_label);
+    assert!(!applied.show_value_axis);
+    assert!(!applied.show_time_axis);
+    assert_eq!(applied.line_palette, palette);
+    assert_eq!(applied.default_line.width, 2.5);
+    assert_eq!(applied.default_histogram.baseline, 1.5);
+    assert_eq!(applied.default_histogram.width_ratio, 0.5);
+    assert_eq!(applied.last_price_line_alpha, 123);
+    assert_eq!(applied.label_font_size, 14.0);
+    assert_eq!(applied.small_font_size, 10.0);
+    assert_eq!(applied.font_family, "JetBrains Mono");
+    assert!(!applied.tabular_nums);
+    assert!(Arc::ptr_eq(
+        applied.time_formatter.as_ref().unwrap(),
+        &time_fmt
+    ));
+    assert_eq!(applied.time_zone_offset_seconds, 7_200);
+    assert!(Arc::ptr_eq(
+        applied.time_zone_offset_resolver.as_ref().unwrap(),
+        &tz_resolver
+    ));
+    assert!(Arc::ptr_eq(
+        applied.value_formatter.as_ref().unwrap(),
+        &value_fmt
+    ));
+    assert_eq!(applied.tick_mark_density, 4.5);
+    assert!(!applied.entire_text_only);
+    assert_eq!(applied.value_min_move, 0.001);
+    assert_ne!(applied, base);
+
+    // Individual grid toggles operate independently.
+    let horiz_only = ChartStyleOverrides::default()
+        .with_show_horizontal_grid(false)
+        .try_apply(&base)
+        .unwrap();
+    assert!(!horiz_only.show_horizontal_grid);
+    assert!(horiz_only.show_vertical_grid);
+    assert_ne!(horiz_only, base);
+
+    // Clearing optional color fields with Some(None) distinguishes from default None.
+    let cleared_ov = ChartStyleOverrides::default()
+        .with_up_wick(None)
+        .with_down_wick(None)
+        .with_up_border(None)
+        .with_down_border(None)
+        .with_crosshair_color(None);
+    assert_ne!(cleared_ov, ChartStyleOverrides::default());
+    let cleared = cleared_ov.try_apply(&applied).unwrap();
+    assert_eq!(cleared.up_wick, None);
+    assert_eq!(cleared.down_wick, None);
+    assert_eq!(cleared.up_border, None);
+    assert_eq!(cleared.down_border, None);
+    assert_eq!(cleared.crosshair_color, None);
+    assert_ne!(cleared, applied);
+}

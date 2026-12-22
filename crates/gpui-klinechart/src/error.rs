@@ -77,6 +77,14 @@ pub enum ChartError {
         /// Requested pane identifier.
         pane: PaneId,
     },
+    /// A requested timestamp range is inverted (`from > to`).
+    #[error("time range must satisfy from <= to, got ({from}, {to})")]
+    InvalidTimeRange {
+        /// Requested start timestamp.
+        from: i64,
+        /// Requested end timestamp.
+        to: i64,
+    },
     /// A pane cannot be removed while series are still mounted on it.
     #[error("pane {pane} still has {series_count} mounted series")]
     PaneInUse {
@@ -84,6 +92,14 @@ pub enum ChartError {
         pane: PaneId,
         /// Number of series still mounted on the pane.
         series_count: usize,
+    },
+    /// A pane cannot be removed while pane-scoped primitives are still attached to it.
+    #[error("pane {pane} still has {primitive_count} attached primitives")]
+    PaneHasPrimitives {
+        /// Target pane identifier.
+        pane: PaneId,
+        /// Number of pane-scoped primitives still attached to the pane.
+        primitive_count: usize,
     },
     /// The requested vertical scale mode is not supported for this pane.
     #[error("pane does not support value scale mode {mode:?}")]
