@@ -1,0 +1,809 @@
+//! Stateless transparent sparkline chart element and canvas painter.
+//!
+//! Designed for watchlists, tables, and dense tiles: painting never draws a
+//! background fill or border, and default area presets fade to alpha `0` so
+//! alternating zebra and hover row backgrounds blend without tint artifacts.
+
+use std::ops::Range;
+
+use gpui_kit::{
+    Bounds, Corners, Hsla, IntoElement, PathBuilder, Pixels, Styled as _, Window, canvas, fill,
+    linear_color_stop, linear_gradient, point, px, rgba, size,
+};
+use gpui_klinechart::core::{ValueConstraint, fitted_value_range};
+use gpui_klinechart::{Color, LinePattern, LineStyle, LineType, TrendPalette};
+
+use crate::ChartsError;
+
+const DEFAULT_LINE_WIDTH: f32 = 1.5;
+const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
+const DEFAULT_FILL_BOTTOM_ALPHA: u8 = 0;
+const DEFAULT_PADDING_FRACTION: f64 = 0.08;
+
+/// Styling and layout configuration for [`Sparkline`] and [`paint_sparkline`].
+///
+/// Area presets intentionally default [`Self::fill_bottom_color`] to alpha `0`
+/// so sparklines sit cleanly on arbitrary row backgrounds (zebra striping,
+/// hover highlights, light/dark themes) with zero rectangular tint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct SparklineStyle {
+    /// Stroke style for the sparkline curve.
+    pub line: LineStyle,
+    /// Optional top stop color of the vertical gradient fill beneath the curve.
+    pub fill_top_color: Option<Color>,
+    /// Optional bottom stop color of the vertical gradient fill beneath the curve.
+    pub fill_bottom_color: Option<Color>,
+    /// Symmetric vertical padding fraction in `[0.0, 0.5)` applied when
+    /// [`Self::value_range`] is `None`.
+    pub padding_fraction: f64,
+    /// Optional explicit vertical range `(min, max)` with `min < max`.
+    pub value_range: Option<(f64, f64)>,
+    /// Optional horizontal reference line `(value, style)` (e.g. previous close).
+    pub reference_line: Option<(f64, LineStyle)>,
+    /// Optional total horizontal slot count (`>= 1`) for right-side whitespace
+    /// in partially completed intraday sessions. Clamped up to `values.len()`
+    /// if smaller than the data slice.
+    pub total_slots: Option<usize>,
+}
+
+impl Default for SparklineStyle {
+    fn default() -> Self {
+        Self::area(TrendPalette::green_up_dark().up)
+    }
+}
+
+impl SparklineStyle {
+    /// Creates an area sparkline style with a vertical gradient fading from
+    /// alpha `72` to `0`.
+    #[must_use]
+    pub fn area(color: Color) -> Self {
+        Self {
+            line: default_line(color),
+            fill_top_color: Some(color.with_alpha(DEFAULT_FILL_TOP_ALPHA)),
+            fill_bottom_color: Some(color.with_alpha(DEFAULT_FILL_BOTTOM_ALPHA)),
+            padding_fraction: DEFAULT_PADDING_FRACTION,
+            value_range: None,
+            reference_line: None,
+            total_slots: None,
+        }
+    }
+
+    /// Creates an area sparkline colored by `delta` via [`TrendPalette::for_change`].
+    #[must_use]
+    pub fn area_for_change(delta: f64, palette: TrendPalette) -> Self {
+        Self::area(palette.for_change(delta))
+    }
+
+    /// Creates a stroke-only sparkline style with no gradient fill.
+    #[must_use]
+    pub fn line(color: Color) -> Self {
+        Self {
+            line: default_line(color),
+            fill_top_color: None,
+            fill_bottom_color: None,
+            padding_fraction: DEFAULT_PADDING_FRACTION,
+            value_range: None,
+            reference_line: None,
+            total_slots: None,
+        }
+    }
+
+    /// Creates a stroke-only sparkline colored by `delta` via [`TrendPalette::for_change`].
+    #[must_use]
+    pub fn line_for_change(delta: f64, palette: TrendPalette) -> Self {
+        Self::line(palette.for_change(delta))
+    }
+
+    /// Sets [`LineStyle::width`] on the curve stroke.
+    #[must_use]
+    pub fn with_line_width(mut self, width: f32) -> Self {
+        self.line.width = width;
+        self
+    }
+
+    /// Sets the vertical gradient fill stops using the curve's RGB color and
+    /// explicit `top` / `bottom` alpha channels.
+    #[must_use]
+    pub fn with_fill_alpha(mut self, top: u8, bottom: u8) -> Self {
+        self.fill_top_color = Some(self.line.color.with_alpha(top));
+        self.fill_bottom_color = Some(self.line.color.with_alpha(bottom));
+        self
+    }
+
+    /// Sets explicit top and bottom colors for the vertical gradient fill.
+    #[must_use]
+    pub fn with_fill_colors(mut self, top: Color, bottom: Color) -> Self {
+        self.fill_top_color = Some(top);
+        self.fill_bottom_color = Some(bottom);
+        self
+    }
+
+    /// Removes the gradient fill, leaving only the curve stroke.
+    #[must_use]
+    pub fn without_fill(mut self) -> Self {
+        self.fill_top_color = None;
+        self.fill_bottom_color = None;
+        self
+    }
+
+    /// Sets [`Self::padding_fraction`].
+    #[must_use]
+    pub fn with_padding(mut self, fraction: f64) -> Self {
+        self.padding_fraction = fraction;
+        self
+    }
+
+    /// Sets an explicit vertical range `(min, max)`.
+    #[must_use]
+    pub fn with_value_range(mut self, min: f64, max: f64) -> Self {
+        self.value_range = Some((min, max));
+        self
+    }
+
+    /// Sets an optional horizontal reference line at `value` using `line`.
+    #[must_use]
+    pub fn with_reference_line(mut self, value: f64, line: LineStyle) -> Self {
+        self.reference_line = Some((value, line));
+        self
+    }
+
+    /// Sets [`Self::total_slots`] for fixed-width session progress rendering.
+    #[must_use]
+    pub fn with_total_slots(mut self, slots: usize) -> Self {
+        self.total_slots = Some(slots);
+        self
+    }
+
+    /// Validates all numeric style fields and nested [`LineStyle`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if line styling, padding fraction, explicit
+    /// value range, reference line, or slot count is invalid.
+    pub fn validate(&self) -> Result<(), ChartsError> {
+        self.line.validate()?;
+        if !self.padding_fraction.is_finite() || !(0.0..0.5).contains(&self.padding_fraction) {
+            return Err(ChartsError::InvalidPaddingFraction {
+                value: self.padding_fraction,
+            });
+        }
+        if let Some((min, max)) = self.value_range
+            && (!min.is_finite() || !max.is_finite() || min >= max)
+        {
+            return Err(ChartsError::InvalidValueRange { min, max });
+        }
+        if let Some((value, ref line)) = self.reference_line {
+            if !value.is_finite() {
+                return Err(ChartsError::InvalidFiniteValue {
+                    field: "reference_line_value",
+                    value,
+                });
+            }
+            line.validate()?;
+        }
+        if let Some(slots) = self.total_slots
+            && slots == 0
+        {
+            return Err(ChartsError::InvalidTotalSlots { slots });
+        }
+        Ok(())
+    }
+}
+
+fn default_line(color: Color) -> LineStyle {
+    let mut line = LineStyle::default();
+    line.color = color;
+    line.width = DEFAULT_LINE_WIDTH;
+    line
+}
+
+#[inline]
+fn color_to_hsla(color: Color) -> Hsla {
+    Hsla::from(rgba(color.to_rgba_u32()))
+}
+
+#[inline]
+fn vertical_inset(line_width: f32, height: f64) -> f64 {
+    (f64::from(line_width) * 0.5).ceil().min(height * 0.25)
+}
+
+#[inline]
+fn slot_denom(len: usize, total_slots: Option<usize>) -> (usize, f64) {
+    let slot_count = total_slots.map_or(len, |slots| slots.max(len));
+    let denom = slot_count.saturating_sub(1).max(1) as f64;
+    (slot_count, denom)
+}
+
+fn resolve_vertical_range(values: &[f64], style: &SparklineStyle) -> Option<(f64, f64)> {
+    if let Some((min, max)) = style.value_range {
+        return (min.is_finite() && max.is_finite() && min < max).then_some((min, max));
+    }
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &value in values {
+        if value.is_finite() {
+            min = min.min(value);
+            max = max.max(value);
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    let baseline = style.reference_line.map(|(value, _)| value);
+    fitted_value_range(
+        min,
+        max,
+        baseline,
+        style.padding_fraction,
+        ValueConstraint::Any,
+    )
+}
+
+fn for_each_finite_run(values: &[f64], mut visit: impl FnMut(Range<usize>)) {
+    let mut start: Option<usize> = None;
+    for (idx, &value) in values.iter().enumerate() {
+        if value.is_finite() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(run_start) = start.take() {
+            visit(run_start..idx);
+        }
+    }
+    if let Some(run_start) = start {
+        visit(run_start..values.len());
+    }
+}
+
+fn envelope_points(
+    first: (usize, f64),
+    min: (usize, f64),
+    max: (usize, f64),
+    last: (usize, f64),
+) -> ([(usize, f64); 4], usize) {
+    let ordered = if min.0 <= max.0 {
+        [first, min, max, last]
+    } else {
+        [first, max, min, last]
+    };
+    let mut out = [(0usize, 0.0_f64); 4];
+    let mut count = 0usize;
+    for pt in ordered {
+        if count == 0 || out[count - 1].0 != pt.0 {
+            out[count] = pt;
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
+fn for_each_run_point(
+    values: &[f64],
+    run: Range<usize>,
+    denom: f64,
+    width: f64,
+    mut visit: impl FnMut(usize, f64),
+) {
+    let downsample = width >= 1.0 && values.len() > (width * 2.0).ceil() as usize;
+    if !downsample || run.len() <= 2 {
+        for (idx, &value) in values[run.clone()].iter().enumerate() {
+            visit(run.start + idx, value);
+        }
+        return;
+    }
+
+    let max_col = (width.floor() as usize).max(1).saturating_sub(1);
+    let mut current_col = usize::MAX;
+    let mut has_value = false;
+    let mut first = (0usize, 0.0_f64);
+    let mut min = (0usize, 0.0_f64);
+    let mut max = (0usize, 0.0_f64);
+    let mut last = (0usize, 0.0_f64);
+
+    for (offset, &value) in values[run.clone()].iter().enumerate() {
+        let idx = run.start + offset;
+        let col = (((idx as f64 / denom) * width).floor() as usize).min(max_col);
+        if col != current_col {
+            if has_value {
+                let (pts, count) = envelope_points(first, min, max, last);
+                for &(p_idx, p_val) in &pts[..count] {
+                    visit(p_idx, p_val);
+                }
+            }
+            current_col = col;
+            has_value = true;
+            first = (idx, value);
+            min = (idx, value);
+            max = (idx, value);
+            last = (idx, value);
+        } else {
+            last = (idx, value);
+            if value < min.1 {
+                min = (idx, value);
+            }
+            if value > max.1 {
+                max = (idx, value);
+            }
+        }
+    }
+    if has_value {
+        let (pts, count) = envelope_points(first, min, max, last);
+        for &(p_idx, p_val) in &pts[..count] {
+            visit(p_idx, p_val);
+        }
+    }
+}
+
+fn paint_reference_line(window: &mut Window, x0: f64, width: f64, y: f64, line: &LineStyle) {
+    let color = color_to_hsla(line.color);
+    match line.pattern {
+        LinePattern::Solid => {
+            let h = f64::from(line.width).max(0.5);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x0 as f32), px((y - h * 0.5) as f32)),
+                    size(px(width as f32), px(h as f32)),
+                ),
+                color,
+            ));
+        }
+        LinePattern::Dashed { dash, gap } => {
+            let mut builder = PathBuilder::stroke(px(line.width));
+            builder = builder.dash_array(&[px(dash), px(gap)]);
+            builder.move_to(point(px(x0 as f32), px(y as f32)));
+            builder.line_to(point(px((x0 + width) as f32), px(y as f32)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Paints a transparent sparkline directly into `bounds` using GPUI's window
+/// canvas primitives.
+///
+/// Paint never panics and silently returns when `style` fails validation or
+/// when `bounds` is non-finite or empty. No background or border is painted.
+pub fn paint_sparkline(
+    values: &[f64],
+    style: &SparklineStyle,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    if style.validate().is_err() {
+        return;
+    }
+    let x0 = f32::from(bounds.origin.x) as f64;
+    let y0 = f32::from(bounds.origin.y) as f64;
+    let width = f32::from(bounds.size.width) as f64;
+    let height = f32::from(bounds.size.height) as f64;
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return;
+    }
+
+    let Some((min_val, max_val)) = resolve_vertical_range(values, style) else {
+        return;
+    };
+    let span = max_val - min_val;
+    if !span.is_finite() || span <= 0.0 {
+        return;
+    }
+
+    let inset = vertical_inset(style.line.width, height);
+    let usable_h = (height - inset * 2.0).max(0.0);
+    let bottom_y = y0 + height;
+    let (slot_count, denom) = slot_denom(values.len(), style.total_slots);
+    let map_x = |idx: usize| -> f64 {
+        if slot_count <= 1 {
+            x0 + width * 0.5
+        } else {
+            x0 + (idx as f64 / denom) * width
+        }
+    };
+    let map_y = |value: f64| -> f64 { y0 + inset + ((max_val - value) / span) * usable_h };
+    let is_step = style.line.line_type == LineType::Step;
+
+    // 1. Gradient fill polygons (runs with >= 2 points only).
+    if let (Some(top), Some(bottom)) = (style.fill_top_color, style.fill_bottom_color)
+        && (top.a() > 0 || bottom.a() > 0)
+        && values.len() >= 2
+    {
+        let mut fill_builder = PathBuilder::fill();
+        let mut has_polygon = false;
+        for_each_finite_run(values, |run| {
+            if run.len() < 2 {
+                return;
+            }
+            let mut run_points = 0usize;
+            let mut prev_y = 0.0_f64;
+            let mut last_x = 0.0_f64;
+            let mut first_pt: Option<(f64, f64)> = None;
+            for_each_run_point(values, run, denom, width, |idx, value| {
+                let x = map_x(idx);
+                let y = map_y(value);
+                if !x.is_finite() || !y.is_finite() {
+                    return;
+                }
+                if run_points == 0 {
+                    first_pt = Some((x, y));
+                } else {
+                    if run_points == 1
+                        && let Some((fx, fy)) = first_pt
+                    {
+                        fill_builder.move_to(point(px(fx as f32), px(bottom_y as f32)));
+                        fill_builder.line_to(point(px(fx as f32), px(fy as f32)));
+                    }
+                    if is_step {
+                        fill_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                    }
+                    fill_builder.line_to(point(px(x as f32), px(y as f32)));
+                }
+                prev_y = y;
+                last_x = x;
+                run_points += 1;
+            });
+            if run_points >= 2 {
+                fill_builder.line_to(point(px(last_x as f32), px(bottom_y as f32)));
+                fill_builder.close();
+                has_polygon = true;
+            }
+        });
+        if has_polygon && let Ok(path) = fill_builder.build() {
+            let gradient = linear_gradient(
+                180.0,
+                linear_color_stop(color_to_hsla(top), 0.0),
+                linear_color_stop(color_to_hsla(bottom), 1.0),
+            );
+            window.paint_path(path, gradient);
+        }
+    }
+
+    // 2. Optional horizontal reference line clipped vertically to bounds.
+    if let Some((ref_val, ref ref_line)) = style.reference_line {
+        let ref_y = map_y(ref_val);
+        if ref_y.is_finite() && ref_y >= y0 && ref_y <= bottom_y {
+            paint_reference_line(window, x0, width, ref_y, ref_line);
+        }
+    }
+
+    if values.is_empty() {
+        return;
+    }
+
+    // 3. Curve stroke and crisp dots for isolated single-point runs.
+    let stroke_color = color_to_hsla(style.line.color);
+    let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
+    if let LinePattern::Dashed { dash, gap } = style.line.pattern {
+        stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
+    }
+    let mut has_stroke = false;
+    let dot_diameter = (style.line.width * 2.0)
+        .max(3.0)
+        .min(width as f32)
+        .min(height as f32);
+
+    for_each_finite_run(values, |run| {
+        if run.len() == 1 {
+            let idx = run.start;
+            let x = map_x(idx);
+            let y = map_y(values[idx]);
+            if x.is_finite() && y.is_finite() && dot_diameter > 0.0 {
+                let half = f64::from(dot_diameter) * 0.5;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px((x - half) as f32), px((y - half) as f32)),
+                            size(px(dot_diameter), px(dot_diameter)),
+                        ),
+                        stroke_color,
+                    )
+                    .corner_radii(Corners::all(px(dot_diameter * 0.5))),
+                );
+            }
+            return;
+        }
+        let mut run_points = 0usize;
+        let mut prev_y = 0.0_f64;
+        for_each_run_point(values, run, denom, width, |idx, value| {
+            let x = map_x(idx);
+            let y = map_y(value);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            if run_points == 0 {
+                stroke_builder.move_to(point(px(x as f32), px(y as f32)));
+            } else {
+                if is_step {
+                    stroke_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                }
+                stroke_builder.line_to(point(px(x as f32), px(y as f32)));
+                has_stroke = true;
+            }
+            prev_y = y;
+            run_points += 1;
+        });
+    });
+
+    if has_stroke && let Ok(path) = stroke_builder.build() {
+        window.paint_path(path, stroke_color);
+    }
+}
+
+/// Stateless GPUI element rendering a transparent sparkline sized to fill its
+/// parent container.
+pub struct Sparkline<T: AsRef<[f64]> + 'static> {
+    values: T,
+    style: SparklineStyle,
+}
+
+impl<T: AsRef<[f64]> + 'static> IntoElement for Sparkline<T> {
+    type Element = gpui_kit::Canvas<()>;
+
+    fn into_element(self) -> Self::Element {
+        let Self { values, style } = self;
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _cx| {
+                paint_sparkline(values.as_ref(), &style, bounds, window);
+            },
+        )
+        .size_full()
+    }
+}
+
+/// Creates a stateless [`Sparkline`] element borrowing or owning `values`
+/// (e.g. `Arc<[f64]>`, `Vec<f64>`, `[f64; N]`, or `&'static [f64]`).
+#[must_use]
+pub fn sparkline<T: AsRef<[f64]> + 'static>(values: T, style: SparklineStyle) -> Sparkline<T> {
+    Sparkline { values, style }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, Context, ParentElement as _, Render, TestAppContext, div};
+
+    #[test]
+    fn presets_default_to_transparent_bottom_stop() {
+        let palette = TrendPalette::green_up_dark();
+        let up = SparklineStyle::area_for_change(1.25, palette);
+        assert_eq!(up.line.color, palette.up);
+        assert_eq!(up.line.width, 1.5);
+        assert_eq!(up.fill_top_color, Some(palette.up.with_alpha(72)));
+        assert_eq!(up.fill_bottom_color, Some(palette.up.with_alpha(0)));
+        assert_eq!(up.fill_bottom_color.unwrap().a(), 0);
+
+        let down = SparklineStyle::area_for_change(-0.5, palette);
+        assert_eq!(down.line.color, palette.down);
+        assert_eq!(down.fill_bottom_color.unwrap().a(), 0);
+
+        let flat = SparklineStyle::area_for_change(0.0, palette);
+        assert_eq!(flat.line.color, palette.neutral);
+
+        let line = SparklineStyle::line_for_change(-1.0, TrendPalette::red_up_dark());
+        assert_eq!(line.line.color, TrendPalette::red_up_dark().down);
+        assert_eq!(line.fill_top_color, None);
+        assert_eq!(line.fill_bottom_color, None);
+    }
+
+    #[test]
+    fn validate_reports_every_invalid_field() {
+        let ok = SparklineStyle::default();
+        assert!(ok.validate().is_ok());
+
+        assert!(matches!(
+            ok.with_line_width(0.0).validate(),
+            Err(ChartsError::Style(_))
+        ));
+        assert!(matches!(
+            ok.with_padding(-0.01).validate(),
+            Err(ChartsError::InvalidPaddingFraction { .. })
+        ));
+        assert!(matches!(
+            ok.with_padding(0.5).validate(),
+            Err(ChartsError::InvalidPaddingFraction { .. })
+        ));
+        assert!(matches!(
+            ok.with_padding(f64::NAN).validate(),
+            Err(ChartsError::InvalidPaddingFraction { .. })
+        ));
+        assert!(matches!(
+            ok.with_value_range(10.0, 10.0).validate(),
+            Err(ChartsError::InvalidValueRange {
+                min: 10.0,
+                max: 10.0
+            })
+        ));
+        assert!(matches!(
+            ok.with_value_range(f64::NAN, 10.0).validate(),
+            Err(ChartsError::InvalidValueRange { .. })
+        ));
+        assert!(matches!(
+            ok.with_reference_line(f64::INFINITY, LineStyle::default())
+                .validate(),
+            Err(ChartsError::InvalidFiniteValue {
+                field: "reference_line_value",
+                ..
+            })
+        ));
+        let mut bad_ref_line = LineStyle::default();
+        bad_ref_line.width = -1.0;
+        assert!(matches!(
+            ok.with_reference_line(100.0, bad_ref_line).validate(),
+            Err(ChartsError::Style(_))
+        ));
+        assert!(matches!(
+            ok.with_total_slots(0).validate(),
+            Err(ChartsError::InvalidTotalSlots { slots: 0 })
+        ));
+    }
+
+    #[test]
+    fn vertical_range_handles_empty_flat_zero_and_reference_line() {
+        let style = SparklineStyle::default();
+        assert_eq!(resolve_vertical_range(&[], &style), None);
+        assert_eq!(
+            resolve_vertical_range(&[f64::NAN, f64::INFINITY], &style),
+            None
+        );
+
+        let with_ref = style.with_reference_line(100.0, LineStyle::default());
+        assert_eq!(resolve_vertical_range(&[], &with_ref), None);
+
+        let with_explicit = with_ref.with_value_range(95.0, 105.0);
+        assert_eq!(
+            resolve_vertical_range(&[], &with_explicit),
+            Some((95.0, 105.0))
+        );
+
+        let (lo_zero, hi_zero) = resolve_vertical_range(&[0.0, 0.0], &style).unwrap();
+        assert!(lo_zero < 0.0 && hi_zero > 0.0);
+        assert!((lo_zero + hi_zero).abs() < 1e-12);
+
+        let (lo_flat, hi_flat) = resolve_vertical_range(&[100.0], &style).unwrap();
+        assert!(lo_flat < 100.0 && hi_flat > 100.0);
+        assert!(((lo_flat + hi_flat) * 0.5 - 100.0).abs() < 1e-9);
+
+        let (lo_ref, hi_ref) = resolve_vertical_range(&[10.0, 12.0], &with_ref).unwrap();
+        assert!(lo_ref < 10.0 && hi_ref > 100.0);
+    }
+
+    #[test]
+    fn finite_runs_split_on_nan_and_inf() {
+        let values = [
+            f64::NAN,
+            1.0,
+            2.0,
+            f64::INFINITY,
+            3.0,
+            f64::NEG_INFINITY,
+            4.0,
+            5.0,
+        ];
+        let mut runs = Vec::new();
+        for_each_finite_run(&values, |r| runs.push(r));
+        assert_eq!(runs, vec![1..3, 4..5, 6..8]);
+    }
+
+    #[test]
+    fn slot_denom_clamps_total_slots_to_len() {
+        assert_eq!(slot_denom(10, Some(240)), (240, 239.0));
+        assert_eq!(slot_denom(10, Some(4)), (10, 9.0));
+        assert_eq!(slot_denom(1, None), (1, 1.0));
+        assert_eq!(slot_denom(0, Some(5)), (5, 4.0));
+    }
+
+    #[test]
+    fn downsampling_bounds_vertices_and_preserves_peaks_and_troughs() {
+        let mut values = vec![10.0_f64; 1_000];
+        values[250] = 99.0;
+        values[750] = -42.0;
+
+        let width = 100.0;
+        let (_, denom) = slot_denom(values.len(), None);
+        let mut emitted = Vec::new();
+        for_each_run_point(&values, 0..values.len(), denom, width, |idx, val| {
+            emitted.push((idx, val));
+        });
+
+        assert!(emitted.len() <= (width.ceil() as usize) * 4);
+        assert!(emitted.iter().any(|&(i, v)| i == 250 && v == 99.0));
+        assert!(emitted.iter().any(|&(i, v)| i == 750 && v == -42.0));
+        assert!(emitted.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn step_and_dashed_styles_validate() {
+        let mut line = LineStyle::default();
+        line.line_type = LineType::Step;
+        line.pattern = LinePattern::Dashed {
+            dash: 4.0,
+            gap: 2.0,
+        };
+        let mut style = SparklineStyle::line(Color::from_rgb_hex(0x58a6ff));
+        style.line = line;
+        assert!(style.validate().is_ok());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trip_and_default_deserialize() {
+        let mut ref_line = LineStyle::default();
+        ref_line.pattern = LinePattern::Dashed {
+            dash: 3.0,
+            gap: 3.0,
+        };
+        let style = SparklineStyle::area(Color::from_rgb_hex(0x26a69a))
+            .with_padding(0.12)
+            .with_value_range(90.0, 110.0)
+            .with_reference_line(100.0, ref_line)
+            .with_total_slots(240);
+        let json = serde_json::to_string(&style).unwrap();
+        let decoded: SparklineStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, style);
+
+        let default_decoded: SparklineStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_decoded, SparklineStyle::default());
+    }
+
+    struct SmokeView {
+        cases: Vec<(Vec<f64>, SparklineStyle)>,
+    }
+
+    impl Render for SmokeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut root = div().flex().flex_col().size_full();
+            for (vals, style) in self.cases.iter().cloned() {
+                root = root.child(div().w(px(120.0)).h(px(40.0)).child(sparkline(vals, style)));
+            }
+            root
+        }
+    }
+
+    #[gpui_kit::test]
+    fn headless_paint_smoke_covers_edge_cases(cx: &mut TestAppContext) {
+        let mut ref_line = LineStyle::default();
+        ref_line.pattern = LinePattern::Dashed {
+            dash: 3.0,
+            gap: 3.0,
+        };
+        let mut step_style = SparklineStyle::area(Color::from_rgb_hex(0x58a6ff));
+        step_style.line.line_type = LineType::Step;
+        let dense: Vec<f64> = (0..600)
+            .map(|i| 100.0 + (i as f64 * 0.1).sin() * 5.0)
+            .collect();
+
+        let cases = vec![
+            (vec![], SparklineStyle::default()),
+            (
+                vec![],
+                SparklineStyle::default()
+                    .with_value_range(90.0, 110.0)
+                    .with_reference_line(100.0, ref_line),
+            ),
+            (vec![42.0], SparklineStyle::default()),
+            (vec![0.0, 0.0, 0.0], SparklineStyle::default()),
+            (
+                vec![10.0, 11.0, f64::NAN, 12.0, f64::INFINITY, 13.0, 14.0],
+                SparklineStyle::default().with_total_slots(16),
+            ),
+            (dense, step_style.with_reference_line(100.0, ref_line)),
+        ];
+
+        let window = cx.open_window(size(px(200.0), px(300.0)), |_w, _cx| SmokeView { cases });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw smoke window");
+    }
+}

@@ -5,6 +5,7 @@ members = [
   "crates/gpui-klinechart",
   "crates/gpui-klinechart-indicators",
   "crates/gpui-klinechart-overlays",
+  "crates/gpui-klinechart-charts",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ readme = "README.md"
 gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.2.0" }
 gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.2.0" }
 gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.2.0" }
+gpui-klinechart-charts = { path = "crates/gpui-klinechart-charts", version = "0.2.0" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

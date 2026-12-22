@@ -16,6 +16,10 @@ Rules enforced here:
   `gpui-klinechart`, `gpui-kit`, and `thiserror` (must NOT depend directly on
   `gpui-klinechart-core`; access core types via `gpui_klinechart::core`);
   optional `serde` is permitted only behind the default-off `serde` feature.
+- `gpui-klinechart-charts`: required normal/build dependencies are limited to
+  `gpui-klinechart`, `gpui-kit`, and `thiserror` (must NOT depend directly on
+  `gpui-klinechart-core`; access core types via `gpui_klinechart::core`);
+  optional `serde` is permitted only behind the default-off `serde` feature.
 - `gpui-kit` must keep `default-features = false` and must not enable the
   forbidden `component` feature in any workspace package or dependency section.
 - No source references to forbidden UI component libraries (`gpui_component`).
@@ -44,6 +48,8 @@ ALLOWED_INDICATORS_ALL_DEPS = {
 }
 ALLOWED_OVERLAYS_DEPS = {"gpui-klinechart", "gpui-kit", "thiserror"}
 ALLOWED_OVERLAYS_OPTIONAL_DEPS = {"serde"}
+ALLOWED_CHARTS_DEPS = {"gpui-klinechart", "gpui-kit", "thiserror"}
+ALLOWED_CHARTS_OPTIONAL_DEPS = {"serde"}
 FORBIDDEN_IMPORTS = re.compile(r"\bgpui_component\b")
 
 
@@ -75,6 +81,7 @@ WORKSPACE_CRATES = {
     "gpui-klinechart",
     "gpui-klinechart-indicators",
     "gpui-klinechart-overlays",
+    "gpui-klinechart-charts",
 }
 TREE_LINE_RE = re.compile(r"^(\d+)(\S+)\s+(?:.*?\s)?\[([^\]]*)\](?:\s+\(\*\))?$")
 
@@ -489,11 +496,20 @@ def main() -> int:
             overlays, ALLOWED_OVERLAYS_DEPS, ALLOWED_OVERLAYS_OPTIONAL_DEPS, errors
         )
 
+    charts = packages.get("gpui-klinechart-charts")
+    if charts is None:
+        errors.append("missing package gpui-klinechart-charts")
+    else:
+        check_pkg_deps(
+            charts, ALLOWED_CHARTS_DEPS, ALLOWED_CHARTS_OPTIONAL_DEPS, errors
+        )
+
     for pkg_name, forbid_gpui, forbid_serde in [
         ("gpui-klinechart-core", True, True),
         ("gpui-klinechart-indicators", True, True),
         ("gpui-klinechart", False, False),
         ("gpui-klinechart-overlays", False, False),
+        ("gpui-klinechart-charts", False, False),
     ]:
         entries = cargo_tree_entries(pkg_name)
         check_tree_boundaries(pkg_name, entries, forbid_gpui, forbid_serde, errors)

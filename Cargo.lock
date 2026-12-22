@@ -2761,6 +2761,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-klinechart-charts"
+version = "0.2.0"
+dependencies = [
+ "gpui-kit",
+ "gpui-klinechart",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "gpui-klinechart-core"
 version = "0.2.0"
 dependencies = [
