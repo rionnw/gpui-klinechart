@@ -704,16 +704,16 @@ impl KLineChart {
         state.visible_bar_range()
     }
 
-    /// Returns the raw unpadded visible data bounds `(min, max)` on `pane`'s
-    /// primary right scale across [`Self::visible_bar_range`], or `None` when
-    /// the pane is absent, the chart is empty or not yet laid out, or no finite
-    /// values are visible.
+    /// Returns the raw unpadded finite visible data bounds `(min, max)` on
+    /// `pane`'s primary right scale across [`Self::visible_bar_range`], or
+    /// `None` when the pane is absent, the chart is empty or not yet laid out,
+    /// or no finite values are visible.
     ///
     /// For [`PaneId::Main`], folds the visible main series (respecting
     /// [`Self::is_main_series_visible`]) with visible external series and
     /// primitive `autoscale_info` bounds on the primary right scale. Unlike
-    /// [`Self::pane_scale_range`], this returns raw unpadded data bounds rather
-    /// than axis scale bounds (which include padding, margins, or manual zoom).
+    /// [`Self::pane_scale_range`], this omits padding, margins, manual zoom,
+    /// histogram baselines, and logarithmic/non-negative autoscaling clamps.
     #[must_use]
     pub fn visible_value_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
         let state = self.state.borrow();

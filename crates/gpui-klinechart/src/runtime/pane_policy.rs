@@ -712,27 +712,38 @@ impl ChartRuntime {
         self.collect_scale_bounds(slot, &ValueScaleId::Right, range)
     }
 
+    fn main_series_raw_bounds(
+        &self,
+        range: Range<usize>,
+    ) -> Result<(f64, f64, ValueConstraint), gpui_klinechart_core::ChartModelError> {
+        match self.main_series_style {
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => {
+                let (lo, hi) = self.model.value_low_high_for_range(range)?;
+                Ok((lo, hi, ValueConstraint::Any))
+            }
+            MainSeriesStyle::Scalar(_) => {
+                let domain = self
+                    .model
+                    .main_series()
+                    .map_or(ValueConstraint::Any, ValueSeries::constraint);
+                let (lo, hi) = self.model.scalar_low_high_for_range(range, domain)?;
+                Ok((lo, hi, domain))
+            }
+        }
+    }
+
     pub(crate) fn visible_value_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
         let slot = self.pane_slot(pane)?;
         let range = self.visible_bar_range()?;
         let (mut min, mut max) = self.collect_pane_bounds(slot, &range);
-        if slot == self.main_pane_slot && self.main_series_visible {
-            let main_bounds = match self.main_series_style {
-                MainSeriesStyle::Candlestick
-                | MainSeriesStyle::HollowCandlestick
-                | MainSeriesStyle::OhlcBar => self.model.value_low_high_for_range(range),
-                MainSeriesStyle::Scalar(_) => {
-                    let domain = self
-                        .model
-                        .main_series()
-                        .map_or(ValueConstraint::Any, ValueSeries::constraint);
-                    self.model.scalar_low_high_for_range(range, domain)
-                }
-            };
-            if let Ok((lo, hi)) = main_bounds {
-                min = min.min(lo);
-                max = max.max(hi);
-            }
+        if slot == self.main_pane_slot
+            && self.main_series_visible
+            && let Ok((lo, hi, _)) = self.main_series_raw_bounds(range)
+        {
+            min = min.min(lo);
+            max = max.max(hi);
         }
         (min.is_finite() && max.is_finite() && min <= max).then_some((min, max))
     }
@@ -810,33 +821,24 @@ impl ChartRuntime {
         let (mut min, mut max, baseline, domain) = if !self.main_series_visible {
             (f64::INFINITY, f64::NEG_INFINITY, None, ValueConstraint::Any)
         } else {
-            match self.main_series_style {
+            let (lo, hi, domain) = self.main_series_raw_bounds(scan_range.clone())?;
+            let baseline = match self.main_series_style {
                 MainSeriesStyle::Candlestick
                 | MainSeriesStyle::HollowCandlestick
-                | MainSeriesStyle::OhlcBar => {
-                    let (lo, hi) = self.model.value_low_high_for_range(scan_range.clone())?;
-                    (lo, hi, None, ValueConstraint::Any)
-                }
+                | MainSeriesStyle::OhlcBar => None,
                 MainSeriesStyle::Scalar(style) => {
                     let raw_baseline = match style {
                         SeriesStyle::Histogram(hist) => Some(hist.baseline),
                         _ => None,
                     };
-                    let domain = self
-                        .model
-                        .main_series()
-                        .map_or(ValueConstraint::Any, ValueSeries::constraint);
-                    let baseline = if is_non_negative_main && mode == ValueScaleMode::Linear {
+                    if is_non_negative_main && mode == ValueScaleMode::Linear {
                         raw_baseline.or(Some(0.0))
                     } else {
                         raw_baseline
-                    };
-                    let (lo, hi) = self
-                        .model
-                        .scalar_low_high_for_range(scan_range.clone(), domain)?;
-                    (lo, hi, baseline, domain)
+                    }
                 }
-            }
+            };
+            (lo, hi, baseline, domain)
         };
 
         // Fold visible external series mounted on the primary pane's Right scale before padding.

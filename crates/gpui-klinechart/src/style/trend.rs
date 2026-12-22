@@ -10,6 +10,7 @@ use super::Color;
 /// [`Self::swapped`]) for Asian red-up/green-down conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct TrendPalette {
     /// Color for bullish, upward, positive, or buy direction.
@@ -84,14 +85,17 @@ impl TrendPalette {
         }
     }
 
-    /// Compares `current` against `reference`, returning `neutral` if either
-    /// value is non-finite and otherwise delegating to [`Self::for_change`].
+    /// Compares `current` against `reference` directly (avoiding subtraction
+    /// overflow at finite extremes), returning `neutral` if either value is
+    /// non-finite or they are equal.
     #[must_use]
     pub fn for_values(self, current: f64, reference: f64) -> Color {
-        if !current.is_finite() || !reference.is_finite() {
+        if !current.is_finite() || !reference.is_finite() || current == reference {
             self.neutral
+        } else if current > reference {
+            self.up
         } else {
-            self.for_change(current - reference)
+            self.down
         }
     }
 }

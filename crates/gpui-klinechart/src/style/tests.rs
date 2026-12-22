@@ -1513,6 +1513,8 @@ fn trend_palette_presets_mapping_and_style_integrations() {
     assert_eq!(g_dark.for_values(105.0, 100.0), g_dark.up);
     assert_eq!(g_dark.for_values(95.0, 100.0), g_dark.down);
     assert_eq!(g_dark.for_values(100.0, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(f64::MAX, -f64::MAX), g_dark.up);
+    assert_eq!(g_dark.for_values(-f64::MAX, f64::MAX), g_dark.down);
     assert_eq!(g_dark.for_values(f64::NAN, 100.0), g_dark.neutral);
     assert_eq!(g_dark.for_values(100.0, f64::NAN), g_dark.neutral);
     assert_eq!(g_dark.for_values(f64::INFINITY, 100.0), g_dark.neutral);
@@ -1638,5 +1640,9 @@ fn trend_palette_presets_mapping_and_style_integrations() {
     {
         let json = serde_json::to_string(&custom).unwrap();
         assert_eq!(serde_json::from_str::<TrendPalette>(&json).unwrap(), custom);
+        assert_eq!(
+            serde_json::from_str::<TrendPalette>("{}").unwrap(),
+            TrendPalette::default()
+        );
     }
 }
