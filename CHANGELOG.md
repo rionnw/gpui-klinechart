@@ -28,6 +28,12 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   - Read-only chart data queries on `KLineChart`: `bar_at_timestamp`,
     `bar_at_view_index`, `visible_bar_range`, and `visible_value_range`
     (sharing `ChartRuntime::main_series_raw_bounds` with `fit_primary_pane`).
+  - Completed `ChartStyleOverrides` `with_*` builders for all 50 override
+    fields.
+  - Added `ChartError::InvalidTimeRange { from, to }` (overflow-safe, atomic
+    rejection on `from > to`) and `ChartError::PaneHasPrimitives { pane,
+    primitive_count }` (rejecting `try_remove_pane` while pane-scoped primitives
+    remain attached).
 - **`gpui-klinechart-charts` (new 5th workspace crate — 6 companion financial charts)**:
   - Standalone companion financial charts outside `KLineChart` (feature-gated
     with `default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure"]`
@@ -102,6 +108,21 @@ this project adheres to Semantic Versioning (public APIs are not stable before
 
 - Suppressed the stray 1px bottom border in `paint_pane_separators` when
   `ChartStyle::show_time_axis` is `false`.
+- Derived pane policies (`all_non_negative`, `has_histogram`, `baseline`) in
+  stateless `ChartFrame` rendering via shared Layer 1 `compute_pane_policies`,
+  matching stateful `KLineChart` behavior.
+- Bounded stateless `ChartFrame` crosshair resolution to chart/axis bounds,
+  included all pane weights in `left_axis_width_signature`, fell back to
+  visible external series on `PaneId::Main` in `first_visible_positive_value`,
+  unified blank `PaneId`/`ValueScaleId` validation across `try_*` APIs,
+  cached `PrimitiveEntry::layer`, and unified render/hit-test
+  `PrimitivePaintContext` construction.
+- Resolved `gpui-klinechart-charts` audit findings: hidden-primary equity
+  drawdown/selection/axis gating, single-point drag suppression, recursive
+  `treemap` `effective_weight`/`weighted_change` (single-pass $O(N)$),
+  validate-before-background in `depth`, interpolated `term_structure` hover
+  values/spreads, explicit `TreemapStyle`/`HeatmapStyle` tooltip colors,
+  revision-keyed hover caches, and shared `render_util` helper convergence.
 - Upgraded GitHub Actions `actions/checkout` and `actions/setup-python` to `v7`
   (Node 24 compatibility).
 
