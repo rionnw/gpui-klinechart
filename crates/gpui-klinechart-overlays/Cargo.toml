@@ -79,5 +79,9 @@ required-features = ["legend"]
 name = "bar_replay"
 required-features = ["legend"]
 
+[[example]]
+name = "intraday_timesharing"
+required-features = ["legend", "price-line"]
+
 [lints]
 workspace = true
