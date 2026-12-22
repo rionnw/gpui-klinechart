@@ -807,7 +807,8 @@ fn chainable_override_and_option_builders_set_fields() {
         .with_right_bar_stays_on_scroll(true)
         .with_shift_visible_range_on_new_bar(false)
         .with_enable_conflation(false)
-        .with_crosshair_mode(CrosshairMode::Magnet);
+        .with_crosshair_mode(CrosshairMode::Magnet)
+        .with_emit_pointer_move_events(true);
     assert_eq!(options.default_value_padding, 0.15);
     assert_eq!(options.default_bar_spacing, 10.0);
     assert_eq!(options.default_right_offset, 3.0);
@@ -820,6 +821,8 @@ fn chainable_override_and_option_builders_set_fields() {
     assert!(!options.shift_visible_range_on_new_bar);
     assert!(!options.enable_conflation);
     assert_eq!(options.crosshair_mode, CrosshairMode::Magnet);
+    assert!(options.emit_pointer_move_events);
+    assert!(!ChartOptions::default().emit_pointer_move_events);
 
     let line_ov = LineStyleOverrides::default()
         .with_color(Color::from_rgb_hex(0x112233))
@@ -874,6 +877,7 @@ fn chainable_override_and_option_builders_set_fields() {
         .with_time_formatter(Some(time_fmt))
         .with_value_formatter(Some(val_fmt))
         .with_font_family("JetBrains Mono")
+        .with_tabular_nums(false)
         .with_label_font_size(13.0)
         .with_value_min_move(0.001);
     let applied = ChartStyle::dark().try_with_overrides(&chart_ov).unwrap();
@@ -883,6 +887,16 @@ fn chainable_override_and_option_builders_set_fields() {
     assert!(!applied.show_value_axis);
     assert!(!applied.show_time_axis);
     assert_eq!(applied.font_family, "JetBrains Mono");
+    assert!(!applied.tabular_nums);
+    assert!(ChartStyle::dark().tabular_nums);
+    assert!(ChartStyle::light().tabular_nums);
+    assert_ne!(
+        ChartStyle::dark()
+            .try_with_overrides(&ChartStyleOverrides::default().with_tabular_nums(false))
+            .unwrap(),
+        ChartStyle::dark()
+    );
+    assert!(format!("{:?}", ChartStyle::dark()).contains("tabular_nums"));
     assert_eq!(applied.label_font_size, 13.0);
     assert_eq!(applied.value_min_move, 0.001);
     assert!(applied.time_formatter.is_some());
@@ -921,9 +935,22 @@ fn serde_round_trips_style_options_and_skips_formatters() {
     // Partial JSON fills defaults from ChartStyle::dark().
     let partial: ChartStyle = serde_json::from_str(r#"{"hollow_up_candles":true}"#).unwrap();
     assert!(partial.hollow_up_candles);
+    assert!(partial.tabular_nums);
     assert_eq!(partial.background, ChartStyle::dark().background);
 
-    let opts = ChartOptions::default().with_crosshair_mode(CrosshairMode::MagnetWeak);
+    let non_tab = ChartStyle::dark()
+        .try_with_overrides(&ChartStyleOverrides::default().with_tabular_nums(false))
+        .unwrap();
+    let non_tab_json = serde_json::to_string(&non_tab).unwrap();
+    assert!(
+        !serde_json::from_str::<ChartStyle>(&non_tab_json)
+            .unwrap()
+            .tabular_nums
+    );
+
+    let opts = ChartOptions::default()
+        .with_crosshair_mode(CrosshairMode::MagnetWeak)
+        .with_emit_pointer_move_events(true);
     let opts_json = serde_json::to_string(&opts).unwrap();
     assert_eq!(
         serde_json::from_str::<ChartOptions>(&opts_json).unwrap(),

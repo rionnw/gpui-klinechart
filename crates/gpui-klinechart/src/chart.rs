@@ -1326,6 +1326,12 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_range(pane, min, max))
     }
 
+    /// Relative height weight of `pane`, or `None` when absent.
+    #[must_use]
+    pub fn pane_weight(&self, pane: &PaneId) -> Option<f64> {
+        self.state.borrow().pane_weight_by_id(pane)
+    }
+
     /// Updates the relative height weight of `pane`.
     ///
     /// # Errors
@@ -2278,7 +2284,7 @@ impl KLineChart {
         }
 
         let new_hover = hit.as_ref().and_then(|(_, h)| h.cursor);
-        let (hover_changed, shift_changed, move_event) = {
+        let (hover_changed, shift_changed, emit_move_events, move_event, move_hit) = {
             let mut state = self.state.borrow_mut();
             if drag_snapshot.is_none() || is_inside {
                 state.pointer.was_inside_bounds = is_inside;
@@ -2290,23 +2296,30 @@ impl KLineChart {
             } else {
                 false
             };
-            let pe = if self.on_pointer_event.is_some() && (is_inside || !drag_snapshot.is_none()) {
-                Some(state.build_pointer_event(
+            let emit_move_events =
+                state.options.emit_pointer_move_events && is_inside && drag_snapshot.is_none();
+            let need_intercept =
+                self.on_pointer_event.is_some() && (is_inside || !drag_snapshot.is_none());
+            let (pe, move_hit) = if need_intercept {
+                let move_hit = emit_move_events.then(|| hit.clone()).flatten();
+                let pe = state.build_pointer_event(
                     PointerEventKind::Move,
                     event.pressed_button,
                     event.modifiers,
                     event.position,
                     hit,
-                ))
+                );
+                (Some(pe), move_hit)
             } else {
-                None
+                (None, hit)
             };
-            (hover_changed, shift_changed, pe)
+            (hover_changed, shift_changed, emit_move_events, pe, move_hit)
         };
 
         let mut force_notify = hover_changed || shift_changed;
-        if let Some(pe) = move_event {
-            match self.dispatch_pointer_intercept(&pe) {
+        let mut refitted_by_intercept = false;
+        if let Some(ref pe) = move_event {
+            match self.dispatch_pointer_intercept(pe) {
                 PointerAction::Consume => {
                     let _ = self.state.borrow_mut().refit_auto_panes();
                     self.notify_after_change(cx);
@@ -2315,12 +2328,13 @@ impl KLineChart {
                 PointerAction::PropagateAndRepaint => {
                     let _ = self.state.borrow_mut().refit_auto_panes();
                     force_notify = true;
+                    refitted_by_intercept = true;
                 }
                 PointerAction::Propagate => {}
             }
         }
 
-        let (changed, implicit_leave) = {
+        let (changed, implicit_leave, pointer_moved_event) = {
             let mut state = self.state.borrow_mut();
             let now = state.elapsed_ms();
             let mut changed = false;
@@ -2339,8 +2353,27 @@ impl KLineChart {
             if !implicit_leave {
                 changed |= state.pointer_move(local, now);
             }
-            (changed, implicit_leave)
+            let pointer_moved_event =
+                if !implicit_leave && emit_move_events && state.pointer.drag.is_none() {
+                    if !refitted_by_intercept && let Some(pe) = move_event {
+                        Some(pe)
+                    } else {
+                        Some(state.build_pointer_event(
+                            PointerEventKind::Move,
+                            event.pressed_button,
+                            event.modifiers,
+                            event.position,
+                            move_hit,
+                        ))
+                    }
+                } else {
+                    None
+                };
+            (changed, implicit_leave, pointer_moved_event)
         };
+        if let Some(pe) = pointer_moved_event {
+            cx.emit(ChartEvent::PointerMoved(pe));
+        }
         if implicit_leave {
             if self.on_pointer_event.is_some() {
                 let leave_event = self.state.borrow().build_pointer_event(

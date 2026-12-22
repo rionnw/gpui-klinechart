@@ -3215,25 +3215,31 @@ fn entity_text_shape_cache_two_generation_keeps_hot_entries(cx: &mut TestAppCont
         let mut cache = TextShapeCache::new();
         let color = hsla(0.0, 0.0, 1.0, 1.0);
         let weight = FontWeight::NORMAL;
-        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont");
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", true);
+        // Distinct tabular_nums flag creates a separate cache entry.
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", false);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", false));
         // Push 600 cold labels -> rotates "HOT" into `previous`.
         for i in 0..600 {
             let s = format!("cold-a-{i}");
-            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont");
+            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont", true);
         }
         assert!(cache.len() <= 1024);
-        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
         // Touching "HOT" promotes it back into `current`!
-        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont");
-        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", true);
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
+        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", false));
         // Push 350 more cold labels (current has 88 + 1 + 350 = 439 < 512) ->
         // "HOT" stays in `current` across 950 cold insertions within the 1024 cap.
         for i in 0..350 {
             let s = format!("cold-b-{i}");
-            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont");
+            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont", true);
         }
         assert!(cache.len() <= 1024);
-        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
     })
     .unwrap();
 }
@@ -5781,6 +5787,7 @@ fn entity_event_emitter_emits_all_events_without_legacy_callbacks_or_reentrancy_
                 ChartEvent::Clicked(_) => "clicked",
                 ChartEvent::DoubleClicked(_) => "double_clicked",
                 ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerMoved(_) => "pointer_moved",
                 ChartEvent::PointerLeft => "pointer_left",
             };
             seen_cb.borrow_mut().push(tag);
@@ -6124,6 +6131,7 @@ fn entity_pointer_leave_consume_external_double_click_and_subpane_pin(cx: &mut T
                 ChartEvent::Clicked(_) => "clicked",
                 ChartEvent::DoubleClicked(_) => "double_clicked",
                 ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerMoved(_) => "pointer_moved",
                 ChartEvent::PointerLeft => "pointer_left",
             };
             emitted_cb.borrow_mut().push(tag);
@@ -6473,5 +6481,586 @@ fn entity_hollow_candlestick_mode_leaves_chart_style_unchanged(cx: &mut TestAppC
             );
         });
         window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn entity_pointer_event_local_position_and_value_projections_match_chart_methods(
+    cx: &mut TestAppContext,
+) {
+    use crate::callbacks::{ChartHitRegion, ChartPointerEvent, PointerAction, PointerEventKind};
+    use crate::pane::ValueScaleId;
+
+    struct OffsetHost {
+        chart: Entity<KLineChart>,
+    }
+    impl Render for OffsetHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pl(px(120.0))
+                .pt(px(80.0))
+                .child(div().w(px(600.0)).h(px(400.0)).child(self.chart.clone()))
+        }
+    }
+
+    let bars = demo_bars();
+    let left_series = sma2_series(&bars);
+    let captured = Rc::new(RefCell::new(Vec::<ChartPointerEvent>::new()));
+    let captured_cb = captured.clone();
+
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.set_on_pointer_event(Some(Rc::new(move |ev: &ChartPointerEvent| {
+                captured_cb.borrow_mut().push(ev.clone());
+                PointerAction::Propagate
+            })));
+        });
+        chart
+    });
+
+    let w_chart = chart.clone();
+    let handle = cx.open_window(size(px(900.0), px(700.0)), move |_, _| OffsetHost {
+        chart: w_chart,
+    });
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let (m, right_wy, right_ly, left_wy, left_ly) = {
+            let c = chart.read(cx);
+            let m = c.layout_metrics().unwrap();
+            let right_wy = c.value_to_y(&PaneId::Main, 105.0).unwrap();
+            let right_ly = c.value_to_local_y(&PaneId::Main, 105.0).unwrap();
+            let left_wy = c
+                .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+                .unwrap();
+            let left_ly = c
+                .value_to_local_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+                .unwrap();
+            (m, right_wy, right_ly, left_wy, left_ly)
+        };
+        let ox = f32::from(m.container_bounds.origin.x);
+        let oy = f32::from(m.container_bounds.origin.y);
+        assert!((ox - 120.0).abs() < 1e-3);
+        assert!((oy - 80.0).abs() < 1e-3);
+
+        // Plot hit uses Right scale.
+        let plot_pt = point(
+            px(ox + f32::from(m.plot_bounds.origin.x) + 80.0),
+            px(oy + f32::from(m.plot_bounds.origin.y) + 80.0),
+        );
+        window.pointer_move(plot_pt, None, cx);
+
+        // Right ValueAxis hit also uses Right scale.
+        let right_axis = m.value_axis_bounds.unwrap();
+        let right_axis_pt = point(
+            px(ox + f32::from(right_axis.origin.x) + 12.0),
+            px(oy + f32::from(right_axis.origin.y) + 80.0),
+        );
+        window.pointer_move(right_axis_pt, None, cx);
+
+        // LeftValueAxis hit uses Left scale.
+        let left_axis = m.left_value_axis_bounds.unwrap();
+        let left_axis_pt = point(
+            px(ox + f32::from(left_axis.origin.x) + 12.0),
+            px(oy + f32::from(left_axis.origin.y) + 80.0),
+        );
+        window.pointer_move(left_axis_pt, None, cx);
+
+        // TimeAxis hit has no value projection.
+        let time_axis = m.time_axis_bounds.unwrap();
+        let time_axis_pt = point(
+            px(ox + f32::from(time_axis.origin.x) + 80.0),
+            px(oy + f32::from(time_axis.origin.y) + 8.0),
+        );
+        window.pointer_move(time_axis_pt, None, cx);
+
+        let events = captured.borrow();
+        let find_move = |region: ChartHitRegion| {
+            events
+                .iter()
+                .find(|ev| ev.kind == PointerEventKind::Move && ev.region == region)
+                .expect("expected pointer move event for region")
+        };
+
+        let plot_ev = find_move(ChartHitRegion::Plot);
+        let plot_lp = plot_ev.local_position.unwrap();
+        assert!((f32::from(plot_lp.x) - (f32::from(plot_pt.x) - ox)).abs() < 1e-3);
+        assert!((f32::from(plot_lp.y) - (f32::from(plot_pt.y) - oy)).abs() < 1e-3);
+        assert!((plot_ev.value_to_y(105.0).unwrap() - right_wy).abs() < 1e-6);
+        assert!((plot_ev.value_to_local_y(105.0).unwrap() - right_ly).abs() < 1e-6);
+        let dbg = format!("{plot_ev:?}");
+        assert!(dbg.contains("local_position"));
+        assert!(!dbg.contains("value_projection"));
+        assert!(!dbg.contains("container_origin_y"));
+
+        let right_ev = find_move(ChartHitRegion::ValueAxis);
+        assert!((right_ev.value_to_y(105.0).unwrap() - right_wy).abs() < 1e-6);
+        assert!((right_ev.value_to_local_y(105.0).unwrap() - right_ly).abs() < 1e-6);
+
+        let left_ev = find_move(ChartHitRegion::LeftValueAxis);
+        assert!((left_ev.value_to_y(105.0).unwrap() - left_wy).abs() < 1e-6);
+        assert!((left_ev.value_to_local_y(105.0).unwrap() - left_ly).abs() < 1e-6);
+
+        let time_ev = find_move(ChartHitRegion::TimeAxis);
+        assert!(time_ev.local_position.is_some());
+        assert_eq!(time_ev.value_to_y(105.0), None);
+        assert_eq!(time_ev.value_to_local_y(105.0), None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_pointer_moved_event_respects_option_intercept_drag_and_reentrancy(
+    cx: &mut TestAppContext,
+) {
+    use crate::callbacks::{ChartEvent, ChartPointerEvent, PointerAction, PointerEventKind};
+    use crate::options::ChartOptions;
+
+    let bars = demo_bars();
+    let moved_events = Rc::new(RefCell::new(Vec::<ChartPointerEvent>::new()));
+    let moved_cb = moved_events.clone();
+    let intercept_action = Rc::new(RefCell::new(PointerAction::Propagate));
+    let intercept_cb = intercept_action.clone();
+    let saw_bar_count = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let saw_bar_count_cb = saw_bar_count.clone();
+
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |this, _emitter, ev: &ChartEvent, _cx| {
+                if let ChartEvent::PointerMoved(pe) = ev {
+                    moved_cb.borrow_mut().push(pe.clone());
+                    // Reading chart entity inside subscriber must never panic with RefCell borrow error.
+                    saw_bar_count_cb.borrow_mut().push(this.bar_count());
+                }
+            })
+            .detach();
+            c.set_on_pointer_event(Some(Rc::new(move |_| *intercept_cb.borrow())));
+        });
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+
+    // Default emit_pointer_move_events == false -> silent.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(220.0), px(160.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert!(moved_events.borrow().is_empty());
+
+    // Enable emit_pointer_move_events -> emits populated ChartPointerEvent.
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_set_options(
+                ChartOptions::default().with_emit_pointer_move_events(true),
+                cx,
+            )
+            .unwrap();
+        });
+        window.pointer_move(point(px(240.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 1);
+    assert_eq!(saw_bar_count.borrow().as_slice(), &[bars.len()]);
+    {
+        let ev = &moved_events.borrow()[0];
+        assert_eq!(ev.kind, PointerEventKind::Move);
+        assert!(ev.local_position.is_some());
+        assert!(ev.logical_index.is_some());
+        assert!(ev.timestamp.is_some());
+        assert!(ev.value.is_some());
+        assert!(ev.value_to_y(100.0).is_some());
+        assert!(ev.value_to_local_y(100.0).is_some());
+    }
+
+    // PropagateAndRepaint still emits PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::PropagateAndRepaint;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(250.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Consume suppresses PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::Consume;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(260.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // ExternalCapture suppresses PointerMoved.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(point(px(260.0), px(170.0)), MouseButton::Left, cx);
+        window.pointer_move(point(px(280.0), px(170.0)), Some(MouseButton::Left), cx);
+        window.pointer_up(point(px(280.0), px(170.0)), MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Built-in pan drag suppresses PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::Propagate;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(point(px(280.0), px(170.0)), MouseButton::Left, cx);
+        window.pointer_move(point(px(320.0), px(170.0)), Some(MouseButton::Left), cx);
+        window.pointer_up(point(px(320.0), px(170.0)), MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Outside move suppresses PointerMoved.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(900.0), px(900.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+}
+
+#[gpui_kit::test]
+fn entity_above_crosshair_layer_paint_order_hit_priority_and_context_getters(
+    cx: &mut TestAppContext,
+) {
+    use crate::options::{CrosshairMode, PinnedCrosshair};
+    use crate::primitive::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+
+    #[derive(Clone, Default, PartialEq)]
+    struct CtxSnap {
+        crosshair_pane: Option<PaneId>,
+        crosshair_y: Option<f64>,
+        crosshair_value: Option<f64>,
+        pinned: bool,
+        cursor: Option<Point<Pixels>>,
+    }
+
+    impl CtxSnap {
+        fn capture(ctx: &PrimitivePaintContext<'_>) -> Self {
+            Self {
+                crosshair_pane: ctx.crosshair_pane().cloned(),
+                crosshair_y: ctx.crosshair_y(),
+                crosshair_value: ctx.crosshair_value(),
+                pinned: ctx.is_crosshair_pinned(),
+                cursor: ctx.cursor_position(),
+            }
+        }
+    }
+
+    struct ProbePrim {
+        tag: &'static str,
+        scope: PrimitiveScope,
+        layer: PrimitiveLayer,
+        accept_plot: bool,
+        accept_axis: bool,
+        accept_time: bool,
+        order: Rc<RefCell<Vec<&'static str>>>,
+        paint_snap: Rc<RefCell<CtxSnap>>,
+        hit_snap: Rc<RefCell<CtxSnap>>,
+    }
+
+    impl Primitive for ProbePrim {
+        fn scope(&self) -> PrimitiveScope {
+            self.scope.clone()
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            self.layer
+        }
+        fn paint_plot(
+            &self,
+            ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            self.order.borrow_mut().push(self.tag);
+            *self.paint_snap.borrow_mut() = CtxSnap::capture(ctx);
+        }
+        fn paint_time_axis(
+            &self,
+            _ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            if self.accept_time {
+                self.order.borrow_mut().push("taxis");
+            }
+        }
+        fn hit_test(
+            &self,
+            _point: Point<Pixels>,
+            pass: PrimitiveHitPass,
+            ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            *self.hit_snap.borrow_mut() = CtxSnap::capture(ctx);
+            match pass {
+                PrimitiveHitPass::Plot if self.accept_plot => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                PrimitiveHitPass::ValueAxis if self.accept_axis => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                PrimitiveHitPass::TimeAxis if self.accept_time => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let bars = demo_bars();
+    let sub_id = PaneId::named("sub");
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let main_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let main_hit = Rc::new(RefCell::new(CtxSnap::default()));
+    let sub_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let sub_hit = Rc::new(RefCell::new(CtxSnap::default()));
+    let full_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let full_hit = Rc::new(RefCell::new(CtxSnap::default()));
+
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        let mut p_full_above_xhair = None;
+        let mut p_main_above_xhair = None;
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_add_series(volume_series(&bars), sub_id.clone(), theme_hist(), cx)
+                .unwrap();
+            // AboveSeries primitive that accepts Plot, ValueAxis, and TimeAxis.
+            c.try_add_primitive(
+                Box::new(ProbePrim {
+                    tag: "main-above-series",
+                    scope: PrimitiveScope::Pane(PaneId::Main),
+                    layer: PrimitiveLayer::AboveSeries,
+                    accept_plot: true,
+                    accept_axis: true,
+                    accept_time: true,
+                    order: order.clone(),
+                    paint_snap: Rc::new(RefCell::new(CtxSnap::default())),
+                    hit_snap: Rc::new(RefCell::new(CtxSnap::default())),
+                }),
+                cx,
+            )
+            .unwrap();
+            p_main_above_xhair = Some(
+                c.try_add_primitive(
+                    Box::new(ProbePrim {
+                        tag: "main-above-xhair",
+                        scope: PrimitiveScope::Pane(PaneId::Main),
+                        layer: PrimitiveLayer::AboveCrosshair,
+                        accept_plot: true,
+                        accept_axis: false,
+                        accept_time: false,
+                        order: order.clone(),
+                        paint_snap: main_paint.clone(),
+                        hit_snap: main_hit.clone(),
+                    }),
+                    cx,
+                )
+                .unwrap(),
+            );
+            c.try_add_primitive(
+                Box::new(ProbePrim {
+                    tag: "sub-above-xhair",
+                    scope: PrimitiveScope::Pane(sub_id.clone()),
+                    layer: PrimitiveLayer::AboveCrosshair,
+                    accept_plot: true,
+                    accept_axis: false,
+                    accept_time: false,
+                    order: order.clone(),
+                    paint_snap: sub_paint.clone(),
+                    hit_snap: sub_hit.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+            p_full_above_xhair = Some(
+                c.try_add_primitive(
+                    Box::new(ProbePrim {
+                        tag: "full-above-xhair",
+                        scope: PrimitiveScope::FullStack,
+                        layer: PrimitiveLayer::AboveCrosshair,
+                        accept_plot: true,
+                        accept_axis: false,
+                        accept_time: false,
+                        order: order.clone(),
+                        paint_snap: full_paint.clone(),
+                        hit_snap: full_hit.clone(),
+                    }),
+                    cx,
+                )
+                .unwrap(),
+            );
+        });
+        window.render_frame(cx);
+        order.borrow_mut().clear();
+        window.render_frame(cx);
+
+        // 1. Paint order: AboveSeries -> TimeAxis -> Stage 12 AboveCrosshair (Pane -> FullStack).
+        assert_eq!(
+            *order.borrow(),
+            vec![
+                "main-above-series",
+                "taxis",
+                "main-above-xhair",
+                "sub-above-xhair",
+                "full-above-xhair",
+            ]
+        );
+
+        let m = chart.read(cx).layout_metrics().unwrap();
+        let main_rect = m.pane_rect(&PaneId::Main).unwrap();
+        let sub_rect = m.pane_rect(&sub_id).unwrap();
+        let right_axis = m.value_axis_bounds.unwrap();
+        let main_pt = point(
+            px(f32::from(main_rect.origin.x) + 100.0),
+            px(f32::from(main_rect.origin.y) + 60.0),
+        );
+        let sub_pt = point(
+            px(f32::from(sub_rect.origin.x) + 100.0),
+            px(f32::from(sub_rect.origin.y) + 30.0),
+        );
+        let axis_pt = point(
+            px(f32::from(right_axis.origin.x) + 10.0),
+            px(f32::from(main_rect.origin.y) + 60.0),
+        );
+
+        // 2. Topmost hit-test priority: FullStack AboveCrosshair beats Main AboveCrosshair,
+        //    AboveSeries, and ValueAxis; hiding FullStack lets pane AboveCrosshair win on axis!
+        {
+            let state = chart.read(cx).state.borrow();
+            let (id, hit) = state.hit_test_primitives(main_pt).unwrap();
+            assert_eq!(Some(id), p_full_above_xhair);
+            assert_eq!(hit.part_id.as_ref(), "full-above-xhair");
+            let (id_axis, hit_axis) = state.hit_test_primitives(axis_pt).unwrap();
+            assert_eq!(Some(id_axis), p_full_above_xhair);
+            assert_eq!(hit_axis.part_id.as_ref(), "full-above-xhair");
+        }
+        chart.update(cx, |c, cx| {
+            c.try_set_primitive_visible(p_full_above_xhair.unwrap(), false, cx)
+                .unwrap();
+        });
+        {
+            let state = chart.read(cx).state.borrow();
+            let (id_axis, hit_axis) = state.hit_test_primitives(axis_pt).unwrap();
+            assert_eq!(Some(id_axis), p_main_above_xhair);
+            assert_eq!(hit_axis.part_id.as_ref(), "main-above-xhair");
+        }
+        chart.update(cx, |c, cx| {
+            c.try_set_primitive_visible(p_full_above_xhair.unwrap(), true, cx)
+                .unwrap();
+        });
+
+        // 3. Live hover on Main pane: zero-lag match between hit_test and paint_plot,
+        //    and subpane stays isolated.
+        window.pointer_move(main_pt, None, cx);
+        window.render_frame(cx);
+        let expected_main_val = chart
+            .read(cx)
+            .y_to_value(&PaneId::Main, f32::from(main_pt.y) as f64)
+            .unwrap();
+        {
+            let mp = main_paint.borrow();
+            let sp = sub_paint.borrow();
+            let fp = full_paint.borrow();
+            let fh = full_hit.borrow();
+            assert_eq!(mp.crosshair_pane, Some(PaneId::Main));
+            assert!((mp.crosshair_y.unwrap() - f32::from(main_pt.y) as f64).abs() < 1e-4);
+            assert!((mp.crosshair_value.unwrap() - expected_main_val).abs() < 1e-6);
+            assert!(!mp.pinned);
+            assert_eq!(mp.cursor, Some(main_pt));
+            // Subpane sees owning pane but None for Y/value.
+            assert_eq!(sp.crosshair_pane, Some(PaneId::Main));
+            assert_eq!(sp.crosshair_y, None);
+            assert_eq!(sp.crosshair_value, None);
+            // FullStack sees active pane and matches hit_test with zero lag.
+            assert_eq!(fp.crosshair_pane, Some(PaneId::Main));
+            assert_eq!(fh.crosshair_pane, fp.crosshair_pane);
+            assert!((fh.crosshair_y.unwrap() - fp.crosshair_y.unwrap()).abs() < 1e-6);
+            assert_eq!(fh.cursor, Some(main_pt));
+        }
+
+        // 4. Live hover on subpane: subpane owns horizontal crosshair, Main is isolated.
+        window.pointer_move(sub_pt, None, cx);
+        window.render_frame(cx);
+        assert_eq!(main_paint.borrow().crosshair_pane, Some(sub_id.clone()));
+        assert_eq!(main_paint.borrow().crosshair_y, None);
+        assert_eq!(main_paint.borrow().crosshair_value, None);
+        assert_eq!(sub_paint.borrow().crosshair_pane, Some(sub_id.clone()));
+        assert!(
+            (sub_paint.borrow().crosshair_y.unwrap() - f32::from(sub_pt.y) as f64).abs() < 1e-4
+        );
+
+        // 5. Pinned crosshair overrides live hover and sets is_crosshair_pinned().
+        let pin_y = chart.read(cx).value_to_y(&PaneId::Main, 102.5).unwrap();
+        chart.update(cx, |c, cx| {
+            c.try_set_pinned_crosshair(
+                Some(PinnedCrosshair::new(
+                    PaneId::Main,
+                    Some(bars[20].timestamp),
+                    102.5,
+                )),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        assert!(main_paint.borrow().pinned);
+        assert_eq!(main_paint.borrow().crosshair_pane, Some(PaneId::Main));
+        assert!((main_paint.borrow().crosshair_y.unwrap() - pin_y).abs() < 1e-6);
+        assert_eq!(main_paint.borrow().crosshair_value, Some(102.5));
+        assert!(sub_paint.borrow().pinned);
+        assert_eq!(sub_paint.borrow().crosshair_y, None);
+        {
+            let state = chart.read(cx).state.borrow();
+            let _ = state.hit_test_primitives(sub_pt);
+        }
+        assert!(full_hit.borrow().pinned);
+        assert_eq!(full_hit.borrow().crosshair_value, Some(102.5));
+
+        // 6. Hidden crosshair clears crosshair getters while preserving cursor_position.
+        chart.update(cx, |c, cx| {
+            c.set_crosshair_mode(CrosshairMode::Hidden, cx);
+        });
+        window.render_frame(cx);
+        let mp = main_paint.borrow();
+        assert_eq!(mp.crosshair_pane, None);
+        assert_eq!(mp.crosshair_y, None);
+        assert_eq!(mp.crosshair_value, None);
+        assert!(!mp.pinned);
+        assert_eq!(mp.cursor, Some(sub_pt));
+    });
+}
+
+#[gpui_kit::test]
+fn entity_pane_weight_reports_main_subpane_updates_and_missing(cx: &mut TestAppContext) {
+    let harness = open_chart(cx);
+    let sub_id = PaneId::named("rsi");
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            assert_eq!(c.pane_weight(&PaneId::Main), Some(1.0));
+            assert_eq!(c.pane_weight(&sub_id), None);
+            c.try_ensure_pane(sub_id.clone(), 0.35, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), Some(0.35));
+            c.try_set_pane_weight(&sub_id, 0.6, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), Some(0.6));
+            c.try_remove_pane(&sub_id, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), None);
+            assert_eq!(c.pane_weight(&PaneId::Main), Some(1.0));
+        });
     });
 }

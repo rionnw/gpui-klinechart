@@ -187,36 +187,39 @@ impl ChartRuntime {
             })
             .unwrap_or((None, None));
 
-        let mut value = pane_index.and_then(|idx| {
-            let bounds = self.bounds?;
-            let rect = self.pane_rect(idx)?;
-            let axis = self.panes.get(idx)?;
-            let origin_y = f32::from(bounds.origin.y) as f64;
-            let wy = f32::from(window_position.y) as f64;
-            let (scale, non_negative) = if region == ChartHitRegion::LeftValueAxis {
-                let sec = axis.secondary_scale(&ValueScaleId::Left)?;
-                (&sec.scale, sec.all_non_negative)
-            } else {
-                let non_neg = axis.is_non_negative(
-                    &self.model,
-                    self.main_series_style,
-                    self.main_series_visible,
+        let (value_projection, mut value) = pane_index
+            .and_then(|idx| {
+                let bounds = self.bounds?;
+                let rect = self.pane_rect(idx)?;
+                let axis = self.panes.get(idx)?;
+                let origin_y = f32::from(bounds.origin.y) as f64;
+                let wy = f32::from(window_position.y) as f64;
+                let (scale, non_negative) = if region == ChartHitRegion::LeftValueAxis {
+                    let sec = axis.secondary_scale(&ValueScaleId::Left)?;
+                    (&sec.scale, sec.all_non_negative)
+                } else {
+                    let non_neg = axis.is_non_negative(
+                        &self.model,
+                        self.main_series_style,
+                        self.main_series_visible,
+                    );
+                    (&axis.scale, non_neg)
+                };
+                let (proj_h, _) = pane_effective_height(
+                    rect.height,
+                    non_negative,
+                    scale.is_inverted(),
+                    scale.mode(),
+                    scale.min(),
+                    self.style.label_font_size,
                 );
-                (&axis.scale, non_neg)
-            };
-            let (proj_h, _) = pane_effective_height(
-                rect.height,
-                non_negative,
-                scale.is_inverted(),
-                scale.mode(),
-                scale.min(),
-                self.style.label_font_size,
-            );
-            let v = scale
-                .projection(origin_y + rect.top, proj_h)?
-                .y_to_value(wy)?;
-            Some(if non_negative { v.max(0.0) } else { v })
-        });
+                let proj = scale.projection(origin_y + rect.top, proj_h)?;
+                let v = proj
+                    .y_to_value(wy)
+                    .map(|raw| if non_negative { raw.max(0.0) } else { raw });
+                Some((Some(proj), v))
+            })
+            .unwrap_or((None, None));
 
         let effective_mode = self.effective_crosshair_mode();
         if region == ChartHitRegion::Plot
@@ -230,6 +233,9 @@ impl ChartRuntime {
             value = resolved.value;
         }
 
+        let local_position = local.map(|(lx, ly)| point(px(lx as f32), px(ly as f32)));
+        let container_origin_y = self.bounds.map(|b| f32::from(b.origin.y) as f64);
+
         ChartPointerEvent {
             kind,
             button,
@@ -237,10 +243,13 @@ impl ChartRuntime {
             region,
             pane,
             window_position,
+            local_position,
             logical_index,
             timestamp,
             value,
             hit,
+            value_projection,
+            container_origin_y,
         }
     }
 

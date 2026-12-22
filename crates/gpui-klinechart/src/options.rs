@@ -180,6 +180,10 @@ pub struct ChartOptions {
     /// Multiplicative zoom factor applied on `+`/`=` (and its reciprocal on
     /// `-`, default `1.2`, finite and strictly greater than `1.0`).
     pub keyboard_zoom_factor: f64,
+    /// When `true`, emits [`crate::ChartEvent::PointerMoved`] on unconsumed
+    /// pointer moves inside the chart bounds while no built-in drag or external
+    /// capture is active (default `false`).
+    pub emit_pointer_move_events: bool,
 }
 
 impl Default for ChartOptions {
@@ -205,6 +209,7 @@ impl Default for ChartOptions {
             enable_keyboard_navigation: true,
             keyboard_pan_bars: 5.0,
             keyboard_zoom_factor: 1.2,
+            emit_pointer_move_events: false,
         }
     }
 }
@@ -312,6 +317,13 @@ impl ChartOptions {
     #[must_use]
     pub const fn with_keyboard_zoom_factor(mut self, factor: f64) -> Self {
         self.keyboard_zoom_factor = factor;
+        self
+    }
+
+    /// Sets [`Self::emit_pointer_move_events`] and returns `self`.
+    #[must_use]
+    pub const fn with_emit_pointer_move_events(mut self, enabled: bool) -> Self {
+        self.emit_pointer_move_events = enabled;
         self
     }
 

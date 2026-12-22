@@ -15,7 +15,7 @@ use crate::primitive::{
 use crate::style::value_tick_metrics;
 
 use super::ChartRuntime;
-use super::crosshair::resolve_external_crosshair;
+use super::crosshair::{resolve_external_crosshair, resolve_pinned_crosshair};
 
 pub(crate) struct PrimitiveEntry {
     pub(crate) id: PrimitiveId,
@@ -224,39 +224,64 @@ impl ChartRuntime {
         let series_slice = self.external_series.as_slice();
         let series_list: &dyn crate::primitive::SeriesList = &series_slice;
         let crosshair_mode = self.effective_crosshair_mode();
-        let crosshair_index = if crosshair_mode == CrosshairMode::Hidden {
+        let local_at_pos = self
+            .local_from_window(window_pos)
+            .filter(|&pt| self.point_in_bounds(pt));
+        let cursor_position = local_at_pos.map(|_| window_pos);
+        let mut crosshair_pinned = false;
+        let resolved_crosshair = if crosshair_mode == CrosshairMode::Hidden {
             None
-        } else if let Some((lx, ly)) = self.pointer.cursor_local
-            && {
-                let cx = x0 + lx;
-                let cy = y0 + ly;
-                cx.is_finite()
-                    && cy.is_finite()
-                    && cx >= plot_x
-                    && pane_index_at_y(stack_top, stack_height, &self.panes, cy).is_some()
-            }
-        {
-            let cx = x0 + lx;
-            if cx <= plot_right {
-                time_projection
-                    .as_ref()
-                    .and_then(|proj| proj.x_to_nearest_index(cx))
-            } else {
-                None
-            }
-        } else if let Some(ts) = self.external_crosshair_timestamp {
-            resolve_external_crosshair(
-                ts,
-                crosshair_mode,
-                plot_x,
-                plot_w,
-                &self.model,
-                time_projection.as_ref(),
-            )
-            .and_then(|c| c.nearest_index)
         } else {
-            None
+            self.pinned_crosshair
+                .as_ref()
+                .and_then(|pinned| {
+                    let resolved = resolve_pinned_crosshair(
+                        pinned,
+                        crosshair_mode,
+                        plot_x,
+                        plot_w,
+                        &self.model,
+                        time_projection.as_ref(),
+                        &self.panes,
+                        rects,
+                        self.main_series_style,
+                        self.main_series_visible,
+                        self.style.label_font_size,
+                        |_| None,
+                    );
+                    if resolved.is_some() {
+                        crosshair_pinned = true;
+                    }
+                    resolved
+                })
+                .or_else(|| {
+                    local_at_pos.and_then(|local| {
+                        self.resolve_crosshair_with_rects(
+                            local,
+                            crosshair_mode,
+                            rects,
+                            time_projection.as_ref(),
+                        )
+                    })
+                })
+                .or_else(|| {
+                    let ts = self.external_crosshair_timestamp?;
+                    resolve_external_crosshair(
+                        ts,
+                        crosshair_mode,
+                        plot_x,
+                        plot_w,
+                        &self.model,
+                        time_projection.as_ref(),
+                    )
+                })
         };
+        let crosshair_index = resolved_crosshair.and_then(|c| c.nearest_index);
+        let horiz_crosshair = resolved_crosshair.filter(|c| c.show_horizontal);
+        let crosshair_pane =
+            horiz_crosshair.and_then(|c| self.panes.get(c.pane_index).map(|axis| &axis.id));
+        let full_crosshair_y = horiz_crosshair.map(|c| c.y);
+        let full_crosshair_value = horiz_crosshair.and_then(|c| c.value);
 
         let pane_proj_and_step = |slot: usize| {
             let rect = *rects.get(slot)?;
@@ -330,6 +355,11 @@ impl ChartRuntime {
                 main_series_style: self.main_series_style,
                 main_series_visible: self.main_series_visible,
                 crosshair_index,
+                crosshair_pane,
+                crosshair_y: full_crosshair_y,
+                crosshair_value: full_crosshair_value,
+                crosshair_pinned,
+                cursor_position,
                 series: series_list,
                 resolved_axis_tag_ys: &[],
             });
@@ -360,6 +390,7 @@ impl ChartRuntime {
                 return None;
             }
             let (axis, rect, proj, step) = pane_proj_and_step(pane_slot)?;
+            let pane_crosshair = horiz_crosshair.filter(|c| c.pane_index == pane_slot);
             let p_axis = Bounds::new(
                 point(px(plot_right as f32), px(rect.top as f32)),
                 size(px(axis_w as f32), px(rect.height as f32)),
@@ -397,6 +428,11 @@ impl ChartRuntime {
                 main_series_style: self.main_series_style,
                 main_series_visible: self.main_series_visible,
                 crosshair_index,
+                crosshair_pane,
+                crosshair_y: pane_crosshair.map(|c| c.y),
+                crosshair_value: pane_crosshair.and_then(|c| c.value),
+                crosshair_pinned,
+                cursor_position,
                 series: series_list,
                 resolved_axis_tag_ys: &[],
             });
@@ -474,6 +510,29 @@ impl ChartRuntime {
             None
         };
 
+        let wx = f32::from(window_pos.x) as f64;
+        let wy = f32::from(window_pos.y) as f64;
+        let above_crosshair_pane = pane_index_at_y(stack_top, stack_height, &self.panes, wy);
+
+        // Stage 12 reverse: AboveCrosshair Plot hit-testing is topmost (FullStack -> pane),
+        // checked before TimeAxis/ValueAxis/LeftValueAxis so controls near or straddling axis
+        // borders remain clickable.
+        if let Some(hit) =
+            hit_fullstack(PrimitiveHitPass::Plot, Some(PrimitiveLayer::AboveCrosshair)).or_else(
+                || {
+                    above_crosshair_pane.and_then(|pane_slot| {
+                        hit_pane(
+                            pane_slot,
+                            PrimitiveHitPass::Plot,
+                            Some(PrimitiveLayer::AboveCrosshair),
+                        )
+                    })
+                },
+            )
+        {
+            return Some(hit);
+        }
+
         // Stage 10 reverse: TimeAxis hit-testing (Pane slot N..0 → FullStack N..0).
         if time_h > 0.0 && bounds_contains(time_axis_bounds, window_pos) {
             for pane_slot in (0..rects.len()).rev() {
@@ -484,12 +543,9 @@ impl ChartRuntime {
             return hit_fullstack(PrimitiveHitPass::TimeAxis, None);
         }
 
-        let wx = f32::from(window_pos.x) as f64;
-        let wy = f32::from(window_pos.y) as f64;
-
         // Stage 7 reverse: ValueAxis hit-testing using half-open [top, bottom) pane split.
         if axis_w > 0.0 && wx >= plot_right && wx <= plot_right + axis_w {
-            let pane_slot = pane_index_at_y(stack_top, stack_height, &self.panes, wy)?;
+            let pane_slot = above_crosshair_pane?;
             return hit_pane(pane_slot, PrimitiveHitPass::ValueAxis, None);
         }
 
@@ -497,7 +553,7 @@ impl ChartRuntime {
         if wx < plot_x || wx > plot_right {
             return None;
         }
-        let target_pane = pane_index_at_y(stack_top, stack_height, &self.panes, wy)?;
+        let target_pane = above_crosshair_pane?;
 
         hit_fullstack(PrimitiveHitPass::Plot, Some(PrimitiveLayer::AboveSeries))
             .or_else(|| {

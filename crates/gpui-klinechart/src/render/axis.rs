@@ -19,6 +19,7 @@ use super::context::{RenderContext, to_hsla};
 use super::draw::{paint_styled_line, paint_text, paint_text_aligned};
 use super::frame::ChartFrame;
 
+#[allow(clippy::too_many_arguments)]
 fn measure_label_width(
     window: &mut Window,
     text: &str,
@@ -26,15 +27,28 @@ fn measure_label_width(
     color: Hsla,
     weight: FontWeight,
     font_family: &str,
+    tabular_nums: bool,
     text_cache: Option<&RefCell<TextShapeCache>>,
 ) -> f64 {
     let shaped = match text_cache {
-        Some(cache) => {
-            cache
-                .borrow_mut()
-                .shape(window, text, font_size, color, weight, font_family)
-        }
-        None => shape_line_uncached(window, text, font_size, color, weight, font_family),
+        Some(cache) => cache.borrow_mut().shape(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        ),
+        None => shape_line_uncached(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        ),
     };
     f32::from(shaped.width) as f64
 }
@@ -115,6 +129,7 @@ fn measure_optimal_value_axis_width(
                 text_color,
                 FontWeight::NORMAL,
                 &style.font_family,
+                style.tabular_nums,
                 text_cache,
             ));
         }
@@ -140,6 +155,7 @@ fn measure_optimal_value_axis_width(
                 text_color,
                 FontWeight::BOLD,
                 &style.font_family,
+                style.tabular_nums,
                 text_cache,
             ));
             if let Some(sub) = last_price_subtitle {
@@ -151,6 +167,7 @@ fn measure_optimal_value_axis_width(
                     text_color,
                     FontWeight::MEDIUM,
                     &style.font_family,
+                    style.tabular_nums,
                     text_cache,
                 ));
             }
@@ -268,6 +285,7 @@ fn measure_optimal_left_value_axis_width(
                 text_color,
                 FontWeight::NORMAL,
                 &style.font_family,
+                style.tabular_nums,
                 text_cache,
             ));
         }

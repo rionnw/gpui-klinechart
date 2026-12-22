@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use gpui_kit::{Bounds, FontWeight, Hsla, Pixels, ShapedLine, Window};
+use gpui_kit::{Bounds, FontWeight, Hsla, Pixels, Point, ShapedLine, Window};
 use gpui_klinechart_core::{
     ChartModel, TimeProjection, ValueConstraint, ValueProjection, ValueScaleMode,
 };
@@ -9,6 +9,7 @@ use crate::layout::PaneRect;
 use crate::pane::{PaneAxis, PaneId, ValueScaleId};
 pub use crate::primitive::SeriesFrame;
 use crate::primitive::{Primitive, PrimitiveScope, RenderPalette, SeriesList};
+use crate::runtime::crosshair::ResolvedCrosshair;
 use crate::runtime::overlay::PrimitiveEntry;
 use crate::runtime::series::ExternalSeriesEntry;
 use crate::style::{BarColorOverride, ChartStyle, Color, MainSeriesStyle, SeriesStyle};
@@ -310,6 +311,9 @@ pub(super) struct RenderContext<'a> {
     pub(super) primitives: PrimitiveSource<'a>,
     pub(super) primitive_series: &'a dyn SeriesList,
     pub(super) crosshair_index: Option<usize>,
+    pub(super) resolved_crosshair: Option<ResolvedCrosshair>,
+    pub(super) crosshair_pinned: bool,
+    pub(super) cursor_position: Option<Point<Pixels>>,
     pub(super) enable_conflation: bool,
 }
 
@@ -337,12 +341,27 @@ impl RenderContext<'_> {
         weight: FontWeight,
         font_family: &str,
     ) -> ShapedLine {
+        let tabular_nums = self.style.tabular_nums;
         if let Some(cache) = self.text_cache {
-            cache
-                .borrow_mut()
-                .shape(window, text, font_size, color, weight, font_family)
+            cache.borrow_mut().shape(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         } else {
-            shape_line_uncached(window, text, font_size, color, weight, font_family)
+            shape_line_uncached(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         }
     }
 }

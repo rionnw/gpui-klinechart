@@ -358,10 +358,11 @@ fn paint_core(
         axis_w,
     };
 
+    let mut crosshair_pinned = false;
     let resolved_crosshair = frame
         .pinned_crosshair
         .and_then(|pinned| {
-            resolve_pinned_crosshair(
+            let resolved = resolve_pinned_crosshair(
                 pinned,
                 frame.crosshair_mode,
                 plot_x,
@@ -378,7 +379,11 @@ fn paint_core(
                         .get(slot)
                         .and_then(|pane| pane.projection.map(|proj| (proj, pane.non_negative)))
                 },
-            )
+            );
+            if resolved.is_some() {
+                crosshair_pinned = true;
+            }
+            resolved
         })
         .or_else(|| {
             frame.cursor_local.and_then(|(local_x, local_y)| {
@@ -430,6 +435,10 @@ fn paint_core(
             )
         });
     let crosshair_index = resolved_crosshair.and_then(|c| c.nearest_index);
+    let cursor_position = frame.cursor_local.and_then(|(lx, ly)| {
+        (lx >= 0.0 && lx <= width && ly >= 0.0 && ly <= height)
+            .then(|| point(px((x0 + lx) as f32), px((y0 + ly) as f32)))
+    });
 
     let primitive_series: &dyn SeriesList = match &series_source {
         SeriesSource::Frame(frames) => frames,
@@ -473,6 +482,9 @@ fn paint_core(
         primitives: primitive_source,
         primitive_series,
         crosshair_index,
+        resolved_crosshair,
+        crosshair_pinned,
+        cursor_position,
         enable_conflation: frame.enable_conflation,
     };
 
@@ -484,7 +496,13 @@ fn paint_core(
         visible.clone(),
         &ctx,
     );
-    overlay::paint_behind_grid_panes(window, cx, visible.clone(), &ctx);
+    overlay::paint_pane_layer(
+        window,
+        cx,
+        PrimitiveLayer::BehindGrid,
+        visible.clone(),
+        &ctx,
+    );
 
     // Stage 3: Grid lines and Y-axis ticks.
     if ctx.style.show_vertical_grid {
@@ -538,10 +556,19 @@ fn paint_core(
     if ctx.style.show_time_axis && time_h > 0.0 {
         time_axis::paint_time_axis(window, cx, time_ticks, time_tick_max_label_width, &ctx);
         // Stage 10: Time-axis primitive overlays.
-        overlay::paint_time_axis_primitives(window, cx, visible, &ctx);
+        overlay::paint_time_axis_primitives(window, cx, visible.clone(), &ctx);
     }
     // Stage 11: Local crosshair (or external synchronized vertical crosshair).
     crosshair::paint_crosshair(window, cx, resolved_crosshair, &ctx);
+    // Stage 12: AboveCrosshair overlays (pane-scoped clipped to pane bounds, then FullStack).
+    overlay::paint_pane_layer(
+        window,
+        cx,
+        PrimitiveLayer::AboveCrosshair,
+        visible.clone(),
+        &ctx,
+    );
+    overlay::paint_fullstack_layer(window, cx, PrimitiveLayer::AboveCrosshair, visible, &ctx);
 }
 
 fn paint_background(window: &mut Window, bounds: Bounds<Pixels>, palette: RenderPalette) {
