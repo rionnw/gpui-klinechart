@@ -6,9 +6,44 @@
 
 use std::ops::Range;
 
+use gpui_kit::{Bounds, Pixels};
 use gpui_klinechart_core::{ChartModel, ValueScaleMode};
 
-use crate::pane::PaneAxis;
+use crate::pane::{PaneAxis, PaneId};
+
+/// Post-layout chart geometry snapshot.
+///
+/// `container_bounds` is in GPUI **window coordinates**; all sub-region
+/// rectangles (`plot_bounds`, `value_axis_bounds`, `left_value_axis_bounds`,
+/// `time_axis_bounds`, `pane_rects`) are in **chart-local coordinates**
+/// relative to `container_bounds.origin`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChartLayoutMetrics {
+    /// Root chart container bounds in GPUI window coordinates.
+    pub container_bounds: Bounds<Pixels>,
+    /// Combined plot area across all panes in chart-local coordinates.
+    pub plot_bounds: Bounds<Pixels>,
+    /// Right value-axis strip in chart-local coordinates (`None` when hidden).
+    pub value_axis_bounds: Option<Bounds<Pixels>>,
+    /// Left value-axis strip in chart-local coordinates (`None` when hidden or unused).
+    pub left_value_axis_bounds: Option<Bounds<Pixels>>,
+    /// Bottom time-axis strip in chart-local coordinates (`None` when hidden).
+    pub time_axis_bounds: Option<Bounds<Pixels>>,
+    /// Per-pane plot rectangles in visual top-to-bottom order in chart-local coordinates.
+    pub pane_rects: Vec<(PaneId, Bounds<Pixels>)>,
+}
+
+impl ChartLayoutMetrics {
+    /// Returns the chart-local plot rectangle for `pane`, if present.
+    #[must_use]
+    pub fn pane_rect(&self, pane: &PaneId) -> Option<Bounds<Pixels>> {
+        self.pane_rects
+            .iter()
+            .find(|(id, _)| id == pane)
+            .map(|(_, bounds)| *bounds)
+    }
+}
 
 /// Largest power-of-two bucket step used for extremely dense data.
 const MAX_CONFLATION_STEP: usize = 1 << 30;

@@ -3,8 +3,8 @@
 
 use std::ops::Range;
 
-use gpui_kit::{Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point};
-use gpui_klinechart_core::{TimeScale, TimeScaleError};
+use gpui_kit::{Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, point, px};
+use gpui_klinechart_core::{TimeScale, TimeScaleError, ValueProjection};
 
 use super::ChartRuntime;
 use crate::callbacks::{ChartHitRegion, ChartPointerEvent, PointerEventKind};
@@ -554,30 +554,120 @@ impl ChartRuntime {
         }
     }
 
+    pub(crate) fn window_to_local(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        let (x, y) = self.local_from_window(position)?;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+
+    pub(crate) fn local_to_window(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        let bounds = self.bounds?;
+        Some(point(
+            bounds.origin.x + position.x,
+            bounds.origin.y + position.y,
+        ))
+    }
+
+    pub(crate) fn time_to_local_x(&self, timestamp: i64) -> Option<f64> {
+        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
+        let proj = self.model.time_projection(local_plot_x, plot_w)?;
+        crate::primitive::timestamp_to_screen_x(&self.model, &proj, timestamp)
+    }
+
+    pub(crate) fn logical_to_local_x(&self, logical_index: f64) -> Option<f64> {
+        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
+        self.model
+            .time_projection(local_plot_x, plot_w)?
+            .logical_to_x(logical_index)
+    }
+
+    pub(crate) fn local_x_to_logical(&self, local_x: f64) -> Option<f64> {
+        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
+        self.model
+            .time_projection(local_plot_x, plot_w)?
+            .x_to_logical(local_x)
+    }
+
+    pub(crate) fn local_x_to_time(&self, local_x: f64) -> Option<i64> {
+        self.logical_to_timestamp(self.local_x_to_logical(local_x)?)
+    }
+
+    fn pane_value_projection(
+        &self,
+        pane: &PaneId,
+        scale_id: &ValueScaleId,
+        origin_y: f64,
+    ) -> Option<ValueProjection> {
+        let slot = self.pane_slot(pane)?;
+        let rect = self.pane_rect(slot)?;
+        let axis = self.panes.get(slot)?;
+        let (scale, non_negative) = if scale_id.is_right() {
+            let non_neg = axis.is_non_negative(
+                &self.model,
+                self.main_series_style,
+                self.main_series_visible,
+            );
+            (&axis.scale, non_neg)
+        } else {
+            let sec = axis.secondary_scale(scale_id)?;
+            (&sec.scale, sec.all_non_negative)
+        };
+        let (proj_h, _) = pane_effective_height(
+            rect.height,
+            non_negative,
+            scale.is_inverted(),
+            scale.mode(),
+            scale.min(),
+            self.style.label_font_size,
+        );
+        scale.projection(origin_y + rect.top, proj_h)
+    }
+
+    pub(crate) fn value_to_local_y(&self, pane: &PaneId, value: f64) -> Option<f64> {
+        self.value_to_local_y_for(pane, &ValueScaleId::Right, value)
+    }
+
+    pub(crate) fn value_to_local_y_for(
+        &self,
+        pane: &PaneId,
+        scale_id: &ValueScaleId,
+        value: f64,
+    ) -> Option<f64> {
+        self.pane_value_projection(pane, scale_id, 0.0)?
+            .value_to_y(value)
+    }
+
+    pub(crate) fn local_y_to_value(&self, pane: &PaneId, local_y: f64) -> Option<f64> {
+        self.local_y_to_value_for(pane, &ValueScaleId::Right, local_y)
+    }
+
+    pub(crate) fn local_y_to_value_for(
+        &self,
+        pane: &PaneId,
+        scale_id: &ValueScaleId,
+        local_y: f64,
+    ) -> Option<f64> {
+        self.pane_value_projection(pane, scale_id, 0.0)?
+            .y_to_value(local_y)
+    }
+
+    pub(crate) fn pane_at_local_y(&self, local_y: f64) -> Option<PaneId> {
+        let slot = self.pane_at_y(local_y)?;
+        self.panes.get(slot).map(|axis| axis.id.clone())
+    }
+
     pub(crate) fn time_to_x(&self, timestamp: i64) -> Option<f64> {
         let bounds = self.bounds?;
-        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
-        let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
-        let proj = self.model.time_projection(plot_x, plot_w)?;
-        crate::primitive::timestamp_to_screen_x(&self.model, &proj, timestamp)
+        Some(f32::from(bounds.origin.x) as f64 + self.time_to_local_x(timestamp)?)
     }
 
     pub(crate) fn logical_to_x(&self, logical_index: f64) -> Option<f64> {
         let bounds = self.bounds?;
-        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
-        let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
-        self.model
-            .time_projection(plot_x, plot_w)?
-            .logical_to_x(logical_index)
+        Some(f32::from(bounds.origin.x) as f64 + self.logical_to_local_x(logical_index)?)
     }
 
     pub(crate) fn x_to_logical(&self, window_x: f64) -> Option<f64> {
         let bounds = self.bounds?;
-        let (local_plot_x, _, plot_w, _) = self.plot_area()?;
-        let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
-        self.model
-            .time_projection(plot_x, plot_w)?
-            .x_to_logical(window_x)
+        self.local_x_to_logical(window_x - f32::from(bounds.origin.x) as f64)
     }
 
     pub(crate) fn x_to_time(&self, window_x: f64) -> Option<i64> {
@@ -595,31 +685,8 @@ impl ChartRuntime {
         value: f64,
     ) -> Option<f64> {
         let bounds = self.bounds?;
-        let slot = self.pane_slot(pane)?;
-        let rect = self.pane_rect(slot)?;
-        let axis = self.panes.get(slot)?;
         let origin_y = f32::from(bounds.origin.y) as f64;
-        let (scale, non_negative) = if scale_id.is_right() {
-            let non_neg = axis.is_non_negative(
-                &self.model,
-                self.main_series_style,
-                self.main_series_visible,
-            );
-            (&axis.scale, non_neg)
-        } else {
-            let sec = axis.secondary_scale(scale_id)?;
-            (&sec.scale, sec.all_non_negative)
-        };
-        let (proj_h, _) = pane_effective_height(
-            rect.height,
-            non_negative,
-            scale.is_inverted(),
-            scale.mode(),
-            scale.min(),
-            self.style.label_font_size,
-        );
-        scale
-            .projection(origin_y + rect.top, proj_h)?
+        self.pane_value_projection(pane, scale_id, origin_y)?
             .value_to_y(value)
     }
 
@@ -634,39 +701,15 @@ impl ChartRuntime {
         window_y: f64,
     ) -> Option<f64> {
         let bounds = self.bounds?;
-        let slot = self.pane_slot(pane)?;
-        let rect = self.pane_rect(slot)?;
-        let axis = self.panes.get(slot)?;
         let origin_y = f32::from(bounds.origin.y) as f64;
-        let (scale, non_negative) = if scale_id.is_right() {
-            let non_neg = axis.is_non_negative(
-                &self.model,
-                self.main_series_style,
-                self.main_series_visible,
-            );
-            (&axis.scale, non_neg)
-        } else {
-            let sec = axis.secondary_scale(scale_id)?;
-            (&sec.scale, sec.all_non_negative)
-        };
-        let (proj_h, _) = pane_effective_height(
-            rect.height,
-            non_negative,
-            scale.is_inverted(),
-            scale.mode(),
-            scale.min(),
-            self.style.label_font_size,
-        );
-        scale
-            .projection(origin_y + rect.top, proj_h)?
+        self.pane_value_projection(pane, scale_id, origin_y)?
             .y_to_value(window_y)
     }
 
     pub(crate) fn pane_at_window_y(&self, window_y: f64) -> Option<crate::pane::PaneId> {
         let bounds = self.bounds?;
         let local_y = window_y - f32::from(bounds.origin.y) as f64;
-        let slot = self.pane_at_y(local_y)?;
-        self.panes.get(slot).map(|axis| axis.id.clone())
+        self.pane_at_local_y(local_y)
     }
 
     pub(crate) fn try_zoom_by(

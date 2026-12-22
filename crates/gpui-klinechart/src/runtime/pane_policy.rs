@@ -138,7 +138,9 @@ impl ChartRuntime {
         {
             has_series[self.main_pane_slot] = true;
             match self.main_series_style {
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+                MainSeriesStyle::Candlestick
+                | MainSeriesStyle::HollowCandlestick
+                | MainSeriesStyle::OhlcBar => {
                     axis.all_non_negative = false;
                 }
                 MainSeriesStyle::Scalar(style) => {
@@ -784,7 +786,9 @@ impl ChartRuntime {
             (f64::INFINITY, f64::NEG_INFINITY, None, ValueConstraint::Any)
         } else {
             match self.main_series_style {
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+                MainSeriesStyle::Candlestick
+                | MainSeriesStyle::HollowCandlestick
+                | MainSeriesStyle::OhlcBar => {
                     let (lo, hi) = self.model.value_low_high_for_range(scan_range.clone())?;
                     (lo, hi, None, ValueConstraint::Any)
                 }

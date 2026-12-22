@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use gpui_klinechart_core::ChartModel;
 
-use crate::options::CrosshairMode;
+use crate::options::{CrosshairMode, PinnedCrosshair};
 use crate::pane::PaneAxis;
 use crate::style::{BarColorOverride, ChartStyle, MainSeriesStyle};
 
@@ -21,6 +21,7 @@ pub struct ChartFrame<'a> {
     pub style: &'a ChartStyle,
     /// Optional local pointer position relative to the chart bounds origin.
     pub cursor_local: Option<(f64, f64)>,
+    pub(super) pinned_crosshair: Option<&'a PinnedCrosshair>,
     pub(super) external_crosshair_timestamp: Option<i64>,
     pub(super) render_cache: Option<&'a RefCell<RenderCache>>,
     pub(super) style_revision: u64,
@@ -47,6 +48,7 @@ impl<'a> ChartFrame<'a> {
             panes,
             style,
             cursor_local: None,
+            pinned_crosshair: None,
             external_crosshair_timestamp: None,
             render_cache: None,
             style_revision: 0,
@@ -141,6 +143,14 @@ impl<'a> ChartFrame<'a> {
     #[must_use]
     pub fn with_cursor(mut self, cursor_local: Option<(f64, f64)>) -> Self {
         self.cursor_local = cursor_local;
+        self
+    }
+
+    /// Sets an optional programmatically pinned crosshair (takes precedence
+    /// over both live cursor hover and synchronized external crosshairs).
+    #[must_use]
+    pub fn with_pinned_crosshair(mut self, pinned: Option<&'a PinnedCrosshair>) -> Self {
+        self.pinned_crosshair = pinned;
         self
     }
 

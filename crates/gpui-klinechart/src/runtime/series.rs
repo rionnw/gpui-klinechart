@@ -199,7 +199,9 @@ impl ChartRuntime {
         if self.model.is_scalar_main()
             && matches!(
                 appearance,
-                MainSeriesAppearance::Candlestick | MainSeriesAppearance::OhlcBar
+                MainSeriesAppearance::Candlestick
+                    | MainSeriesAppearance::HollowCandlestick
+                    | MainSeriesAppearance::OhlcBar
             )
         {
             return Err(ChartError::MainSeriesRequiresBars);

@@ -4,11 +4,12 @@
 //! use gpui_klinechart::prelude::*;
 //! ```
 
-pub use crate::callbacks::{PointerAction, PointerEventKind};
+pub use crate::callbacks::{ChartEvent, PointerAction, PointerEventKind};
 pub use crate::chart::KLineChart;
 pub use crate::core::{Bar, BarStore, ChartModel, ValueConstraint, ValueScaleMode, ValueSeries};
 pub use crate::error::ChartError;
-pub use crate::options::{ChartOptions, CrosshairMode};
+pub use crate::layout::ChartLayoutMetrics;
+pub use crate::options::{ChartOptions, CrosshairMode, PinnedCrosshair};
 pub use crate::pane::{PaneId, SeriesId, ValueScaleId};
 pub use crate::primitive::{Primitive, PrimitiveId, PrimitiveLayer, PrimitiveScope};
 pub use crate::style::{

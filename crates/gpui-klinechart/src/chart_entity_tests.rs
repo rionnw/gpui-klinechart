@@ -5575,3 +5575,581 @@ fn entity_secondary_scale_auto_reset_and_base_api_symmetry(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn entity_layout_metrics_and_local_coords_with_nonzero_origin(cx: &mut TestAppContext) {
+    use crate::{ChartStyleOverrides, ValueScaleId};
+
+    struct OffsetHost {
+        chart: Entity<KLineChart>,
+    }
+    impl Render for OffsetHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("offset-host")
+                .test_support()
+                .size_full()
+                .pl(px(120.0))
+                .pt(px(80.0))
+                .child(div().w(px(600.0)).h(px(400.0)).child(self.chart.clone()))
+        }
+    }
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+    // Before layout, layout_metrics and local coordinate helpers return None.
+    cx.update(|cx| {
+        let c = chart.read(cx);
+        assert!(c.layout_metrics().is_none());
+        assert!(c.window_to_local(point(px(150.0), px(120.0))).is_none());
+        assert!(c.local_to_window(point(px(30.0), px(40.0))).is_none());
+        assert!(c.time_to_local_x(bars[0].timestamp).is_none());
+        assert!(c.logical_to_local_x(0.0).is_none());
+        assert!(c.local_x_to_logical(10.0).is_none());
+        assert!(c.local_x_to_time(10.0).is_none());
+        assert!(c.value_to_local_y(&PaneId::Main, 100.0).is_none());
+        assert!(c.local_y_to_value(&PaneId::Main, 50.0).is_none());
+        assert!(c.pane_at_local_y(50.0).is_none());
+    });
+
+    chart.update(cx, |c, cx| {
+        c.try_set_bars(&bars, 0.07, cx).unwrap();
+    });
+    let wc = chart.clone();
+    let window = cx.open_window(size(px(900.0), px(700.0)), move |_, _| OffsetHost {
+        chart: wc,
+    });
+    let wh: gpui_kit::AnyWindowHandle = window.into();
+    cx.update_window(wh, move |_, window, cx| {
+        window.render_frame(cx);
+        let c = chart.read(cx);
+        let m = c.layout_metrics().expect("layout metrics after prepaint");
+        let ox = f32::from(m.container_bounds.origin.x);
+        let oy = f32::from(m.container_bounds.origin.y);
+        assert!((ox - 120.0).abs() < 1e-3);
+        assert!((oy - 80.0).abs() < 1e-3);
+        assert!((f32::from(m.container_bounds.size.width) - 600.0).abs() < 1e-3);
+        assert!((f32::from(m.container_bounds.size.height) - 400.0).abs() < 1e-3);
+        assert!((f32::from(m.plot_bounds.origin.x)).abs() < 1e-3);
+        assert!((f32::from(m.plot_bounds.origin.y)).abs() < 1e-3);
+        assert!(m.value_axis_bounds.is_some());
+        assert!(m.left_value_axis_bounds.is_none());
+        assert!(m.time_axis_bounds.is_some());
+        assert_eq!(m.pane_rects.len(), 1);
+        assert_eq!(m.pane_rect(&PaneId::Main), Some(m.plot_bounds));
+        assert_eq!(m.pane_rect(&PaneId::named("missing")), None);
+
+        // Local <-> window round-trip and projection parity.
+        let win_pt = point(px(250.0), px(200.0));
+        let loc_pt = c.window_to_local(win_pt).unwrap();
+        assert!((f32::from(loc_pt.x) - 130.0).abs() < 1e-3);
+        assert!((f32::from(loc_pt.y) - 120.0).abs() < 1e-3);
+        let round_trip = c.local_to_window(loc_pt).unwrap();
+        assert!((f32::from(round_trip.x) - 250.0).abs() < 1e-3);
+        assert!((f32::from(round_trip.y) - 200.0).abs() < 1e-3);
+
+        let ts = bars[50].timestamp;
+        let wx = c.time_to_x(ts).unwrap();
+        let lx = c.time_to_local_x(ts).unwrap();
+        assert!(((wx - ox as f64) - lx).abs() < 1e-6);
+        assert!(
+            ((c.logical_to_x(50.0).unwrap() - ox as f64) - c.logical_to_local_x(50.0).unwrap())
+                .abs()
+                < 1e-6
+        );
+        assert!((c.x_to_logical(wx).unwrap() - c.local_x_to_logical(lx).unwrap()).abs() < 1e-6);
+        assert_eq!(c.x_to_time(wx), c.local_x_to_time(lx));
+
+        let wy = c.value_to_y(&PaneId::Main, 105.0).unwrap();
+        let ly = c.value_to_local_y(&PaneId::Main, 105.0).unwrap();
+        assert!(((wy - oy as f64) - ly).abs() < 1e-6);
+        assert!(
+            (c.y_to_value(&PaneId::Main, wy).unwrap()
+                - c.local_y_to_value(&PaneId::Main, ly).unwrap())
+            .abs()
+                < 1e-6
+        );
+        assert_eq!(c.pane_at_local_y(ly), Some(PaneId::Main));
+
+        // Add Left scale and subpane "rsi", then reorder "rsi" above Main.
+        let left_series = sma2_series(&bars);
+        let rsi_series = volume_series(&bars);
+        let rsi_id = PaneId::named("rsi");
+        chart.update(cx, |c, cx| {
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series(rsi_series, rsi_id.clone(), theme_hist(), cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let c = chart.read(cx);
+        let m2 = c.layout_metrics().unwrap();
+        assert!(m2.left_value_axis_bounds.is_some());
+        assert!(f32::from(m2.plot_bounds.origin.x) > 0.0);
+        assert_eq!(
+            m2.pane_rects
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+            vec![PaneId::Main, rsi_id.clone()]
+        );
+        let left_wy = c
+            .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+            .unwrap();
+        let left_ly = c
+            .value_to_local_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+            .unwrap();
+        assert!(((left_wy - oy as f64) - left_ly).abs() < 1e-6);
+        assert!(
+            (c.y_to_value_for(&PaneId::Main, &ValueScaleId::Left, left_wy)
+                .unwrap()
+                - c.local_y_to_value_for(&PaneId::Main, &ValueScaleId::Left, left_ly)
+                    .unwrap())
+            .abs()
+                < 1e-6
+        );
+        let rsi_rect = m2.pane_rect(&rsi_id).unwrap();
+        assert_eq!(
+            c.pane_at_local_y((f32::from(rsi_rect.origin.y) + 5.0) as f64),
+            Some(rsi_id.clone())
+        );
+
+        chart.update(cx, |c, cx| {
+            c.try_move_pane(&rsi_id, 0, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let m3 = chart.read(cx).layout_metrics().unwrap();
+        assert_eq!(
+            m3.pane_rects
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+            vec![rsi_id, PaneId::Main]
+        );
+
+        // Hide value & time axes -> optional axis bounds become None.
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(
+                &ChartStyleOverrides::default()
+                    .with_show_value_axis(false)
+                    .with_show_time_axis(false),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        let m4 = chart.read(cx).layout_metrics().unwrap();
+        assert!(m4.value_axis_bounds.is_none());
+        assert!(m4.left_value_axis_bounds.is_none());
+        assert!(m4.time_axis_bounds.is_none());
+        assert!((f32::from(m4.plot_bounds.size.width) - 600.0).abs() < 1e-3);
+        assert!((f32::from(m4.plot_bounds.size.height) - 400.0).abs() < 1e-3);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_event_emitter_emits_all_events_without_legacy_callbacks_or_reentrancy_panics(
+    cx: &mut TestAppContext,
+) {
+    use crate::{ChartEvent, ChartStyleOverrides};
+
+    let bars = demo_bars();
+    let seen = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen_cb = seen.clone();
+    let reads_ok = Rc::new(RefCell::new(0usize));
+    let reads_cb = reads_ok.clone();
+
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        // Subscribe with ZERO legacy callbacks installed!
+        cx.subscribe(&chart, move |emitter, event: &ChartEvent, cx| {
+            let _ = emitter.read(cx).bar_count();
+            let _ = emitter.read(cx).layout_metrics();
+            *reads_cb.borrow_mut() += 1;
+            let tag = match event {
+                ChartEvent::ViewportChanged { .. } => "viewport",
+                ChartEvent::CrosshairChanged(Some(_)) => "crosshair_some",
+                ChartEvent::CrosshairChanged(None) => "crosshair_none",
+                ChartEvent::Clicked(_) => "clicked",
+                ChartEvent::DoubleClicked(_) => "double_clicked",
+                ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerLeft => "pointer_left",
+            };
+            seen_cb.borrow_mut().push(tag);
+        })
+        .detach();
+        chart
+    });
+
+    // Unrelated style change must NOT emit a bogus initial ViewportChanged.
+    cx.update(|cx| {
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(&ChartStyleOverrides::default().with_show_grid(false), cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().is_empty(),
+        "got spurious events: {:?}",
+        *seen.borrow()
+    );
+
+    // Prepaint bounds refit emits ViewportChanged even with no on_viewport_change installed.
+    cx.update(|cx| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.fit_content(cx);
+        });
+    });
+    cx.run_until_parked();
+    seen.borrow_mut().clear();
+
+    let wc = chart.clone();
+    let window = cx.open_window(size(px(800.0), px(600.0)), move |_, _| ChartHost {
+        chart: wc,
+    });
+    let harness = Harness { window, chart };
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().contains(&"viewport"),
+        "expected ViewportChanged from prepaint refit, got {:?}",
+        *seen.borrow()
+    );
+
+    // batch() coalesces multiple viewport changes into a single ViewportChanged.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.batch(cx, |c, cx| {
+                c.try_set_bar_spacing(8.0, cx).unwrap();
+                c.try_set_bar_spacing(10.0, cx).unwrap();
+                c.try_set_bar_spacing(12.0, cx).unwrap();
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow().iter().filter(|&&t| t == "viewport").count(),
+        1
+    );
+
+    // set_external_crosshair must NOT emit CrosshairChanged.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.set_external_crosshair(Some(bars[20].timestamp), cx);
+        });
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !seen.borrow().iter().any(|t| t.starts_with("crosshair")),
+        "set_external_crosshair must not emit CrosshairChanged"
+    );
+
+    // Local move emits CrosshairChanged(Some); leaving emits PointerLeft ONCE + CrosshairChanged(None).
+    let inside = with_window(cx, &harness, |_window, cx, chart| {
+        let rects = chart.read(cx).pane_rects().unwrap();
+        point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        )
+    });
+    let outside = point(px(1500.0), px(1500.0));
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(inside, None, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().contains(&"crosshair_some"),
+        "expected CrosshairChanged(Some), got {:?}",
+        *seen.borrow()
+    );
+
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(outside, None, cx);
+        window.pointer_move(point(px(1600.0), px(1600.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert!(seen.borrow().contains(&"crosshair_none"));
+
+    // Right-button press emits ContextMenu even without on_context_menu or on_pointer_event.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Right, cx);
+        window.pointer_up(inside, MouseButton::Right, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "context_menu")
+            .count(),
+        1
+    );
+
+    // Left single click emits Clicked; double click emits DoubleClicked.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(1),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().iter().filter(|&&t| t == "clicked").count(), 1);
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "double_clicked")
+            .count(),
+        0
+    );
+
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "double_clicked")
+            .count(),
+        1
+    );
+    assert!(*reads_ok.borrow() > 0);
+}
+
+#[gpui_kit::test]
+fn entity_pinned_crosshair_validation_precedence_and_clear(cx: &mut TestAppContext) {
+    use crate::runtime::crosshair::resolve_pinned_crosshair;
+    use crate::{ChartEvent, CrosshairMode, PinnedCrosshair};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    let crosshair_events = Rc::new(RefCell::new(0usize));
+    let ce_cb = crosshair_events.clone();
+    cx.update(|cx| {
+        cx.subscribe(&harness.chart, move |_, ev: &ChartEvent, _| {
+            if matches!(ev, ChartEvent::CrosshairChanged(_)) {
+                *ce_cb.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+
+    with_window(cx, &harness, |window, cx, chart| {
+        window.render_frame(cx);
+
+        // Validation errors are atomic and preserve existing pinned state.
+        let valid = PinnedCrosshair::new(PaneId::Main, Some(bars[40].timestamp), 105.0);
+        chart.update(cx, |c, cx| {
+            c.try_set_pinned_crosshair(Some(valid.clone()), cx).unwrap();
+            assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+
+            for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let err = c.try_set_pinned_crosshair(
+                    Some(PinnedCrosshair::at_value(PaneId::Main, bad_val)),
+                    cx,
+                );
+                assert!(matches!(
+                    err,
+                    Err(ChartError::InvalidOption {
+                        field: "pinned_crosshair.value",
+                        ..
+                    })
+                ));
+                assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+            }
+            let err_pane = c.try_set_pinned_crosshair(
+                Some(PinnedCrosshair::at_value(PaneId::named("   "), 105.0)),
+                cx,
+            );
+            assert_eq!(err_pane, Err(ChartError::InvalidPaneId));
+            assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            *crosshair_events.borrow(),
+            0,
+            "pinning must not emit CrosshairChanged"
+        );
+
+        // Verify resolve_pinned_crosshair handles full and value-only pins, plus Hidden mode.
+        {
+            let state = chart.read(cx).state.borrow();
+            let (local_px, local_py, plot_w, plot_h) = state.plot_area().unwrap();
+            let rects = crate::layout::pane_rects(local_py, plot_h, &state.panes);
+            let tproj = state.model.time_projection(local_px, plot_w);
+
+            let full = resolve_pinned_crosshair(
+                &valid,
+                CrosshairMode::Normal,
+                local_px,
+                plot_w,
+                &state.model,
+                tproj.as_ref(),
+                &state.panes,
+                &rects,
+                state.main_series_style,
+                state.main_series_visible,
+                state.style.label_font_size,
+                |_| None,
+            )
+            .unwrap();
+            assert!(full.in_plot_x);
+            assert!(full.show_horizontal);
+            assert_eq!(full.timestamp, Some(bars[40].timestamp));
+            assert_eq!(full.value, Some(105.0));
+
+            let val_only = PinnedCrosshair::at_value(PaneId::Main, 105.0);
+            let resolved_vo = resolve_pinned_crosshair(
+                &val_only,
+                CrosshairMode::Normal,
+                local_px,
+                plot_w,
+                &state.model,
+                tproj.as_ref(),
+                &state.panes,
+                &rects,
+                state.main_series_style,
+                state.main_series_visible,
+                state.style.label_font_size,
+                |_| None,
+            )
+            .unwrap();
+            assert!(!resolved_vo.in_plot_x);
+            assert!(resolved_vo.show_horizontal);
+            assert_eq!(resolved_vo.nearest_index, None);
+            assert_eq!(resolved_vo.timestamp, None);
+            assert_eq!(resolved_vo.value, Some(105.0));
+
+            assert!(
+                resolve_pinned_crosshair(
+                    &valid,
+                    CrosshairMode::Hidden,
+                    local_px,
+                    plot_w,
+                    &state.model,
+                    tproj.as_ref(),
+                    &state.panes,
+                    &rects,
+                    state.main_series_style,
+                    state.main_series_visible,
+                    state.style.label_font_size,
+                    |_| None,
+                )
+                .is_none()
+            );
+        }
+
+        // Value-only pin and clearing restore live tracking cleanly.
+        chart.update(cx, |c, cx| {
+            c.set_external_crosshair(Some(bars[10].timestamp), cx);
+            c.try_set_pinned_crosshair(Some(PinnedCrosshair::at_value(PaneId::Main, 105.0)), cx)
+                .unwrap();
+        });
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let inside = point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        );
+        window.pointer_move(inside, None, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chart.read(cx).pinned_crosshair(),
+            Some(PinnedCrosshair::at_value(PaneId::Main, 105.0))
+        );
+
+        chart.update(cx, |c, cx| {
+            assert!(c.clear_pinned_crosshair(cx));
+            assert!(!c.clear_pinned_crosshair(cx));
+            assert!(c.pinned_crosshair().is_none());
+        });
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn entity_hollow_candlestick_mode_leaves_chart_style_unchanged(cx: &mut TestAppContext) {
+    use crate::{LineStyle, MainSeriesAppearance, MainSeriesStyle, SeriesStyle};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    with_window(cx, &harness, |window, cx, chart| {
+        window.render_frame(cx);
+        chart.update(cx, |c, cx| {
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesAppearance::HollowCandlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::HollowCandlestick);
+            assert!(!c.style().hollow_up_candles);
+        });
+        window.render_frame(cx);
+
+        chart.update(cx, |c, cx| {
+            c.try_set_main_series_style(
+                MainSeriesStyle::Scalar(SeriesStyle::Line(LineStyle::default())),
+                cx,
+            )
+            .unwrap();
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesStyle::HollowCandlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::HollowCandlestick);
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesAppearance::Candlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::Candlestick);
+            assert!(!c.style().hollow_up_candles);
+
+            // Pure scalar main series must reject HollowCandlestick.
+            let mut scalar = ValueSeries::new();
+            let pts: Vec<(i64, Option<f64>)> =
+                bars.iter().map(|b| (b.timestamp, Some(b.close))).collect();
+            scalar.try_replace_all(&pts).unwrap();
+            c.try_set_main_series(scalar, SeriesStyle::Line(LineStyle::default()), 0.05, cx)
+                .unwrap();
+            assert_eq!(
+                c.try_set_main_series_style(MainSeriesAppearance::HollowCandlestick, cx),
+                Err(ChartError::MainSeriesRequiresBars)
+            );
+        });
+        window.render_frame(cx);
+    });
+}

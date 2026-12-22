@@ -108,7 +108,9 @@ impl RenderCache {
     ) {
         let next_main_colors = match main_series_style {
             MainSeriesStyle::Scalar(s) => Some(ResolvedSeriesColors::from_style(s)),
-            MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => None,
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => None,
         };
         if self.style_revision == Some(style_revision)
             && self.palette.is_some()

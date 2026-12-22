@@ -509,9 +509,9 @@ pub(crate) fn main_pane_last_value(
     main_series_style: MainSeriesStyle,
 ) -> Option<f64> {
     match main_series_style {
-        MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
-            model.view_last_bar().map(|bar| bar.close)
-        }
+        MainSeriesStyle::Candlestick
+        | MainSeriesStyle::HollowCandlestick
+        | MainSeriesStyle::OhlcBar => model.view_last_bar().map(|bar| bar.close),
         MainSeriesStyle::Scalar(_) => model.view_last_scalar(),
     }
 }

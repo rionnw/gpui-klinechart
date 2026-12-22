@@ -34,7 +34,9 @@ use crate::layout::{
 use crate::pane::PaneAxis;
 use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList, TextShapeCache};
 use crate::runtime::ChartRuntime;
-use crate::runtime::crosshair::{resolve_crosshair, resolve_external_crosshair};
+use crate::runtime::crosshair::{
+    resolve_crosshair, resolve_external_crosshair, resolve_pinned_crosshair,
+};
 use crate::style::{ChartStyle, value_tick_metrics};
 
 pub(crate) use axis::{measure_runtime_left_value_axis_width, measure_runtime_value_axis_width};
@@ -102,6 +104,7 @@ pub(crate) fn paint_runtime(
         .with_bar_colors(&state.bar_colors)
         .with_last_price_subtitle(state.last_price_subtitle.as_deref())
         .with_cursor(state.pointer.cursor_local)
+        .with_pinned_crosshair(state.pinned_crosshair.as_ref())
         .with_external_crosshair(state.external_crosshair_timestamp)
         .with_crosshair_mode(state.effective_crosshair_mode())
         .with_render_cache(render_cache, state.style_revision)
@@ -322,6 +325,7 @@ fn paint_core(
             time_projection.as_ref(),
             plot_x,
             frame.style,
+            frame.style_revision,
             &mut cache.time_ticks_scratch,
         )
     } else {
@@ -356,20 +360,17 @@ fn paint_core(
     };
 
     let resolved_crosshair = frame
-        .cursor_local
-        .and_then(|(local_x, local_y)| {
-            resolve_crosshair(
-                (local_x - local_plot_x, local_y - local_plot_y),
+        .pinned_crosshair
+        .and_then(|pinned| {
+            resolve_pinned_crosshair(
+                pinned,
                 frame.crosshair_mode,
                 plot_x,
-                stack_top,
                 plot_w,
-                stack_bottom,
                 frame.model,
                 time_projection.as_ref(),
                 frame.panes,
                 rects,
-                main_pane_slot,
                 frame.main_series_style,
                 frame.main_series_visible,
                 frame.style.label_font_size,
@@ -378,20 +379,45 @@ fn paint_core(
                         .get(slot)
                         .and_then(|pane| pane.projection.map(|proj| (proj, pane.non_negative)))
                 },
-                |pane_slot, source_index, visit| {
-                    series_source.for_each_in_pane(
-                        pane_slot,
-                        frame.panes,
-                        |_, value_scale, _, values, _, _| {
-                            if value_scale.is_right()
-                                && let Some(value) = values.get(source_index)
-                            {
-                                visit(value);
-                            }
-                        },
-                    );
-                },
             )
+        })
+        .or_else(|| {
+            frame.cursor_local.and_then(|(local_x, local_y)| {
+                resolve_crosshair(
+                    (local_x - local_plot_x, local_y - local_plot_y),
+                    frame.crosshair_mode,
+                    plot_x,
+                    stack_top,
+                    plot_w,
+                    stack_bottom,
+                    frame.model,
+                    time_projection.as_ref(),
+                    frame.panes,
+                    rects,
+                    main_pane_slot,
+                    frame.main_series_style,
+                    frame.main_series_visible,
+                    frame.style.label_font_size,
+                    |slot| {
+                        resolved_panes
+                            .get(slot)
+                            .and_then(|pane| pane.projection.map(|proj| (proj, pane.non_negative)))
+                    },
+                    |pane_slot, source_index, visit| {
+                        series_source.for_each_in_pane(
+                            pane_slot,
+                            frame.panes,
+                            |_, value_scale, _, values, _, _| {
+                                if value_scale.is_right()
+                                    && let Some(value) = values.get(source_index)
+                                {
+                                    visit(value);
+                                }
+                            },
+                        );
+                    },
+                )
+            })
         })
         .or_else(|| {
             let timestamp = frame.external_crosshair_timestamp?;
