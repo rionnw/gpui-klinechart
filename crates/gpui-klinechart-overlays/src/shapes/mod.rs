@@ -6,10 +6,15 @@ mod paint;
 #[cfg(test)]
 mod tests;
 
-pub use controller::{DrawingTool, ShapesInteractionHelper, snap_anchor_to_store};
+pub use controller::{
+    DrawingTool, MagnetMode, ShapeInteractionOutcome, ShapesInteractionHelper,
+    snap_anchor_to_store, snap_anchor_to_store_weak,
+};
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::{App, Bounds, CursorStyle, Hsla, Pixels, Point, Window, fill, point, px, size};
 use gpui_klinechart::core::ChartModel;
@@ -865,6 +870,86 @@ impl ShapeEntity {
         self
     }
 
+    /// Returns the explicit fill color for fill-bearing shape kinds (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`), or `None` if unset
+    /// or not applicable.
+    #[must_use]
+    pub fn fill_color(&self) -> Option<Color> {
+        match &self.kind {
+            ShapeKind::Rect { fill_color, .. }
+            | ShapeKind::ParallelChannel { fill_color, .. }
+            | ShapeKind::TextCallout { fill_color, .. }
+            | ShapeKind::PriceDateRange { fill_color, .. } => *fill_color,
+            _ => None,
+        }
+    }
+
+    /// Sets the explicit fill color for fill-bearing shape kinds (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`), returning `true` if
+    /// the variant supports a fill color.
+    pub fn set_fill_color(&mut self, color: Option<Color>) -> bool {
+        match &mut self.kind {
+            ShapeKind::Rect { fill_color, .. }
+            | ShapeKind::ParallelChannel { fill_color, .. }
+            | ShapeKind::TextCallout { fill_color, .. }
+            | ShapeKind::PriceDateRange { fill_color, .. } => {
+                *fill_color = color;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the displayed text for this shape (`TextCallout::text` or
+    /// `style.label` for all other variants).
+    #[must_use]
+    pub fn label_text(&self) -> Option<&str> {
+        match &self.kind {
+            ShapeKind::TextCallout { text, .. } => Some(text.as_str()),
+            _ => self.style.label.as_deref(),
+        }
+    }
+
+    /// Sets the displayed text for this shape (`TextCallout::text` using `""`
+    /// for `None`, or `style.label` for all other variants).
+    pub fn set_label_text(&mut self, text: Option<String>) {
+        match &mut self.kind {
+            ShapeKind::TextCallout { text: dst, .. } => *dst = text.unwrap_or_default(),
+            _ => self.style.label = text,
+        }
+    }
+
+    /// Returns the price level for horizontal shape variants
+    /// (`HorizontalLine` and `HorizontalRay`), or `None` otherwise.
+    #[must_use]
+    pub fn horizontal_price(&self) -> Option<f64> {
+        match &self.kind {
+            ShapeKind::HorizontalLine { price } => Some(*price),
+            ShapeKind::HorizontalRay { anchor } => Some(anchor.price),
+            _ => None,
+        }
+    }
+
+    /// Updates the price level for horizontal shape variants (`HorizontalLine`
+    /// and `HorizontalRay`), returning `false` without mutating if `price` is
+    /// non-finite or the shape is not horizontal.
+    pub fn set_horizontal_price(&mut self, price: f64) -> bool {
+        if !price.is_finite() {
+            return false;
+        }
+        match &mut self.kind {
+            ShapeKind::HorizontalLine { price: dst } => {
+                *dst = price;
+                true
+            }
+            ShapeKind::HorizontalRay { anchor } => {
+                anchor.price = price;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), OverlayError> {
         self.kind.validate()?;
         self.style.validate()?;
@@ -915,10 +1000,14 @@ struct ShapeRecord {
     entity: ShapeEntity,
 }
 
+type ShapeVisibilityFilter = Arc<dyn Fn(ShapeId, &ShapeEntity) -> bool + Send + Sync>;
+
 /// Pane-scoped `AboveSeries` primitive managing interactive drawing tools.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ShapesPrimitive {
     pane: PaneId,
+    visible: bool,
+    visibility_filter: Option<ShapeVisibilityFilter>,
     next_id: u64,
     entries: Vec<ShapeRecord>,
     selected: Option<ShapeId>,
@@ -928,6 +1017,25 @@ pub struct ShapesPrimitive {
     handle_radius: f32,
     handle_fill_color: Option<Color>,
     handle_border_color: Option<Color>,
+}
+
+impl fmt::Debug for ShapesPrimitive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShapesPrimitive")
+            .field("pane", &self.pane)
+            .field("visible", &self.visible)
+            .field("has_visibility_filter", &self.visibility_filter.is_some())
+            .field("next_id", &self.next_id)
+            .field("entries", &self.entries)
+            .field("selected", &self.selected)
+            .field("show_axis_labels", &self.show_axis_labels)
+            .field("show_axis_highlights", &self.show_axis_highlights)
+            .field("axis_highlight_alpha", &self.axis_highlight_alpha)
+            .field("handle_radius", &self.handle_radius)
+            .field("handle_fill_color", &self.handle_fill_color)
+            .field("handle_border_color", &self.handle_border_color)
+            .finish()
+    }
 }
 
 impl ShapesPrimitive {
@@ -940,6 +1048,8 @@ impl ShapesPrimitive {
         validate_pane(&pane)?;
         Ok(Self {
             pane,
+            visible: true,
+            visibility_filter: None,
             next_id: 0,
             entries: Vec::new(),
             selected: None,
@@ -950,6 +1060,57 @@ impl ShapesPrimitive {
             handle_fill_color: None,
             handle_border_color: None,
         })
+    }
+
+    /// Returns whether this shapes overlay is visible across plot, axis tags,
+    /// highlights, hit-testing, and autoscale.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all shapes, handles, tags, highlights, hits, and
+    /// autoscale contributions owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// Installs or clears a read-only visibility predicate evaluated during
+    /// painting, axis-tag collection, hit-testing, and autoscale without
+    /// mutating each shape's [`ShapeEntity::visible`] flag.
+    #[allow(clippy::type_complexity)]
+    pub fn set_visibility_filter(
+        &mut self,
+        filter: Option<Arc<dyn Fn(ShapeId, &ShapeEntity) -> bool + Send + Sync>>,
+    ) {
+        self.visibility_filter = filter;
+    }
+
+    /// Returns `true` when a read-only visibility filter is currently installed.
+    #[must_use]
+    pub fn has_visibility_filter(&self) -> bool {
+        self.visibility_filter.is_some()
+    }
+
+    /// Returns whether `id` exists and is effectively visible after combining
+    /// [`Self::is_visible`], [`ShapeEntity::visible`], and any installed
+    /// visibility filter.
+    #[must_use]
+    pub fn is_shape_effectively_visible(&self, id: ShapeId) -> bool {
+        self.entries
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|record| self.record_visible(record))
+    }
+
+    fn record_visible(&self, record: &ShapeRecord) -> bool {
+        if !self.visible || !record.entity.visible {
+            return false;
+        }
+        match self.visibility_filter {
+            Some(ref filter) => filter(record.id, &record.entity),
+            None => true,
+        }
     }
 
     /// Atomically validates and sets the visual radius (in logical pixels,
@@ -1080,6 +1241,36 @@ impl ShapesPrimitive {
         };
         record.entity = entity;
         Ok(())
+    }
+
+    /// Atomically mutates an existing shape in place via a clone-validate-commit
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError::ShapeNotFound`] if `id` is unknown (without
+    /// calling `f`), or a validation error if the mutated entity is invalid
+    /// (leaving the original shape completely untouched).
+    pub fn try_mutate(
+        &mut self,
+        id: ShapeId,
+        f: impl FnOnce(&mut ShapeEntity),
+    ) -> Result<(), OverlayError> {
+        let Some(idx) = self.entries.iter().position(|r| r.id == id) else {
+            return Err(OverlayError::ShapeNotFound { shape_id: id });
+        };
+        let mut candidate = self.entries[idx].entity.clone();
+        f(&mut candidate);
+        candidate.validate()?;
+        self.entries[idx].entity = candidate;
+        Ok(())
+    }
+
+    /// Clones an existing shape under a fresh [`ShapeId`], leaving the original
+    /// shape and current selection untouched.
+    pub fn duplicate(&mut self, id: ShapeId) -> Option<ShapeId> {
+        let entity = self.get(id)?.clone();
+        self.try_add(entity).ok()
     }
 
     pub(super) fn try_update_draft_geometry(
@@ -1259,7 +1450,7 @@ impl ShapesPrimitive {
         let y1 = y0 + f32::from(plot.size.height) as f64;
         let mut prices: [f64; 3] = [0.0; 3];
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             let is_selected = self.selected == Some(record.id);
@@ -1364,7 +1555,7 @@ impl ShapesPrimitive {
         }
         let sel_id = self.selected?;
         let record = self.entries.iter().find(|r| r.id == sel_id)?;
-        if !record.entity.visible {
+        if !self.record_visible(record) {
             return None;
         }
         let (lo_price, hi_price) = match &record.entity.kind {
@@ -1435,7 +1626,7 @@ impl ShapesPrimitive {
         }
         let sel_id = self.selected?;
         let record = self.entries.iter().find(|r| r.id == sel_id)?;
-        if !record.entity.visible {
+        if !self.record_visible(record) {
             return None;
         }
         let (ts_a, ts_b) = match &record.entity.kind {
@@ -1510,7 +1701,7 @@ impl ShapesPrimitive {
         }
         let time_right = time_x + time_w;
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             let accent = shape_accent_color(&record.entity, ctx);
@@ -1609,10 +1800,13 @@ impl Primitive for ShapesPrimitive {
         _model: &ChartModel,
         _visible_range: Range<usize>,
     ) -> Option<(f64, f64)> {
+        if !self.visible {
+            return None;
+        }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for record in &self.entries {
-            if !record.entity.visible || !record.entity.include_in_autoscale {
+            if !self.record_visible(record) || !record.entity.include_in_autoscale {
                 continue;
             }
             if let Some((a, b)) = record.entity.kind.price_bounds()
@@ -1637,10 +1831,13 @@ impl Primitive for ShapesPrimitive {
         style: &ChartStyle,
         inverted: bool,
     ) -> (f64, f64) {
+        if !self.visible {
+            return (0.0, 0.0);
+        }
         let mut top_px = 0.0_f64;
         let mut bottom_px = 0.0_f64;
         for record in &self.entries {
-            if !record.entity.visible || !record.entity.include_in_autoscale {
+            if !self.record_visible(record) || !record.entity.include_in_autoscale {
                 continue;
             }
             top_px = top_px.max(6.0);
@@ -1694,9 +1891,12 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         // Pass 1: paint all visible shape bodies in insertion order.
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             paint_shape(&record.entity, ctx, window, cx);
@@ -1704,7 +1904,7 @@ impl Primitive for ShapesPrimitive {
         // Pass 2: paint selected shape handles topmost so hit_test priority matches visibility.
         if let Some(sel_id) = self.selected
             && let Some(record) = self.entries.iter().find(|r| r.id == sel_id)
-            && record.entity.visible
+            && self.record_visible(record)
         {
             let stroke_color = record
                 .entity
@@ -1738,7 +1938,7 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if !self.show_axis_labels {
+        if !self.visible || !self.show_axis_labels {
             return;
         }
         let mut entries = Vec::new();
@@ -1749,7 +1949,7 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.show_axis_highlights && !self.show_axis_labels {
+        if !self.visible || (!self.show_axis_highlights && !self.show_axis_labels) {
             return;
         }
         if let Some((band_bounds, tint)) = self.selected_value_highlight_band(ctx) {
@@ -1773,7 +1973,7 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_time_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.show_axis_highlights && !self.show_axis_labels {
+        if !self.visible || (!self.show_axis_highlights && !self.show_axis_labels) {
             return;
         }
         if let Some((band_bounds, tint)) = self.selected_time_highlight_band(ctx) {
@@ -1797,6 +1997,9 @@ impl Primitive for ShapesPrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         if pass == PrimitiveHitPass::TimeAxis {
             if !self.show_axis_labels {
@@ -1846,7 +2049,7 @@ impl Primitive for ShapesPrimitive {
         // Priority 1: handles of the currently selected shape.
         if let Some(sel_id) = self.selected
             && let Some(record) = self.entries.iter().find(|r| r.id == sel_id)
-            && record.entity.visible
+            && self.record_visible(record)
         {
             let hit_radius = f64::from(self.handle_radius).max(HANDLE_HIT_RADIUS);
             for (idx, (hx, hy)) in record.entity.kind.handle_points(ctx).into_iter().rev() {
@@ -1864,7 +2067,7 @@ impl Primitive for ShapesPrimitive {
 
         // Priority 2: shape bodies in reverse draw order.
         for record in self.entries.iter().rev() {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             if hit_test_shape_body(&record.entity, pt, ctx) {

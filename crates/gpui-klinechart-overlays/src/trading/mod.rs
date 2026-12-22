@@ -1,4 +1,9 @@
-//! Order lines, position cards, and execution markers (`TradingPrimitive`).
+//! Order lines, position cards, and execution markers (`TradingPrimitive`) and
+//! optional order-drag/action helper (`TradingInteractionHelper`).
+
+mod controller;
+
+pub use controller::{TradingAction, TradingInteractionHelper};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -681,6 +686,7 @@ pub struct TradingPrimitive {
     orders: Vec<OrderLine>,
     positions: Vec<PositionLine>,
     executions: Vec<ExecutionMark>,
+    visible: bool,
     include_in_autoscale: bool,
     show_orders: bool,
     show_positions: bool,
@@ -694,6 +700,7 @@ impl Default for TradingPrimitive {
             orders: Vec::new(),
             positions: Vec::new(),
             executions: Vec::new(),
+            visible: true,
             include_in_autoscale: false,
             show_orders: true,
             show_positions: true,
@@ -708,6 +715,19 @@ impl TradingPrimitive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns whether this trading overlay is visible across plot, axis tags,
+    /// hit-testing, and autoscale.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all orders, positions, executions, tags, hits, and
+    /// autoscale contributions owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Configures whether order and position prices contribute to main-pane
@@ -1417,7 +1437,7 @@ impl Primitive for TradingPrimitive {
         _model: &ChartModel,
         _visible_range: Range<usize>,
     ) -> Option<(f64, f64)> {
-        if !self.include_in_autoscale {
+        if !self.visible || !self.include_in_autoscale {
             return None;
         }
         let mut lo = f64::INFINITY;
@@ -1448,7 +1468,8 @@ impl Primitive for TradingPrimitive {
         _style: &ChartStyle,
         _inverted: bool,
     ) -> (f64, f64) {
-        if self.include_in_autoscale
+        if self.visible
+            && self.include_in_autoscale
             && ((self.show_orders && !self.orders.is_empty())
                 || (self.show_positions && !self.positions.is_empty()))
         {
@@ -1460,6 +1481,9 @@ impl Primitive for TradingPrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         let plot = ctx.plot_bounds();
         let x0 = f32::from(plot.origin.x) as f64;
         let x1 = x0 + f32::from(plot.size.width) as f64;
@@ -1684,6 +1708,9 @@ impl Primitive for TradingPrimitive {
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
+        if !self.visible {
+            return;
+        }
         let plot = ctx.plot_bounds();
         let y0 = f32::from(plot.origin.y) as f64;
         let y1 = y0 + f32::from(plot.size.height) as f64;
@@ -1708,6 +1735,9 @@ impl Primitive for TradingPrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         let plot = ctx.plot_bounds();
         let y0 = f32::from(plot.origin.y) as f64;
         let y1 = y0 + f32::from(plot.size.height) as f64;
@@ -1753,6 +1783,9 @@ impl Primitive for TradingPrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         let plot = ctx.plot_bounds();
         let y0 = f32::from(plot.origin.y) as f64;

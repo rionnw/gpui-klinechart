@@ -30,11 +30,23 @@ impl BackgroundBand {
 
 /// Full-stack `BehindGrid` primitive that shades timestamp intervals with
 /// `O(log N)` visible-range pruning while preserving input paint order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BackgroundBandsPrimitive {
+    visible: bool,
     bands: Vec<BackgroundBand>,
     prefix_max_end: Vec<i64>,
     suffix_min_start: Vec<i64>,
+}
+
+impl Default for BackgroundBandsPrimitive {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            bands: Vec::new(),
+            prefix_max_end: Vec::new(),
+            suffix_min_start: Vec::new(),
+        }
+    }
 }
 
 impl BackgroundBandsPrimitive {
@@ -42,6 +54,17 @@ impl BackgroundBandsPrimitive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns whether background bands are visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all background bands.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Atomically validates and replaces all background bands.
@@ -140,7 +163,7 @@ impl Primitive for BackgroundBandsPrimitive {
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, _cx: &mut App) {
         let visible = ctx.visible_range();
-        if visible.is_empty() || self.bands.is_empty() {
+        if !self.visible || visible.is_empty() || self.bands.is_empty() {
             return;
         }
         let model = ctx.model();
