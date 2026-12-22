@@ -208,6 +208,7 @@ struct PriceLineEntry {
 #[derive(Debug, Clone)]
 pub struct PriceLinePrimitive {
     pane: PaneId,
+    visible: bool,
     next_id: u64,
     entries: Vec<PriceLineEntry>,
 }
@@ -222,9 +223,22 @@ impl PriceLinePrimitive {
         validate_pane(&pane)?;
         Ok(Self {
             pane,
+            visible: true,
             next_id: 0,
             entries: Vec::new(),
         })
+    }
+
+    /// Returns whether this price line primitive is visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all price lines, labels, axis tags, hits, and autoscale
+    /// contributions owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Validates and appends a new price line, returning its stable [`PriceLineId`].
@@ -333,7 +347,7 @@ impl Primitive for PriceLinePrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -385,7 +399,7 @@ impl Primitive for PriceLinePrimitive {
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -402,7 +416,7 @@ impl Primitive for PriceLinePrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -436,6 +450,9 @@ impl Primitive for PriceLinePrimitive {
         _model: &ChartModel,
         _visible_range: Range<usize>,
     ) -> Option<(f64, f64)> {
+        if !self.visible {
+            return None;
+        }
         let mut min_p = f64::INFINITY;
         let mut max_p = f64::NEG_INFINITY;
         for entry in &self.entries {
@@ -459,6 +476,9 @@ impl Primitive for PriceLinePrimitive {
         style: &ChartStyle,
         _inverted: bool,
     ) -> (f64, f64) {
+        if !self.visible {
+            return (0.0, 0.0);
+        }
         let default_font_size = (style.label_font_size - 1.0).max(9.0);
         let max_font_size = self
             .entries
@@ -484,6 +504,9 @@ impl Primitive for PriceLinePrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         let plot = ctx.plot_bounds();
         let y0 = f32::from(plot.origin.y) as f64;

@@ -642,6 +642,7 @@ impl VolumeProfileScratch {
 #[derive(Debug, Clone)]
 pub struct VolumeProfilePrimitive {
     pane: PaneId,
+    visible: bool,
     scope: VolumeProfileScope,
     session_prefix_max_end: Vec<i64>,
     placement: VolumeProfilePlacement,
@@ -663,6 +664,7 @@ impl VolumeProfilePrimitive {
     pub fn new() -> Self {
         Self {
             pane: PaneId::Main,
+            visible: true,
             scope: VolumeProfileScope::VisibleRange,
             session_prefix_max_end: Vec::new(),
             placement: VolumeProfilePlacement::Right,
@@ -689,6 +691,18 @@ impl VolumeProfilePrimitive {
     #[must_use]
     pub fn pane(&self) -> &PaneId {
         &self.pane
+    }
+
+    /// Returns whether this volume profile overlay is visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides this volume profile histogram, boundary lines, and POC
+    /// axis tag.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Returns the active aggregation scope.
@@ -1120,6 +1134,9 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, _cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         let model = ctx.model();
         let visible = ctx.visible_range();
         if model.is_scalar_main() || visible.is_empty() {
@@ -1207,7 +1224,7 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if !self.style.show_poc_axis_tag {
+        if !self.visible || !self.style.show_poc_axis_tag {
             return;
         }
         let Some(snapshot) = self.single_snapshot_for_ctx(ctx) else {
@@ -1225,7 +1242,7 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.style.show_poc_axis_tag {
+        if !self.visible || !self.style.show_poc_axis_tag {
             return;
         }
         let Some(snapshot) = self.single_snapshot_for_ctx(ctx) else {

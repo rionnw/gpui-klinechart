@@ -7,13 +7,63 @@ use gpui_kit::{KeyDownEvent, MouseButton};
 use gpui_klinechart::core::BarStore;
 use gpui_klinechart::{ChartPointerEvent, PointerAction, PointerEventKind};
 
-use crate::error::{OverlayError, ShapeId};
+use crate::error::{OverlayError, ShapeId, validate_finite};
 
 use super::{
     MAX_POLYLINE_POINTS, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle, ShapesPrimitive,
 };
 
 const MAX_HISTORY_LEN: usize = 100;
+const DEFAULT_CALLOUT_TEXT: &str = "Text";
+
+/// OHLC magnet snapping mode for [`ShapesInteractionHelper`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum MagnetMode {
+    /// Disable OHLC magnet snapping.
+    #[default]
+    Off,
+    /// Snap to the nearest bar's closest OHLC price only when it lies within
+    /// `max_distance_px` vertical logical pixels of the cursor (price-pixel
+    /// threshold; `VerticalLine` snaps timestamps only under [`Self::Strong`]).
+    Weak {
+        /// Maximum vertical distance in logical pixels (must be finite and `> 0.0`).
+        max_distance_px: f64,
+    },
+    /// Always snap to the nearest bar's closest OHLC price.
+    Strong,
+}
+
+/// Structured result emitted by [`ShapesInteractionHelper`] pointer and
+/// keyboard outcome handlers for persistence, toolbar sync, and inline editing.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct ShapeInteractionOutcome {
+    /// Pointer action controlling chart pan/zoom and repaint.
+    pub action: PointerAction,
+    /// New active drawing tool if this event changed the tool.
+    pub tool_changed_to: Option<DrawingTool>,
+    /// Committed shape ID created or restored by this event.
+    pub created: Option<ShapeId>,
+    /// Committed shape ID modified by this event.
+    pub modified: Option<ShapeId>,
+    /// Shape ID deleted or undone-from-add by this event.
+    pub deleted: Option<ShapeId>,
+    /// New selection state if `shapes.selected()` changed (reflects draft
+    /// selection/deselection even when `created`/`deleted` are `None`).
+    pub selection_changed: Option<Option<ShapeId>>,
+    /// Shape ID requesting inline text/price editing.
+    pub text_edit_requested: Option<ShapeId>,
+}
+
+impl ShapeInteractionOutcome {
+    /// Returns `true` when this event was handled (`action != PointerAction::Propagate`).
+    #[must_use]
+    pub fn handled(&self) -> bool {
+        self.action != PointerAction::Propagate
+    }
+}
 
 /// Interactive drawing tool mode managed by [`ShapesInteractionHelper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,6 +116,10 @@ pub enum DrawingTool {
     /// pressing `Enter` commits when at least two vertices exist; `Esc` cancels
     /// the draft.
     Polyline,
+    /// 1-click anchored text callout box emitting `text_edit_requested`.
+    TextCallout,
+    /// 1-click eraser that deletes unlocked shapes on click (supports undo/redo).
+    Eraser,
 }
 
 #[derive(Debug, Clone)]
@@ -178,18 +232,85 @@ pub fn snap_anchor_to_store(anchor: ShapeAnchor, store: &BarStore) -> ShapeAncho
     ShapeAnchor::new(bar_ts, best_price)
 }
 
+/// Snaps `anchor` to the nearest bar timestamp in `store` and the closest OHLC
+/// price within `max_distance_px` vertical logical pixels according to
+/// `price_to_y`.
+///
+/// Returns `anchor` unchanged when `store` is empty, `anchor.price` or
+/// `max_distance_px` is invalid, `price_to_y` returns `None` or a non-finite
+/// coordinate, or no OHLC candidate lies within `max_distance_px` pixels.
+#[must_use]
+pub fn snap_anchor_to_store_weak(
+    anchor: ShapeAnchor,
+    store: &BarStore,
+    max_distance_px: f64,
+    price_to_y: impl Fn(f64) -> Option<f64>,
+) -> ShapeAnchor {
+    if store.is_empty()
+        || !anchor.price.is_finite()
+        || !max_distance_px.is_finite()
+        || max_distance_px <= 0.0
+    {
+        return anchor;
+    }
+    let Some(cursor_y) = price_to_y(anchor.price).filter(|y| y.is_finite()) else {
+        return anchor;
+    };
+    let timestamps = store.timestamps();
+    let idx = nearest_bar_index(anchor.timestamp, timestamps);
+    let bar_ts = timestamps[idx];
+    let candidates = [
+        store.opens()[idx],
+        store.highs()[idx],
+        store.lows()[idx],
+        store.closes()[idx],
+    ];
+    let mut best_price = None;
+    let mut best_px_dist = f64::INFINITY;
+    for price in candidates {
+        if !price.is_finite() {
+            continue;
+        }
+        let Some(cand_y) = price_to_y(price).filter(|y| y.is_finite()) else {
+            continue;
+        };
+        let dist = (cand_y - cursor_y).abs();
+        if dist <= max_distance_px && dist < best_px_dist {
+            best_px_dist = dist;
+            best_price = Some(price);
+        }
+    }
+    match best_price {
+        Some(price) => ShapeAnchor::new(bar_ts, price),
+        None => anchor,
+    }
+}
+
 fn maybe_snap_anchor(
     ts: i64,
     price: f64,
     store: Option<&BarStore>,
-    magnet_enabled: bool,
+    magnet_mode: MagnetMode,
+    price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
 ) -> ShapeAnchor {
     let raw = ShapeAnchor::new(ts, price);
-    if magnet_enabled && let Some(store) = store {
-        snap_anchor_to_store(raw, store)
-    } else {
-        raw
+    let Some(store) = store else {
+        return raw;
+    };
+    match magnet_mode {
+        MagnetMode::Off => raw,
+        MagnetMode::Strong => snap_anchor_to_store(raw, store),
+        MagnetMode::Weak { max_distance_px } => {
+            let Some(to_y) = price_to_y else {
+                return raw;
+            };
+            snap_anchor_to_store_weak(raw, store, max_distance_px, to_y)
+        }
     }
+}
+
+fn targets_other_pane(event: &ChartPointerEvent, shapes: &ShapesPrimitive) -> bool {
+    event.pane.is_some() && event.pane.as_ref() != Some(shapes.pane())
 }
 
 fn same_anchor(a: ShapeAnchor, b: ShapeAnchor) -> bool {
@@ -241,16 +362,33 @@ impl DragMode {
 /// keyboard shortcuts (`Esc` cancel/rollback/deselect, `Enter` polyline commit,
 /// `Delete`/`Backspace` removal). Mount inside `KLineChart::set_on_pointer_event`
 /// and `set_on_key_down` for zero-delay single-frame feedback.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ShapesInteractionHelper {
     drag: Option<DragMode>,
     tool: DrawingTool,
     stay_in_drawing_mode: bool,
-    magnet_enabled: bool,
+    magnet_mode: MagnetMode,
+    default_callout_text: String,
     default_style: ShapeStyle,
     placement: Option<PlacementStage>,
     undo_stack: VecDeque<ShapeCommand>,
     redo_stack: VecDeque<ShapeCommand>,
+}
+
+impl Default for ShapesInteractionHelper {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            tool: DrawingTool::Select,
+            stay_in_drawing_mode: false,
+            magnet_mode: MagnetMode::Off,
+            default_callout_text: DEFAULT_CALLOUT_TEXT.to_owned(),
+            default_style: ShapeStyle::default(),
+            placement: None,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+        }
+    }
 }
 
 impl ShapesInteractionHelper {
@@ -260,16 +398,60 @@ impl ShapesInteractionHelper {
         Self::default()
     }
 
-    /// Enables or disables OHLC magnet snapping when using
-    /// [`Self::handle_pointer_event_with_store`].
-    pub fn set_magnet_enabled(&mut self, enabled: bool) {
-        self.magnet_enabled = enabled;
+    /// Returns the active [`MagnetMode`].
+    #[must_use]
+    pub fn magnet_mode(&self) -> MagnetMode {
+        self.magnet_mode
     }
 
-    /// Returns whether OHLC magnet snapping is enabled.
+    /// Atomically validates and sets the active [`MagnetMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if [`MagnetMode::Weak::max_distance_px`] is
+    /// non-finite or `<= 0.0`, leaving the previous mode untouched.
+    pub fn try_set_magnet_mode(&mut self, mode: MagnetMode) -> Result<(), OverlayError> {
+        if let MagnetMode::Weak { max_distance_px } = mode {
+            validate_finite("shapes.magnet.max_distance_px", max_distance_px)?;
+            if max_distance_px <= 0.0 {
+                return Err(OverlayError::InvalidPositiveValue {
+                    field: "shapes.magnet.max_distance_px",
+                    value: max_distance_px as f32,
+                });
+            }
+        }
+        self.magnet_mode = mode;
+        Ok(())
+    }
+
+    /// Enables ([`MagnetMode::Strong`]) or disables ([`MagnetMode::Off`]) OHLC
+    /// magnet snapping when using [`Self::handle_pointer_event_with_store`] or
+    /// [`Self::handle_pointer_event_outcome`].
+    pub fn set_magnet_enabled(&mut self, enabled: bool) {
+        self.magnet_mode = if enabled {
+            MagnetMode::Strong
+        } else {
+            MagnetMode::Off
+        };
+    }
+
+    /// Returns whether OHLC magnet snapping is enabled (`Weak` or `Strong`).
     #[must_use]
     pub fn is_magnet_enabled(&self) -> bool {
-        self.magnet_enabled
+        !matches!(self.magnet_mode, MagnetMode::Off)
+    }
+
+    /// Returns the default text assigned to newly placed
+    /// [`DrawingTool::TextCallout`] shapes.
+    #[must_use]
+    pub fn default_callout_text(&self) -> &str {
+        &self.default_callout_text
+    }
+
+    /// Sets the default text assigned to newly placed
+    /// [`DrawingTool::TextCallout`] shapes.
+    pub fn set_default_callout_text(&mut self, text: impl Into<String>) {
+        self.default_callout_text = text.into();
     }
 
     /// Returns `true` when at least one command can be undone.
@@ -294,64 +476,86 @@ impl ShapesInteractionHelper {
     /// [`ShapeId`] references. Returns `false` while a multi-click draft is in
     /// progress or when the undo stack is empty.
     pub fn undo(&mut self, shapes: &mut ShapesPrimitive) -> bool {
+        self.undo_outcome_inner(shapes).handled()
+    }
+
+    fn undo_outcome_inner(&mut self, shapes: &mut ShapesPrimitive) -> ShapeInteractionOutcome {
+        let mut outcome = ShapeInteractionOutcome::default();
         if self.is_placing() {
-            return false;
+            return outcome;
         }
         let Some(cmd) = self.undo_stack.pop_back() else {
-            return false;
+            return outcome;
         };
         match &cmd {
             ShapeCommand::Add(id, _) => {
                 if self.drag.as_ref().is_some_and(|d| d.shape_id() == *id) {
                     self.drag = None;
                 }
-                shapes.remove(*id);
+                if shapes.remove(*id).is_some() {
+                    outcome.deleted = Some(*id);
+                }
             }
             ShapeCommand::Remove(id, entity) => {
                 shapes.restore_with_id(*id, entity.clone());
                 shapes.set_selected(Some(*id));
+                outcome.created = Some(*id);
             }
             ShapeCommand::Modify { id, before, .. } => {
                 if self.drag.as_ref().is_some_and(|d| d.shape_id() == *id) {
                     self.drag = None;
                 }
-                let _ = shapes.try_update(*id, before.clone());
+                if shapes.try_update(*id, before.clone()).is_ok() {
+                    outcome.modified = Some(*id);
+                }
             }
         }
         self.redo_stack.push_back(cmd);
-        true
+        outcome.action = PointerAction::Consume;
+        outcome
     }
 
     /// Redoes the most recently undone shape mutation while preserving stable
     /// [`ShapeId`] references. Returns `false` while a multi-click draft is in
     /// progress or when the redo stack is empty.
     pub fn redo(&mut self, shapes: &mut ShapesPrimitive) -> bool {
+        self.redo_outcome_inner(shapes).handled()
+    }
+
+    fn redo_outcome_inner(&mut self, shapes: &mut ShapesPrimitive) -> ShapeInteractionOutcome {
+        let mut outcome = ShapeInteractionOutcome::default();
         if self.is_placing() {
-            return false;
+            return outcome;
         }
         let Some(cmd) = self.redo_stack.pop_back() else {
-            return false;
+            return outcome;
         };
         match &cmd {
             ShapeCommand::Add(id, entity) => {
                 shapes.restore_with_id(*id, entity.clone());
                 shapes.set_selected(Some(*id));
+                outcome.created = Some(*id);
             }
             ShapeCommand::Remove(id, _) => {
                 if self.drag.as_ref().is_some_and(|d| d.shape_id() == *id) {
                     self.drag = None;
                 }
-                shapes.remove(*id);
+                if shapes.remove(*id).is_some() {
+                    outcome.deleted = Some(*id);
+                }
             }
             ShapeCommand::Modify { id, after, .. } => {
                 if self.drag.as_ref().is_some_and(|d| d.shape_id() == *id) {
                     self.drag = None;
                 }
-                let _ = shapes.try_update(*id, after.clone());
+                if shapes.try_update(*id, after.clone()).is_ok() {
+                    outcome.modified = Some(*id);
+                }
             }
         }
         self.undo_stack.push_back(cmd);
-        true
+        outcome.action = PointerAction::Consume;
+        outcome
     }
 
     fn record_command(&mut self, cmd: ShapeCommand) {
@@ -473,68 +677,120 @@ impl ShapesInteractionHelper {
     /// `Cmd/Ctrl+Shift+Z` or `Ctrl+Y` redoes; `Delete`/`Backspace` removes the
     /// selected unlocked shape when not placing).
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, shapes: &mut ShapesPrimitive) -> bool {
+        self.handle_key_down_outcome(event, shapes).handled()
+    }
+
+    /// Processes a [`KeyDownEvent`] against `shapes` and returns a structured
+    /// [`ShapeInteractionOutcome`].
+    pub fn handle_key_down_outcome(
+        &mut self,
+        event: &KeyDownEvent,
+        shapes: &mut ShapesPrimitive,
+    ) -> ShapeInteractionOutcome {
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        if (mods.platform || mods.control) && !mods.alt && key.eq_ignore_ascii_case("z") {
-            return if mods.shift {
-                self.redo(shapes)
+        let mut outcome =
+            if (mods.platform || mods.control) && !mods.alt && key.eq_ignore_ascii_case("z") {
+                if mods.shift {
+                    self.redo_outcome_inner(shapes)
+                } else {
+                    self.undo_outcome_inner(shapes)
+                }
+            } else if mods.control && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("y") {
+                self.redo_outcome_inner(shapes)
             } else {
-                self.undo(shapes)
-            };
-        }
-        if mods.control && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("y") {
-            return self.redo(shapes);
-        }
-        match key {
-            "escape" => self.cancel_active(shapes),
-            "enter" => self.commit_polyline_draft(shapes),
-            "delete" | "backspace" => {
-                if self.is_placing() {
-                    return false;
-                }
-                let Some(id) = shapes.selected() else {
-                    return false;
-                };
-                if shapes.get(id).is_some_and(|entity| !entity.locked) {
-                    let initial_before_drag =
-                        if self.drag.as_ref().is_some_and(|d| d.shape_id() == id) {
-                            self.drag.take().map(DragMode::into_initial_entity)
+                match key {
+                    "escape" => ShapeInteractionOutcome {
+                        action: if self.cancel_active(shapes) {
+                            PointerAction::Consume
                         } else {
-                            None
-                        };
-                    if let Some(removed) = shapes.remove(id) {
-                        let recorded = initial_before_drag.unwrap_or(removed);
-                        self.record_command(ShapeCommand::Remove(id, recorded));
+                            PointerAction::Propagate
+                        },
+                        ..ShapeInteractionOutcome::default()
+                    },
+                    "enter" => {
+                        let (handled, created) = self.commit_polyline_draft(shapes);
+                        ShapeInteractionOutcome {
+                            action: if handled {
+                                PointerAction::Consume
+                            } else {
+                                PointerAction::Propagate
+                            },
+                            created,
+                            ..ShapeInteractionOutcome::default()
+                        }
                     }
-                    return true;
+                    "delete" | "backspace" => {
+                        let mut out = ShapeInteractionOutcome::default();
+                        if !self.is_placing()
+                            && let Some(id) = shapes.selected()
+                            && shapes.is_shape_effectively_visible(id)
+                            && shapes.get(id).is_some_and(|entity| !entity.locked)
+                        {
+                            let initial_before_drag =
+                                if self.drag.as_ref().is_some_and(|d| d.shape_id() == id) {
+                                    self.drag.take().map(DragMode::into_initial_entity)
+                                } else {
+                                    None
+                                };
+                            if let Some(removed) = shapes.remove(id) {
+                                let recorded = initial_before_drag.unwrap_or(removed);
+                                self.record_command(ShapeCommand::Remove(id, recorded));
+                                out.deleted = Some(id);
+                            }
+                            out.action = PointerAction::Consume;
+                        }
+                        out
+                    }
+                    _ => ShapeInteractionOutcome::default(),
                 }
-                false
-            }
-            _ => false,
+            };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        outcome
+    }
+
+    fn finalize_outcome(
+        &self,
+        prev_tool: DrawingTool,
+        prev_selected: Option<ShapeId>,
+        shapes: &ShapesPrimitive,
+        outcome: &mut ShapeInteractionOutcome,
+    ) {
+        if self.tool != prev_tool {
+            outcome.tool_changed_to = Some(self.tool);
+        }
+        let next_selected = shapes.selected();
+        if next_selected != prev_selected {
+            outcome.selection_changed = Some(next_selected);
         }
     }
 
-    fn commit_polyline_draft(&mut self, shapes: &mut ShapesPrimitive) -> bool {
+    fn commit_polyline_draft(&mut self, shapes: &mut ShapesPrimitive) -> (bool, Option<ShapeId>) {
         let Some(PlacementStage::Polyline { shape_id, points }) = self.placement.take() else {
-            return false;
+            return (false, None);
         };
         if points.len() < 2 {
             shapes.remove(shape_id);
             self.tool = DrawingTool::Select;
-            return true;
+            return (true, None);
         }
         if matches!(
             shapes.try_update_polyline_draft(shape_id, points),
             Err(OverlayError::ShapeNotFound { .. })
         ) {
             self.clear_stale_placement();
-            return false;
+            return (false, None);
         }
-        if let Some(final_entity) = shapes.get(shape_id).cloned() {
+        let created = if let Some(final_entity) = shapes.get(shape_id).cloned() {
             self.record_command(ShapeCommand::Add(shape_id, final_entity));
-        }
+            Some(shape_id)
+        } else {
+            None
+        };
         self.finish_commit();
-        true
+        (true, created)
     }
 
     /// Processes a [`ChartPointerEvent`] against `shapes` and returns the
@@ -544,35 +800,75 @@ impl ShapesInteractionHelper {
         event: &ChartPointerEvent,
         shapes: &mut ShapesPrimitive,
     ) -> PointerAction {
-        self.handle_pointer_event_inner(event, shapes, None)
+        self.handle_pointer_event_outcome(event, shapes, None, None)
+            .action
     }
 
     /// Processes a [`ChartPointerEvent`] against `shapes`, snapping placement
     /// and handle coordinates to OHLC bars in `store` when
-    /// [`Self::is_magnet_enabled`] is `true`.
+    /// [`Self::is_magnet_enabled`] is `true` (note: [`MagnetMode::Weak`]
+    /// requires `price_to_y` via [`Self::handle_pointer_event_outcome`] and
+    /// safely skips snapping when `price_to_y` is absent).
     pub fn handle_pointer_event_with_store(
         &mut self,
         event: &ChartPointerEvent,
         shapes: &mut ShapesPrimitive,
         store: &BarStore,
     ) -> PointerAction {
-        self.handle_pointer_event_inner(event, shapes, Some(store))
+        self.handle_pointer_event_outcome(event, shapes, Some(store), None)
+            .action
     }
 
-    fn handle_pointer_event_inner(
+    /// Processes a [`ChartPointerEvent`] against `shapes`, optionally using
+    /// `store` and `price_to_y` for [`MagnetMode::Weak`] /
+    /// [`MagnetMode::Strong`] snapping, and returns a structured
+    /// [`ShapeInteractionOutcome`].
+    pub fn handle_pointer_event_outcome(
         &mut self,
         event: &ChartPointerEvent,
         shapes: &mut ShapesPrimitive,
         store: Option<&BarStore>,
-    ) -> PointerAction {
-        if self.tool != DrawingTool::Select || self.placement.is_some() {
-            return self.handle_drawing_pointer_event(event, shapes, store);
-        }
+        price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
+    ) -> ShapeInteractionOutcome {
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
+        let mut outcome = if self.tool != DrawingTool::Select || self.placement.is_some() {
+            self.handle_drawing_pointer_event(event, shapes, store, price_to_y)
+        } else {
+            self.handle_select_pointer_event(event, shapes, store, price_to_y)
+        };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        outcome
+    }
 
+    fn handle_select_pointer_event(
+        &mut self,
+        event: &ChartPointerEvent,
+        shapes: &mut ShapesPrimitive,
+        store: Option<&BarStore>,
+        price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
+    ) -> ShapeInteractionOutcome {
+        let mut outcome = ShapeInteractionOutcome::default();
         match event.kind {
-            PointerEventKind::Down if event.button == Some(MouseButton::Left) => {
+            PointerEventKind::DoubleClick => {
+                if targets_other_pane(event, shapes) {
+                    return outcome;
+                }
                 let parsed = event.hit.as_ref().and_then(|(_, hit)| ShapeHit::parse(hit));
-                match parsed {
+                if let Some(ShapeHit::Body(shape_id)) = parsed
+                    && shapes.is_shape_effectively_visible(shape_id)
+                    && shapes.get(shape_id).is_some_and(|e| !e.locked)
+                {
+                    outcome.action = PointerAction::Consume;
+                    outcome.text_edit_requested = Some(shape_id);
+                }
+            }
+            PointerEventKind::Down if event.button == Some(MouseButton::Left) => {
+                if targets_other_pane(event, shapes) {
+                    return outcome;
+                }
+                let parsed = event.hit.as_ref().and_then(|(_, hit)| ShapeHit::parse(hit));
+                outcome.action = match parsed {
                     Some(ShapeHit::Handle { shape_id, index }) => {
                         shapes.set_selected(Some(shape_id));
                         if let Some(entity) = shapes.get(shape_id).cloned()
@@ -583,9 +879,10 @@ impl ShapesInteractionHelper {
                                 index,
                                 initial_entity: entity,
                             });
-                            return PointerAction::Consume;
+                            PointerAction::Consume
+                        } else {
+                            PointerAction::PropagateAndRepaint
                         }
-                        PointerAction::PropagateAndRepaint
                     }
                     Some(ShapeHit::Body(shape_id)) => {
                         shapes.set_selected(Some(shape_id));
@@ -600,9 +897,10 @@ impl ShapesInteractionHelper {
                                 origin_price: price,
                                 initial_entity: entity,
                             });
-                            return PointerAction::Consume;
+                            PointerAction::Consume
+                        } else {
+                            PointerAction::PropagateAndRepaint
                         }
-                        PointerAction::PropagateAndRepaint
                     }
                     None => {
                         if shapes.selected().is_some() {
@@ -612,19 +910,21 @@ impl ShapesInteractionHelper {
                             PointerAction::Propagate
                         }
                     }
-                }
+                };
             }
             PointerEventKind::Move => {
                 let Some(ref drag) = self.drag else {
-                    return PointerAction::Propagate;
+                    return outcome;
                 };
                 if event.pane.as_ref() != Some(shapes.pane()) {
-                    return PointerAction::Consume;
+                    outcome.action = PointerAction::Consume;
+                    return outcome;
                 }
                 let (Some(ts), Some(price)) =
                     (event.timestamp, event.value.filter(|v| v.is_finite()))
                 else {
-                    return PointerAction::Consume;
+                    outcome.action = PointerAction::Consume;
+                    return outcome;
                 };
                 let shift = event.modifiers.shift;
                 let update_res = match drag {
@@ -633,7 +933,8 @@ impl ShapesInteractionHelper {
                         index,
                         initial_entity,
                     } => {
-                        let snapped = maybe_snap_anchor(ts, price, store, self.magnet_enabled);
+                        let snapped =
+                            maybe_snap_anchor(ts, price, store, self.magnet_mode, price_to_y);
                         let mut updated = initial_entity.clone();
                         apply_handle_drag(
                             &mut updated.kind,
@@ -668,9 +969,9 @@ impl ShapesInteractionHelper {
                 };
                 if matches!(update_res, Err(OverlayError::ShapeNotFound { .. })) {
                     self.drag = None;
-                    return PointerAction::Propagate;
+                    return outcome;
                 }
-                PointerAction::Consume
+                outcome.action = PointerAction::Consume;
             }
             PointerEventKind::Up => {
                 if let Some(drag) = self.drag.take() {
@@ -680,14 +981,14 @@ impl ShapesInteractionHelper {
                         && after != before
                     {
                         self.record_command(ShapeCommand::Modify { id, before, after });
+                        outcome.modified = Some(id);
                     }
-                    PointerAction::Consume
-                } else {
-                    PointerAction::Propagate
+                    outcome.action = PointerAction::Consume;
                 }
             }
-            _ => PointerAction::Propagate,
+            _ => {}
         }
+        outcome
     }
 
     fn finish_commit(&mut self) {
@@ -702,46 +1003,82 @@ impl ShapesInteractionHelper {
         event: &ChartPointerEvent,
         shapes: &mut ShapesPrimitive,
         store: Option<&BarStore>,
-    ) -> PointerAction {
+        price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
+    ) -> ShapeInteractionOutcome {
+        let mut outcome = ShapeInteractionOutcome::default();
         match event.kind {
             PointerEventKind::ContextMenu if self.placement.is_some() => {
                 if let Some(stage) = self.placement.take() {
                     shapes.remove(stage.shape_id());
                 }
                 self.tool = DrawingTool::Select;
-                PointerAction::Consume
+                outcome.action = PointerAction::Consume;
             }
             PointerEventKind::DoubleClick
                 if matches!(self.placement, Some(PlacementStage::Polyline { .. })) =>
             {
-                if self.commit_polyline_draft(shapes) {
-                    PointerAction::Consume
-                } else {
-                    PointerAction::Propagate
+                let (handled, created) = self.commit_polyline_draft(shapes);
+                if handled {
+                    outcome.action = PointerAction::Consume;
+                    outcome.created = created;
                 }
             }
-            PointerEventKind::Up if self.placement.is_some() => PointerAction::Consume,
+            PointerEventKind::Up if self.placement.is_some() => {
+                outcome.action = PointerAction::Consume;
+            }
             PointerEventKind::Down if event.button == Some(MouseButton::Left) => {
                 let in_pane = event.pane.as_ref() == Some(shapes.pane());
                 let valid_coords = event.timestamp.zip(event.value.filter(|v| v.is_finite()));
                 let Some(stage) = self.placement.clone() else {
-                    if !in_pane {
-                        return PointerAction::Propagate;
-                    }
                     let tool = self.tool;
+                    if tool == DrawingTool::Eraser {
+                        if targets_other_pane(event, shapes) {
+                            return outcome;
+                        }
+                        let target = event
+                            .hit
+                            .as_ref()
+                            .and_then(|(_, hit)| match ShapeHit::parse(hit)? {
+                                ShapeHit::Body(id) | ShapeHit::Handle { shape_id: id, .. } => {
+                                    Some(id)
+                                }
+                            });
+                        if let Some(id) = target
+                            && shapes.is_shape_effectively_visible(id)
+                            && shapes.get(id).is_some_and(|entity| !entity.locked)
+                            && let Some(removed) = shapes.remove(id)
+                        {
+                            self.record_command(ShapeCommand::Remove(id, removed));
+                            self.finish_commit();
+                            outcome.action = PointerAction::Consume;
+                            outcome.deleted = Some(id);
+                        }
+                        return outcome;
+                    }
+                    if !in_pane {
+                        return outcome;
+                    }
                     if matches!(
                         tool,
                         DrawingTool::HorizontalLine
                             | DrawingTool::VerticalLine
                             | DrawingTool::HorizontalRay
+                            | DrawingTool::TextCallout
                     ) {
                         let kind = match tool {
                             DrawingTool::HorizontalLine => {
                                 let Some(price) = event.value.filter(|v| v.is_finite()) else {
-                                    return PointerAction::Propagate;
+                                    return outcome;
                                 };
                                 let final_price = if let Some(ts) = event.timestamp {
-                                    maybe_snap_anchor(ts, price, store, self.magnet_enabled).price
+                                    maybe_snap_anchor(
+                                        ts,
+                                        price,
+                                        store,
+                                        self.magnet_mode,
+                                        price_to_y,
+                                    )
+                                    .price
                                 } else {
                                     price
                                 };
@@ -749,9 +1086,9 @@ impl ShapesInteractionHelper {
                             }
                             DrawingTool::VerticalLine => {
                                 let Some(timestamp) = event.timestamp else {
-                                    return PointerAction::Propagate;
+                                    return outcome;
                                 };
-                                let final_ts = if self.magnet_enabled
+                                let final_ts = if self.magnet_mode == MagnetMode::Strong
                                     && let Some(store) = store
                                 {
                                     snap_timestamp_to_store(timestamp, store)
@@ -764,28 +1101,46 @@ impl ShapesInteractionHelper {
                             }
                             DrawingTool::HorizontalRay => {
                                 let Some((ts, price)) = valid_coords else {
-                                    return PointerAction::Propagate;
+                                    return outcome;
                                 };
                                 ShapeKind::HorizontalRay {
                                     anchor: maybe_snap_anchor(
                                         ts,
                                         price,
                                         store,
-                                        self.magnet_enabled,
+                                        self.magnet_mode,
+                                        price_to_y,
                                     ),
+                                }
+                            }
+                            DrawingTool::TextCallout => {
+                                let Some((ts, price)) = valid_coords else {
+                                    return outcome;
+                                };
+                                ShapeKind::TextCallout {
+                                    anchor: maybe_snap_anchor(
+                                        ts,
+                                        price,
+                                        store,
+                                        self.magnet_mode,
+                                        price_to_y,
+                                    ),
+                                    text: self.default_callout_text.clone(),
+                                    fill_color: None,
                                 }
                             }
                             _ => unreachable!(),
                         };
-                        return self.commit_one_click(kind, shapes);
+                        let request_edit = tool == DrawingTool::TextCallout;
+                        return self.commit_one_click(kind, request_edit, shapes);
                     }
                     if tool == DrawingTool::Select {
-                        return PointerAction::Propagate;
+                        return outcome;
                     }
                     let Some((ts, price)) = valid_coords else {
-                        return PointerAction::Propagate;
+                        return outcome;
                     };
-                    let start = maybe_snap_anchor(ts, price, store, self.magnet_enabled);
+                    let start = maybe_snap_anchor(ts, price, store, self.magnet_mode, price_to_y);
                     let mut entity = ShapeEntity::new(draft_kind(tool, start, start, 0.0, start));
                     entity.style = self.default_style.clone();
                     if let Ok(shape_id) = shapes.try_add_selected(entity) {
@@ -801,18 +1156,20 @@ impl ShapesInteractionHelper {
                                 start,
                             }
                         });
-                        return PointerAction::Consume;
+                        outcome.action = PointerAction::Consume;
                     }
-                    return PointerAction::Propagate;
+                    return outcome;
                 };
 
                 if !in_pane {
-                    return PointerAction::Consume;
+                    outcome.action = PointerAction::Consume;
+                    return outcome;
                 }
                 let Some((ts, price)) = valid_coords else {
-                    return PointerAction::Consume;
+                    outcome.action = PointerAction::Consume;
+                    return outcome;
                 };
-                let snapped = maybe_snap_anchor(ts, price, store, self.magnet_enabled);
+                let snapped = maybe_snap_anchor(ts, price, store, self.magnet_mode, price_to_y);
                 match stage {
                     PlacementStage::SecondAnchor {
                         shape_id,
@@ -830,7 +1187,7 @@ impl ShapesInteractionHelper {
                             Err(OverlayError::ShapeNotFound { .. })
                         ) {
                             self.clear_stale_placement();
-                            return PointerAction::Propagate;
+                            return outcome;
                         }
                         if matches!(
                             tool,
@@ -841,13 +1198,15 @@ impl ShapesInteractionHelper {
                                 start,
                                 end,
                             });
-                            return PointerAction::Consume;
+                            outcome.action = PointerAction::Consume;
+                            return outcome;
                         }
                         if let Some(final_entity) = shapes.get(shape_id).cloned() {
                             self.record_command(ShapeCommand::Add(shape_id, final_entity));
+                            outcome.created = Some(shape_id);
                         }
                         self.finish_commit();
-                        PointerAction::Consume
+                        outcome.action = PointerAction::Consume;
                     }
                     PlacementStage::ThirdAnchor {
                         shape_id,
@@ -867,13 +1226,14 @@ impl ShapesInteractionHelper {
                             Err(OverlayError::ShapeNotFound { .. })
                         ) {
                             self.clear_stale_placement();
-                            return PointerAction::Propagate;
+                            return outcome;
                         }
                         if let Some(final_entity) = shapes.get(shape_id).cloned() {
                             self.record_command(ShapeCommand::Add(shape_id, final_entity));
+                            outcome.created = Some(shape_id);
                         }
                         self.finish_commit();
-                        PointerAction::Consume
+                        outcome.action = PointerAction::Consume;
                     }
                     PlacementStage::Polyline {
                         shape_id,
@@ -891,8 +1251,10 @@ impl ShapesInteractionHelper {
                             .is_some_and(|prev| same_anchor(*prev, next_pt));
                         if repeated_last && points.len() >= 2 {
                             self.placement = Some(PlacementStage::Polyline { shape_id, points });
-                            self.commit_polyline_draft(shapes);
-                            return PointerAction::Consume;
+                            let (_, created) = self.commit_polyline_draft(shapes);
+                            outcome.action = PointerAction::Consume;
+                            outcome.created = created;
+                            return outcome;
                         }
                         if points.len() < MAX_POLYLINE_POINTS && !repeated_last {
                             points.push(next_pt);
@@ -906,26 +1268,26 @@ impl ShapesInteractionHelper {
                             Err(OverlayError::ShapeNotFound { .. })
                         ) {
                             self.clear_stale_placement();
-                            return PointerAction::Propagate;
+                            return outcome;
                         }
                         self.placement = Some(PlacementStage::Polyline { shape_id, points });
-                        PointerAction::Consume
+                        outcome.action = PointerAction::Consume;
                     }
                 }
             }
             PointerEventKind::Move => {
                 let Some(stage) = self.placement.clone() else {
-                    return PointerAction::Propagate;
+                    return outcome;
                 };
                 if event.pane.as_ref() != Some(shapes.pane()) {
-                    return PointerAction::Propagate;
+                    return outcome;
                 }
                 let (Some(ts), Some(price)) =
                     (event.timestamp, event.value.filter(|v| v.is_finite()))
                 else {
-                    return PointerAction::Propagate;
+                    return outcome;
                 };
-                let snapped = maybe_snap_anchor(ts, price, store, self.magnet_enabled);
+                let snapped = maybe_snap_anchor(ts, price, store, self.magnet_mode, price_to_y);
                 let update_res = match stage {
                     PlacementStage::SecondAnchor {
                         shape_id,
@@ -974,23 +1336,34 @@ impl ShapesInteractionHelper {
                 };
                 if matches!(update_res, Err(OverlayError::ShapeNotFound { .. })) {
                     self.clear_stale_placement();
-                    return PointerAction::Propagate;
+                    return outcome;
                 }
-                PointerAction::PropagateAndRepaint
+                outcome.action = PointerAction::PropagateAndRepaint;
             }
-            _ => PointerAction::Propagate,
+            _ => {}
         }
+        outcome
     }
 
-    fn commit_one_click(&mut self, kind: ShapeKind, shapes: &mut ShapesPrimitive) -> PointerAction {
+    fn commit_one_click(
+        &mut self,
+        kind: ShapeKind,
+        request_edit: bool,
+        shapes: &mut ShapesPrimitive,
+    ) -> ShapeInteractionOutcome {
         let mut entity = ShapeEntity::new(kind);
         entity.style = self.default_style.clone();
         if let Ok(id) = shapes.try_add_selected(entity.clone()) {
             self.record_command(ShapeCommand::Add(id, entity));
             self.finish_commit();
-            PointerAction::Consume
+            ShapeInteractionOutcome {
+                action: PointerAction::Consume,
+                created: Some(id),
+                text_edit_requested: request_edit.then_some(id),
+                ..ShapeInteractionOutcome::default()
+            }
         } else {
-            PointerAction::Propagate
+            ShapeInteractionOutcome::default()
         }
     }
 
@@ -1029,18 +1402,25 @@ fn draft_kind(
     retracement: ShapeAnchor,
 ) -> ShapeKind {
     match tool {
-        DrawingTool::TrendLine | DrawingTool::Select => ShapeKind::TrendLine {
-            start,
-            end,
-            extend_left: false,
-            extend_right: false,
-        },
+        DrawingTool::TrendLine | DrawingTool::Select | DrawingTool::Eraser => {
+            ShapeKind::TrendLine {
+                start,
+                end,
+                extend_left: false,
+                extend_right: false,
+            }
+        }
         DrawingTool::Ray => ShapeKind::ray(start, end),
         DrawingTool::ExtendedLine => ShapeKind::extended_line(start, end),
         DrawingTool::HorizontalLine => ShapeKind::HorizontalLine { price: start.price },
         DrawingTool::HorizontalRay => ShapeKind::HorizontalRay { anchor: start },
         DrawingTool::VerticalLine => ShapeKind::VerticalLine {
             timestamp: start.timestamp,
+        },
+        DrawingTool::TextCallout => ShapeKind::TextCallout {
+            anchor: start,
+            text: DEFAULT_CALLOUT_TEXT.to_owned(),
+            fill_color: None,
         },
         DrawingTool::Rect => ShapeKind::Rect {
             start,

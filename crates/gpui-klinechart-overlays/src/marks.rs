@@ -132,6 +132,7 @@ impl<'a> MarkHit<'a> {
 #[derive(Debug, Clone)]
 pub struct MarksPrimitive {
     pane: PaneId,
+    visible: bool,
     bar_marks: Vec<BarMark>,
     timescale_marks: Vec<TimescaleMark>,
     hovered_timescale_id: Option<String>,
@@ -158,6 +159,7 @@ impl MarksPrimitive {
         validate_pane(&pane)?;
         Ok(Self {
             pane,
+            visible: true,
             bar_marks: Vec::new(),
             timescale_marks: Vec::new(),
             hovered_timescale_id: None,
@@ -245,6 +247,18 @@ impl MarksPrimitive {
     #[must_use]
     pub fn hovered_bar_mark(&self) -> Option<&str> {
         self.hovered_bar_id.as_deref()
+    }
+
+    /// Returns whether this marks primitive is visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all bar marks, timescale marks, tooltips, hits, and
+    /// autoscale margins owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Returns whether bar marks are painted and hit-testable.
@@ -627,7 +641,10 @@ impl Primitive for MarksPrimitive {
         style: &ChartStyle,
         inverted: bool,
     ) -> (f64, f64) {
-        if visible_range.is_empty() || (!self.show_bar_marks && !self.show_timescale_marks) {
+        if !self.visible
+            || visible_range.is_empty()
+            || (!self.show_bar_marks && !self.show_timescale_marks)
+        {
             return (0.0, 0.0);
         }
         let (Some(first_ts), Some(last_ts)) = (
@@ -672,6 +689,9 @@ impl Primitive for MarksPrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         let mut active_tooltip: Option<(f64, f64, f64, &str)> = None;
 
         if self.show_bar_marks {
@@ -815,6 +835,9 @@ impl Primitive for MarksPrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         match pass {
             PrimitiveHitPass::Plot => {

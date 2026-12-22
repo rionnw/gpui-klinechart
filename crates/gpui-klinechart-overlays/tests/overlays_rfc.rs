@@ -1,0 +1,1915 @@
+//! Tests for overlays RFC features:
+//! - `TradingInteractionHelper` + `TradingAction`
+//! - `ShapesPrimitive` (`try_mutate`, `duplicate`, `set_visibility_filter`, `ShapeEntity` accessors)
+//! - `ShapesInteractionHelper` (`TextCallout`, `Eraser`, double-click edit, `MagnetMode`, `ShapeInteractionOutcome`)
+//! - Visibility parity (`is_visible` / `set_visible`) across all 10 overlay primitives
+
+#[cfg(any(feature = "shapes", feature = "trading"))]
+fn sample_bars() -> Vec<gpui_klinechart::core::Bar> {
+    (0..60)
+        .map(|i| {
+            let base = 100.0 + i as f64 * 0.4;
+            gpui_klinechart::core::Bar::new(
+                1_700_000_000_000 + i * 60_000,
+                base,
+                base + 2.0,
+                base - 2.0,
+                base + 0.5,
+                1_000.0 + i as f64 * 25.0,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "shapes", feature = "trading"))]
+struct Host {
+    chart: gpui_kit::Entity<gpui_klinechart::KLineChart>,
+}
+
+#[cfg(any(feature = "shapes", feature = "trading"))]
+impl gpui_kit::Render for Host {
+    fn render(
+        &mut self,
+        _window: &mut gpui_kit::Window,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::test::TestSupportExt as _;
+        use gpui_kit::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+        div()
+            .id("overlays-rfc-host")
+            .test_support()
+            .size_full()
+            .child(self.chart.clone())
+    }
+}
+
+#[cfg(feature = "trading")]
+mod trading_helper_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, KeyDownEvent, Keystroke, Modifiers, MouseButton, TestAppContext, point,
+        px, size,
+    };
+    use gpui_klinechart::{
+        ChartPointerEvent, KLineChart, PaneId, PointerAction, PointerEventKind, PrimitiveHit,
+    };
+    use gpui_klinechart_overlays::{
+        ExecutionMark, OrderLine, PositionLine, TradeSide, TradingAction, TradingHit,
+        TradingInteractionHelper, TradingPrimitive,
+    };
+
+    use super::{Host, sample_bars};
+
+    fn esc_event() -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "escape".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    fn find_x_for_hit(
+        win: &gpui_kit::AnyWindowHandle,
+        cx: &mut TestAppContext,
+        y: f32,
+        last_hit: &Rc<RefCell<Option<String>>>,
+        predicate: impl Fn(&TradingHit<'_>) -> bool,
+    ) -> Option<f32> {
+        let mut found = None;
+        win.update(cx, |_, window, cx| {
+            let mut x = 860.0_f32;
+            while x >= 100.0 {
+                last_hit.borrow_mut().take();
+                window.pointer_move(point(px(x), px(y)), None, cx);
+                let hit_str = last_hit.borrow().clone();
+                if let Some(raw) = hit_str {
+                    let ph = gpui_klinechart::PrimitiveHit::new(raw, None);
+                    if let Some(th) = TradingHit::parse(&ph)
+                        && predicate(&th)
+                    {
+                        found = Some(x);
+                        break;
+                    }
+                }
+                x -= 4.0;
+            }
+        })
+        .unwrap();
+        found
+    }
+
+    #[gpui_kit::test]
+    fn trading_helper_drag_snap_rollback_buttons_and_external_delete(cx: &mut TestAppContext) {
+        let bars = sample_bars();
+        let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
+        let ord_drag_price = bars[30].close;
+        let ord_fixed_price = bars[10].close;
+        let pos_price = bars[20].close;
+        let pos_locked_price = bars[40].close;
+        {
+            let mut t = trading.borrow_mut();
+            t.set_include_in_autoscale(true);
+            t.try_upsert_order(
+                OrderLine::new("ord:drag", TradeSide::Buy, ord_drag_price)
+                    .with_quantity_text("1.0")
+                    .with_label("LMT")
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
+            .unwrap();
+            t.try_upsert_order(
+                OrderLine::new("ord:fixed", TradeSide::Sell, ord_fixed_price)
+                    .with_quantity_text("2.0")
+                    .with_label("FIX")
+                    .with_draggable(false)
+                    .with_cancellable(false),
+            )
+            .unwrap();
+            t.try_upsert_position(
+                PositionLine::new("pos:open", TradeSide::Buy, pos_price)
+                    .with_quantity_text("1.0")
+                    .with_pnl_text("+15.0")
+                    .with_closable(true)
+                    .with_reversible(true),
+            )
+            .unwrap();
+            t.try_upsert_position(
+                PositionLine::new("pos:locked", TradeSide::Sell, pos_locked_price)
+                    .with_quantity_text("0.5")
+                    .with_pnl_text("-5.0")
+                    .with_closable(false)
+                    .with_reversible(false),
+            )
+            .unwrap();
+            t.try_set_executions(vec![
+                ExecutionMark::new(
+                    "exec:1",
+                    bars[25].timestamp,
+                    TradeSide::Buy,
+                    bars[25].low - 0.2,
+                )
+                .with_quantity_text("0.5"),
+            ])
+            .unwrap();
+        }
+
+        let helper = Rc::new(RefCell::new(TradingInteractionHelper::new()));
+        assert!(!helper.borrow().is_dragging());
+        assert_eq!(helper.borrow().dragging_order_id(), None);
+        assert_eq!(helper.borrow().dragging_original_price(), None);
+        assert!(format!("{:?}", helper.borrow()).contains("TradingInteractionHelper"));
+
+        let actions = Rc::new(RefCell::new(Vec::<TradingAction>::new()));
+        let last_action = Rc::new(RefCell::new(None::<PointerAction>));
+        let last_hit = Rc::new(RefCell::new(None::<String>));
+        let event_template = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let snap_bad = Arc::new(AtomicBool::new(false));
+
+        let snap_bad_fn = snap_bad.clone();
+        helper.borrow_mut().set_price_snap(Some(Arc::new(move |p| {
+            if snap_bad_fn.load(Ordering::Relaxed) {
+                f64::NAN
+            } else {
+                (p * 2.0).round() * 0.5
+            }
+        })));
+
+        let t_ptr = trading.clone();
+        let h_ptr = helper.clone();
+        let a_ptr = actions.clone();
+        let la_ptr = last_action.clone();
+        let lh_ptr = last_hit.clone();
+        let tpl_ptr = event_template.clone();
+        let t_key = trading.clone();
+        let h_key = helper.clone();
+        let a_key = actions.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_primitive(Box::new(trading.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.hit.is_some() || tpl_ptr.borrow().is_none() {
+                        *tpl_ptr.borrow_mut() = Some(ev.clone());
+                    }
+                    if let Some((_, ref hit)) = ev.hit {
+                        *lh_ptr.borrow_mut() = Some(hit.part_id.to_string());
+                    }
+                    let (pa, ta) = {
+                        let mut t = t_ptr.borrow_mut();
+                        h_ptr.borrow_mut().handle_pointer_event(ev, &mut t)
+                    };
+                    *la_ptr.borrow_mut() = Some(pa);
+                    if let Some(action) = ta {
+                        a_ptr.borrow_mut().push(action);
+                    }
+                    pa
+                })));
+                chart.set_on_key_down(Some(Rc::new(move |ev| {
+                    let (handled, ta) = {
+                        let mut t = t_key.borrow_mut();
+                        h_key.borrow_mut().handle_key_down(ev, &mut t)
+                    };
+                    if let Some(action) = ta {
+                        a_key.borrow_mut().push(action);
+                    }
+                    handled
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+
+        let (drag_y, fixed_y, pos_y, locked_pos_y) = win
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let c = chart.read(cx);
+                (
+                    c.value_to_y(&PaneId::Main, ord_drag_price).unwrap() as f32,
+                    c.value_to_y(&PaneId::Main, ord_fixed_price).unwrap() as f32,
+                    c.value_to_y(&PaneId::Main, pos_price).unwrap() as f32,
+                    c.value_to_y(&PaneId::Main, pos_locked_price).unwrap() as f32,
+                )
+            })
+            .unwrap();
+
+        // 1. Focus chart and confirm idle Esc returns (false, None).
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(120.0), px(80.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(120.0), px(80.0)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_key_down(&esc_event(), &mut trading.borrow_mut()),
+            (false, None)
+        );
+
+        // 2. Non-draggable order body propagates without starting a drag.
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(fixed_y)), MouseButton::Left, cx);
+            window.pointer_up(point(px(200.0), px(fixed_y)), MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert!(!helper.borrow().is_dragging());
+        assert_eq!(*last_action.borrow(), Some(PointerAction::Propagate));
+
+        // 3. Draggable order: drag with tick snapping -> drop emits OrderMoved.
+        actions.borrow_mut().clear();
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(drag_y)), MouseButton::Left, cx);
+            assert!(helper.borrow().is_dragging());
+            assert_eq!(helper.borrow().dragging_order_id(), Some("ord:drag"));
+            window.pointer_move(
+                point(px(200.0), px(drag_y - 36.0)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            window.pointer_up(point(px(200.0), px(drag_y - 36.0)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(!helper.borrow().is_dragging());
+        let snapped_price = trading
+            .borrow()
+            .orders()
+            .iter()
+            .find(|o| o.id == "ord:drag")
+            .unwrap()
+            .price;
+        assert!(((snapped_price * 2.0) - (snapped_price * 2.0).round()).abs() < 1e-9);
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[TradingAction::OrderMoved {
+                order_id: "ord:drag".to_owned(),
+                original_price: ord_drag_price,
+                new_price: snapped_price,
+            }]
+        );
+
+        // 4. Drop at same price emits NO OrderMoved.
+        actions.borrow_mut().clear();
+        let cur_y = win
+            .update(cx, |_, _, cx| {
+                chart
+                    .read(cx)
+                    .value_to_y(&PaneId::Main, snapped_price)
+                    .unwrap() as f32
+            })
+            .unwrap();
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            window.pointer_up(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(actions.borrow().is_empty());
+
+        // 5. Non-finite snap result falls back to raw finite price; Esc restores original.
+        actions.borrow_mut().clear();
+        snap_bad.store(true, Ordering::Relaxed);
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            window.pointer_move(
+                point(px(200.0), px(cur_y - 28.0)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            let live_price = trading
+                .borrow()
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:drag")
+                .unwrap()
+                .price;
+            assert!(live_price.is_finite());
+            assert!((live_price - snapped_price).abs() > 0.1);
+            window.key_down("escape", false, cx);
+            window.pointer_up(point(px(200.0), px(cur_y - 28.0)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        snap_bad.store(false, Ordering::Relaxed);
+        let restored = trading
+            .borrow()
+            .orders()
+            .iter()
+            .find(|o| o.id == "ord:drag")
+            .unwrap()
+            .price;
+        assert!((restored - snapped_price).abs() <= 1e-12);
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[TradingAction::OrderMoveCancelled {
+                order_id: "ord:drag".to_owned(),
+                original_price: snapped_price,
+            }]
+        );
+
+        // 6. Right-click (ContextMenu) during drag cancels and restores original price.
+        actions.borrow_mut().clear();
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            window.pointer_move(
+                point(px(200.0), px(cur_y + 24.0)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            window.pointer_down(point(px(200.0), px(cur_y + 24.0)), MouseButton::Right, cx);
+            window.pointer_up(point(px(200.0), px(cur_y + 24.0)), MouseButton::Right, cx);
+            window.pointer_up(point(px(200.0), px(cur_y + 24.0)), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let after_ctx = trading
+            .borrow()
+            .orders()
+            .iter()
+            .find(|o| o.id == "ord:drag")
+            .unwrap()
+            .price;
+        assert!((after_ctx - snapped_price).abs() <= 1e-12);
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[TradingAction::OrderMoveCancelled {
+                order_id: "ord:drag".to_owned(),
+                original_price: snapped_price,
+            }]
+        );
+
+        // 7. Cancel, Close, and Reverse inline buttons emit actions WITHOUT mutating state.
+        let cancel_x = find_x_for_hit(&win, cx, cur_y, &last_hit, |th| {
+            matches!(th, TradingHit::OrderCancel("ord:drag"))
+        })
+        .expect("order cancel button hit");
+        let close_x = find_x_for_hit(&win, cx, pos_y, &last_hit, |th| {
+            matches!(th, TradingHit::PositionClose("pos:open"))
+        })
+        .expect("position close button hit");
+        let reverse_x = find_x_for_hit(&win, cx, pos_y, &last_hit, |th| {
+            matches!(th, TradingHit::PositionReverse("pos:open"))
+        })
+        .expect("position reverse button hit");
+
+        actions.borrow_mut().clear();
+        win.update(cx, |_, window, cx| {
+            for pt in [
+                point(px(cancel_x), px(cur_y)),
+                point(px(close_x), px(pos_y)),
+                point(px(reverse_x), px(pos_y)),
+                // Non-actionable position body propagates.
+                point(px(200.0), px(locked_pos_y)),
+            ] {
+                window.pointer_down(pt, MouseButton::Left, cx);
+                window.pointer_up(pt, MouseButton::Left, cx);
+            }
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[
+                TradingAction::OrderCancelClicked {
+                    order_id: "ord:drag".to_owned(),
+                },
+                TradingAction::PositionCloseClicked {
+                    position_id: "pos:open".to_owned(),
+                },
+                TradingAction::PositionReverseClicked {
+                    position_id: "pos:open".to_owned(),
+                },
+            ]
+        );
+        // Host owns removal/reversal: items remain untouched.
+        assert_eq!(trading.borrow().orders().len(), 2);
+        assert_eq!(trading.borrow().positions().len(), 2);
+        assert_eq!(trading.borrow().positions()[0].side, TradeSide::Buy);
+
+        // 8. Order deleted mid-drag: Move clears drag and propagates; Esc returns (true, None).
+        actions.borrow_mut().clear();
+        win.update(cx, |_, window, cx| {
+            window.pointer_down(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            assert!(helper.borrow().is_dragging());
+            trading.borrow_mut().remove_order("ord:drag");
+            window.pointer_move(
+                point(px(200.0), px(cur_y - 10.0)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            assert!(!helper.borrow().is_dragging());
+            assert_eq!(*last_action.borrow(), Some(PointerAction::Propagate));
+            window.pointer_up(point(px(200.0), px(cur_y - 10.0)), MouseButton::Left, cx);
+        })
+        .unwrap();
+
+        // Re-add and verify Escape after external deletion returns (true, None).
+        trading
+            .borrow_mut()
+            .try_upsert_order(
+                OrderLine::new("ord:tmp", TradeSide::Buy, snapped_price)
+                    .with_label("TMP")
+                    .with_draggable(true),
+            )
+            .unwrap();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_down(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+            assert!(helper.borrow().is_dragging());
+            trading.borrow_mut().remove_order("ord:tmp");
+            let res = helper
+                .borrow_mut()
+                .handle_key_down(&esc_event(), &mut trading.borrow_mut());
+            assert_eq!(res, (true, None));
+            assert!(!helper.borrow().is_dragging());
+            window.pointer_up(point(px(200.0), px(cur_y)), MouseButton::Left, cx);
+        })
+        .unwrap();
+
+        // 9. Hidden trading primitive ignores idle hits cleanly.
+        trading.borrow_mut().set_visible(false);
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_down(point(px(200.0), px(fixed_y)), MouseButton::Left, cx);
+            assert!(!helper.borrow().is_dragging());
+            window.pointer_up(point(px(200.0), px(fixed_y)), MouseButton::Left, cx);
+        })
+        .unwrap();
+        trading.borrow_mut().set_visible(true);
+
+        // 10. Direct synthetic checks: Leave mid-drag, cancel_drag states, and
+        //     mid-drag visibility/shows_orders/draggable guards on Move and Up.
+        trading
+            .borrow_mut()
+            .try_upsert_order(
+                OrderLine::new("ord:tmp", TradeSide::Buy, snapped_price)
+                    .with_label("TMP")
+                    .with_draggable(true),
+            )
+            .unwrap();
+        let hit_ev_tpl = event_template
+            .borrow()
+            .clone()
+            .expect("captured real ChartPointerEvent");
+        let prim_id = hit_ev_tpl.hit.as_ref().expect("captured hit event").0;
+        let mk = |kind: PointerEventKind,
+                  button: Option<MouseButton>,
+                  value: Option<f64>,
+                  hit: Option<&str>| {
+            let mut ev = hit_ev_tpl.clone();
+            ev.kind = kind;
+            ev.button = button;
+            ev.pane = Some(PaneId::Main);
+            ev.value = value;
+            ev.hit = hit.map(|h| (prim_id, PrimitiveHit::new(h.to_owned(), None)));
+            ev
+        };
+
+        // Idle cancel_drag returns None.
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            None
+        );
+
+        // Leave mid-drag consumes without cancelling drag.
+        let down = mk(
+            PointerEventKind::Down,
+            Some(MouseButton::Left),
+            Some(snapped_price),
+            Some("trading:order:ord:tmp:body"),
+        );
+        let mv = mk(
+            PointerEventKind::Move,
+            Some(MouseButton::Left),
+            Some(snapped_price + 2.0),
+            None,
+        );
+        let leave = mk(PointerEventKind::Leave, None, None, None);
+        let up = mk(
+            PointerEventKind::Up,
+            Some(MouseButton::Left),
+            Some(snapped_price + 2.0),
+            None,
+        );
+
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&down, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert_eq!(
+            helper.borrow().dragging_original_price(),
+            Some(snapped_price)
+        );
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&leave, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        assert!(helper.borrow().is_dragging());
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            Some(TradingAction::OrderMoveCancelled {
+                order_id: "ord:tmp".to_owned(),
+                original_price: snapped_price,
+            })
+        );
+        assert_eq!(helper.borrow().dragging_original_price(), None);
+        assert_eq!(
+            trading
+                .borrow()
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .price,
+            snapped_price
+        );
+
+        // Mid-drag guard: set_visible(false) on Move cancels and restores.
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&down, &mut trading.borrow_mut()),
+            (PointerAction::Consume, None)
+        );
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        trading.borrow_mut().set_visible(false);
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        trading.borrow_mut().set_visible(true);
+
+        // Mid-drag guard: set_show_orders(false) on Up cancels and restores.
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        trading.borrow_mut().set_show_orders(false);
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&up, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        trading.borrow_mut().set_show_orders(true);
+
+        // Mid-drag guard: order.draggable = false on Move cancels and restores.
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&mv, &mut trading.borrow_mut());
+        {
+            let mut t = trading.borrow_mut();
+            let mut ord = t
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .clone();
+            ord.draggable = false;
+            t.try_upsert_order(ord).unwrap();
+        }
+        assert_eq!(
+            helper
+                .borrow_mut()
+                .handle_pointer_event(&mv, &mut trading.borrow_mut()),
+            (
+                PointerAction::Consume,
+                Some(TradingAction::OrderMoveCancelled {
+                    order_id: "ord:tmp".to_owned(),
+                    original_price: snapped_price,
+                })
+            )
+        );
+        assert!(!helper.borrow().is_dragging());
+        // cancel_drag after external deletion returns None and clears drag.
+        {
+            let mut t = trading.borrow_mut();
+            let mut ord = t
+                .orders()
+                .iter()
+                .find(|o| o.id == "ord:tmp")
+                .unwrap()
+                .clone();
+            ord.draggable = true;
+            t.try_upsert_order(ord).unwrap();
+        }
+        let _ = helper
+            .borrow_mut()
+            .handle_pointer_event(&down, &mut trading.borrow_mut());
+        trading.borrow_mut().remove_order("ord:tmp");
+        assert_eq!(
+            helper.borrow_mut().cancel_drag(&mut trading.borrow_mut()),
+            None
+        );
+        assert!(!helper.borrow().is_dragging());
+    }
+}
+
+#[cfg(feature = "shapes")]
+mod shapes_rfc_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::test::{ClickOptions, TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, KeyDownEvent, Keystroke, Modifiers, MouseButton, TestAppContext, point,
+        px, size,
+    };
+    use gpui_klinechart::core::{Bar, BarStore, ChartModel};
+    use gpui_klinechart::{
+        ChartPointerEvent, ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind,
+        Primitive, PrimitiveHit,
+    };
+    use gpui_klinechart_overlays::{
+        DrawingTool, MagnetMode, OverlayError, ShapeAnchor, ShapeEntity, ShapeInteractionOutcome,
+        ShapeKind, ShapeStyle, ShapesInteractionHelper, ShapesPrimitive, snap_anchor_to_store_weak,
+    };
+
+    use super::{Host, sample_bars};
+
+    fn key_event(key: &str, platform: bool, control: bool, shift: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform,
+                    control,
+                    shift,
+                    ..Modifiers::default()
+                },
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn shape_entity_accessors_try_mutate_and_duplicate() {
+        let fill = Color::from_rgb_hex(0x112233);
+        let fill2 = Color::from_rgb_hex(0x445566);
+        let a = ShapeAnchor::new(100, 10.0);
+        let b = ShapeAnchor::new(200, 20.0);
+        let c = ShapeAnchor::new(300, 15.0);
+
+        let all_kinds = vec![
+            ShapeKind::TrendLine {
+                start: a,
+                end: b,
+                extend_left: false,
+                extend_right: false,
+            },
+            ShapeKind::HorizontalRay { anchor: a },
+            ShapeKind::HorizontalLine { price: 10.0 },
+            ShapeKind::VerticalLine { timestamp: 100 },
+            ShapeKind::Rect {
+                start: a,
+                end: b,
+                fill_color: Some(fill),
+                border_color: None,
+                border_width: 1.5,
+            },
+            ShapeKind::ParallelChannel {
+                start: a,
+                end: b,
+                offset_price: 5.0,
+                fill_color: Some(fill),
+            },
+            ShapeKind::FibRetracement {
+                start: a,
+                end: b,
+                levels: vec![0.0, 1.0],
+                extend_right: false,
+            },
+            ShapeKind::FibExtension {
+                start: a,
+                end: b,
+                retracement: c,
+                levels: vec![0.0, 1.0],
+                extend_right: true,
+            },
+            ShapeKind::TextCallout {
+                anchor: a,
+                text: "Initial".to_owned(),
+                fill_color: Some(fill),
+            },
+            ShapeKind::PriceDateRange {
+                start: a,
+                end: b,
+                fill_color: Some(fill),
+                show_price_delta: true,
+                show_percent: true,
+                show_bars: true,
+                show_duration: true,
+            },
+            ShapeKind::long_position(a, c, b),
+            ShapeKind::arrow(a, b),
+            ShapeKind::polyline(vec![a, b]),
+        ];
+
+        for kind in all_kinds {
+            let mut entity = ShapeEntity::new(kind.clone());
+            let expects_fill = matches!(
+                kind,
+                ShapeKind::Rect { .. }
+                    | ShapeKind::ParallelChannel { .. }
+                    | ShapeKind::TextCallout { .. }
+                    | ShapeKind::PriceDateRange { .. }
+            );
+            assert_eq!(entity.fill_color(), expects_fill.then_some(fill));
+            assert_eq!(entity.set_fill_color(Some(fill2)), expects_fill);
+            assert_eq!(entity.fill_color(), expects_fill.then_some(fill2));
+
+            let is_callout = matches!(kind, ShapeKind::TextCallout { .. });
+            if is_callout {
+                assert_eq!(entity.label_text(), Some("Initial"));
+                entity.set_label_text(None);
+                assert_eq!(entity.label_text(), Some(""));
+                entity.set_label_text(Some("Updated".to_owned()));
+                assert_eq!(entity.label_text(), Some("Updated"));
+            } else {
+                assert_eq!(entity.label_text(), None);
+                entity.set_label_text(Some("Note".to_owned()));
+                assert_eq!(entity.label_text(), Some("Note"));
+                assert_eq!(entity.style.label.as_deref(), Some("Note"));
+                entity.set_label_text(None);
+                assert_eq!(entity.label_text(), None);
+            }
+
+            let expects_horiz = matches!(
+                kind,
+                ShapeKind::HorizontalLine { .. } | ShapeKind::HorizontalRay { .. }
+            );
+            assert_eq!(entity.horizontal_price(), expects_horiz.then_some(10.0));
+            assert!(!entity.set_horizontal_price(f64::NAN));
+            assert_eq!(entity.horizontal_price(), expects_horiz.then_some(10.0));
+            assert_eq!(entity.set_horizontal_price(42.5), expects_horiz);
+            assert_eq!(entity.horizontal_price(), expects_horiz.then_some(42.5));
+        }
+
+        // Atomic try_mutate and duplicate.
+        let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+        let id = shapes
+            .try_add_selected(
+                ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 })
+                    .with_style(ShapeStyle::default().with_width(2.0)),
+            )
+            .unwrap();
+
+        let called = Cell::new(false);
+        // Invalid mutation rolls back atomically.
+        assert!(matches!(
+            shapes.try_mutate(id, |e| {
+                e.style.width = -3.0;
+                e.set_horizontal_price(999.0);
+            }),
+            Err(OverlayError::InvalidPositiveValue {
+                field: "shape.width",
+                ..
+            })
+        ));
+        assert_eq!(shapes.get(id).unwrap().style.width, 2.0);
+        assert_eq!(shapes.get(id).unwrap().horizontal_price(), Some(100.0));
+
+        // Valid mutation commits atomically.
+        shapes
+            .try_mutate(id, |e| {
+                assert!(e.set_horizontal_price(105.0));
+                e.style.width = 3.5;
+            })
+            .unwrap();
+        assert_eq!(shapes.get(id).unwrap().horizontal_price(), Some(105.0));
+        assert_eq!(shapes.get(id).unwrap().style.width, 3.5);
+
+        // Missing ID returns ShapeNotFound without running closure.
+        shapes.remove(id);
+        assert!(matches!(
+            shapes.try_mutate(id, |_| called.set(true)),
+            Err(OverlayError::ShapeNotFound { shape_id }) if shape_id == id
+        ));
+        assert!(!called.get());
+
+        let orig = shapes
+            .try_add_selected(ShapeEntity::new(ShapeKind::HorizontalLine { price: 50.0 }))
+            .unwrap();
+        let dup = shapes.duplicate(orig).unwrap();
+        assert_ne!(orig, dup);
+        assert_eq!(shapes.selected(), Some(orig));
+        assert_eq!(shapes.get(dup), shapes.get(orig));
+        assert_eq!(shapes.duplicate(id), None);
+    }
+
+    #[test]
+    fn magnet_mode_validation_and_weak_pixel_threshold() {
+        let mut store = BarStore::new();
+        // open=low=90, high=110, close=105 so close is the unique nearest OHLC near 102..104.
+        store
+            .try_append(Bar::new(1_000, 90.0, 110.0, 90.0, 105.0, 10.0).unwrap())
+            .unwrap();
+        let price_to_y = |p: f64| Some(500.0 - p * 2.0); // 2 px per price unit
+
+        // Inside threshold (cursor 104.0 -> 2px from close 105.0 <= 6px).
+        assert_eq!(
+            snap_anchor_to_store_weak(ShapeAnchor::new(900, 104.0), &store, 6.0, price_to_y),
+            ShapeAnchor::new(1_000, 105.0)
+        );
+        // Exact boundary (cursor 102.0 -> 6px from close 105.0 == 6px).
+        assert_eq!(
+            snap_anchor_to_store_weak(ShapeAnchor::new(900, 102.0), &store, 6.0, price_to_y),
+            ShapeAnchor::new(1_000, 105.0)
+        );
+        // Outside threshold (cursor 101.9 -> 6.2px from close 105.0 > 6px).
+        let far = ShapeAnchor::new(900, 101.9);
+        assert_eq!(snap_anchor_to_store_weak(far, &store, 6.0, price_to_y), far);
+        // None / non-finite projection and empty store leave anchor untouched.
+        assert_eq!(snap_anchor_to_store_weak(far, &store, 6.0, |_| None), far);
+        assert_eq!(
+            snap_anchor_to_store_weak(far, &store, 6.0, |_| Some(f64::NAN)),
+            far
+        );
+        assert_eq!(
+            snap_anchor_to_store_weak(far, &BarStore::new(), 6.0, price_to_y),
+            far
+        );
+        assert_eq!(snap_anchor_to_store_weak(far, &store, 0.0, price_to_y), far);
+
+        let mut helper = ShapesInteractionHelper::new();
+        assert_eq!(helper.magnet_mode(), MagnetMode::Off);
+        assert!(!helper.is_magnet_enabled());
+        helper.set_magnet_enabled(true);
+        assert_eq!(helper.magnet_mode(), MagnetMode::Strong);
+        assert!(helper.is_magnet_enabled());
+        helper.set_magnet_enabled(false);
+        assert_eq!(helper.magnet_mode(), MagnetMode::Off);
+        assert!(
+            helper
+                .try_set_magnet_mode(MagnetMode::Weak {
+                    max_distance_px: 12.0
+                })
+                .is_ok()
+        );
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                helper
+                    .try_set_magnet_mode(MagnetMode::Weak {
+                        max_distance_px: bad
+                    })
+                    .is_err()
+            );
+        }
+        // Failed validations must leave previous valid mode untouched.
+        assert_eq!(
+            helper.magnet_mode(),
+            MagnetMode::Weak {
+                max_distance_px: 12.0
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn shapes_callout_eraser_double_click_outcome_weak_magnet_and_visibility_filter(
+        cx: &mut TestAppContext,
+    ) {
+        let bars = sample_bars();
+        let mut store = BarStore::new();
+        store.try_replace_all(&bars).unwrap();
+        let store = Rc::new(store);
+
+        let shapes = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        shapes.borrow_mut().set_show_axis_labels(true);
+        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+        let outcomes = Rc::new(RefCell::new(Vec::<ShapeInteractionOutcome>::new()));
+        let event_template = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let provide_price_to_y = Rc::new(RefCell::new(true));
+
+        let s_ptr = shapes.clone();
+        let h_ptr = helper.clone();
+        let bs_ptr = store.clone();
+        let o_ptr = outcomes.clone();
+        let tpl_ptr = event_template.clone();
+        let pty_ptr = provide_price_to_y.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_primitive(Box::new(shapes.clone()), cx)
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.hit.is_some() || tpl_ptr.borrow().is_none() {
+                        *tpl_ptr.borrow_mut() = Some(ev.clone());
+                    }
+                    let price_to_y_fn = |p: f64| Some(500.0 - p * 2.0);
+                    let to_y: Option<&dyn Fn(f64) -> Option<f64>> = if *pty_ptr.borrow() {
+                        Some(&price_to_y_fn)
+                    } else {
+                        None
+                    };
+                    let outcome = {
+                        let mut s = s_ptr.borrow_mut();
+                        h_ptr.borrow_mut().handle_pointer_event_outcome(
+                            ev,
+                            &mut s,
+                            Some(&bs_ptr),
+                            to_y,
+                        )
+                    };
+                    let action = outcome.action;
+                    if outcome.handled()
+                        || outcome.tool_changed_to.is_some()
+                        || outcome.selection_changed.is_some()
+                        || outcome.text_edit_requested.is_some()
+                    {
+                        o_ptr.borrow_mut().push(outcome);
+                    }
+                    action
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. TextCallout 1-click placement emits created + text_edit_requested.
+            let target_x = chart.read(cx).time_to_x(bars[30].timestamp).unwrap() as f32;
+            let target_y = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, bars[30].close)
+                .unwrap() as f32;
+            assert_eq!(helper.borrow().default_callout_text(), "Text");
+            helper.borrow_mut().set_default_callout_text("Breakout!");
+            {
+                let mut s = shapes.borrow_mut();
+                helper
+                    .borrow_mut()
+                    .set_tool(DrawingTool::TextCallout, &mut s);
+            }
+            outcomes.borrow_mut().clear();
+            window.pointer_down(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            window.pointer_up(point(px(target_x), px(target_y)), MouseButton::Left, cx);
+            window.render_frame(cx);
+            let callout_id = shapes.borrow().selected().unwrap();
+            assert_eq!(
+                shapes.borrow().get(callout_id).unwrap().label_text(),
+                Some("Breakout!")
+            );
+            assert!(outcomes.borrow().iter().any(|o| {
+                o.created == Some(callout_id)
+                    && o.text_edit_requested == Some(callout_id)
+                    && o.tool_changed_to == Some(DrawingTool::Select)
+                    && o.selection_changed == Some(Some(callout_id))
+                    && o.action == PointerAction::Consume
+            }));
+
+            // 2. Verify DoubleClick on locked shape body does not request editing.
+            shapes
+                .borrow_mut()
+                .try_mutate(callout_id, |e| e.locked = true)
+                .unwrap();
+            outcomes.borrow_mut().clear();
+            window.click_with_options(
+                "overlays-rfc-host",
+                ClickOptions::new()
+                    .with_offset(point(px(target_x), px(target_y)))
+                    .with_count(1),
+                cx,
+            );
+            window.click_with_options(
+                "overlays-rfc-host",
+                ClickOptions::new()
+                    .with_offset(point(px(target_x), px(target_y)))
+                    .with_count(2),
+                cx,
+            );
+            assert!(
+                outcomes
+                    .borrow()
+                    .iter()
+                    .all(|o| o.text_edit_requested.is_none()),
+                "locked shape must not request text edit: {:?}",
+                outcomes.borrow()
+            );
+            shapes
+                .borrow_mut()
+                .try_mutate(callout_id, |e| e.locked = false)
+                .unwrap();
+
+            // 3. Visibility filter hides shape without mutating entity.visible.
+            shapes
+                .borrow_mut()
+                .set_visibility_filter(Some(Arc::new(move |id, _| id != callout_id)));
+            assert!(shapes.borrow().has_visibility_filter());
+            assert!(shapes.borrow().get(callout_id).unwrap().visible);
+            assert!(!shapes.borrow().is_shape_effectively_visible(callout_id));
+            shapes
+                .borrow_mut()
+                .try_mutate(callout_id, |e| e.include_in_autoscale = true)
+                .unwrap();
+            let model = ChartModel::default();
+            assert_eq!(shapes.borrow().autoscale_info(&model, 0..10), None);
+            assert_eq!(
+                shapes
+                    .borrow()
+                    .autoscale_margins(&model, 0..10, &ChartStyle::dark(), false),
+                (0.0, 0.0)
+            );
+            window.render_frame(cx);
+            // Filtered shape must NOT be hit-testable via Eraser.
+            let ShapeKind::TextCallout { anchor, .. } =
+                shapes.borrow().get(callout_id).unwrap().kind.clone()
+            else {
+                panic!("expected TextCallout");
+            };
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Eraser, &mut s);
+            }
+            let fx = chart.read(cx).time_to_x(anchor.timestamp).unwrap() as f32;
+            let fy = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, anchor.price)
+                .unwrap() as f32;
+            window.pointer_down(point(px(fx), px(fy)), MouseButton::Left, cx);
+            window.pointer_up(point(px(fx), px(fy)), MouseButton::Left, cx);
+            assert!(shapes.borrow().get(callout_id).is_some());
+
+            // Clear visibility filter -> shape is visible and erasable again.
+            shapes.borrow_mut().set_visibility_filter(None);
+            assert!(!shapes.borrow().has_visibility_filter());
+            assert!(shapes.borrow().is_shape_effectively_visible(callout_id));
+            assert!(shapes.borrow().autoscale_info(&model, 0..10).is_some());
+            window.render_frame(cx);
+
+            // 4. Eraser deletes unlocked shape, emits deleted, supports undo/redo outcomes.
+            let ShapeKind::TextCallout { anchor, .. } =
+                shapes.borrow().get(callout_id).unwrap().kind.clone()
+            else {
+                panic!("expected TextCallout");
+            };
+            chart.update(cx, |c, cx| {
+                let _ = c.invalidate_primitives(cx);
+            });
+            window.render_frame(cx);
+            let cx_px = chart.read(cx).time_to_x(anchor.timestamp).unwrap() as f32;
+            let cy_px = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, anchor.price)
+                .unwrap() as f32;
+            outcomes.borrow_mut().clear();
+            window.pointer_down(point(px(cx_px), px(cy_px)), MouseButton::Left, cx);
+            window.pointer_up(point(px(cx_px), px(cy_px)), MouseButton::Left, cx);
+            assert!(
+                shapes.borrow().get(callout_id).is_none(),
+                "expected Eraser to delete callout at ({cx_px}, {cy_px}), tool={:?}, outcomes={:?}",
+                helper.borrow().tool(),
+                outcomes.borrow()
+            );
+            assert!(outcomes.borrow().iter().any(|o| {
+                o.deleted == Some(callout_id)
+                    && o.selection_changed == Some(None)
+                    && o.tool_changed_to == Some(DrawingTool::Select)
+                    && o.action == PointerAction::Consume
+            }));
+
+            let undo_out = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("z", true, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(undo_out.created, Some(callout_id));
+            assert_eq!(undo_out.selection_changed, Some(Some(callout_id)));
+            assert!(undo_out.handled());
+
+            let redo_out = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("z", true, false, true),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(redo_out.deleted, Some(callout_id));
+            assert_eq!(redo_out.selection_changed, Some(None));
+            assert!(redo_out.handled());
+
+            // Undo back, lock shape, verify Eraser ignores locked shape and stays armed.
+            let _ = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("z", true, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            shapes
+                .borrow_mut()
+                .try_mutate(callout_id, |e| e.locked = true)
+                .unwrap();
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::Eraser, &mut s);
+            }
+            window.render_frame(cx);
+            let lx = chart.read(cx).time_to_x(anchor.timestamp).unwrap() as f32;
+            let ly = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, anchor.price)
+                .unwrap() as f32;
+            window.pointer_down(point(px(lx), px(ly)), MouseButton::Left, cx);
+            window.pointer_up(point(px(lx), px(ly)), MouseButton::Left, cx);
+            assert!(shapes.borrow().get(callout_id).is_some());
+            assert_eq!(helper.borrow().tool(), DrawingTool::Eraser);
+
+            // 5. Draft cancel via Esc does NOT emit deleted.
+            outcomes.borrow_mut().clear();
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::TrendLine, &mut s);
+            }
+            window.pointer_down(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            assert!(helper.borrow().is_placing());
+            assert!(outcomes.borrow().iter().all(|o| o.created.is_none()));
+            let esc_out = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("escape", false, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(esc_out.deleted, None);
+            assert_eq!(esc_out.created, None);
+            assert_eq!(esc_out.tool_changed_to, Some(DrawingTool::Select));
+            assert_eq!(esc_out.selection_changed, Some(None));
+            assert!(esc_out.handled());
+
+            // 6. MagnetMode::Weak without price_to_y must NOT silently strong-snap.
+            *provide_price_to_y.borrow_mut() = false;
+            helper
+                .borrow_mut()
+                .try_set_magnet_mode(MagnetMode::Weak {
+                    max_distance_px: 500.0,
+                })
+                .unwrap();
+            let raw_price = chart.read(cx).y_to_value(&PaneId::Main, 260.0).unwrap();
+            {
+                let mut s = shapes.borrow_mut();
+                helper
+                    .borrow_mut()
+                    .set_tool(DrawingTool::HorizontalLine, &mut s);
+            }
+            window.pointer_down(point(px(350.0), px(260.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(350.0), px(260.0)), MouseButton::Left, cx);
+            let hline_id = shapes.borrow().selected().unwrap();
+            let placed_price = shapes
+                .borrow()
+                .get(hline_id)
+                .unwrap()
+                .horizontal_price()
+                .unwrap();
+            assert!((placed_price - raw_price).abs() < 1e-6);
+
+            // 7. Delete + Undo + Redo on committed HorizontalLine emits exact outcomes.
+            let del_out = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("delete", false, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(del_out.deleted, Some(hline_id));
+            assert_eq!(del_out.selection_changed, Some(None));
+
+            // 8. Undo/Redo of Modify emits modified = Some(id), Move emits modified = None,
+            //    and ContextMenu draft cancel emits deleted = None.
+            let _ = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("z", true, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            let hy = chart
+                .read(cx)
+                .value_to_y(&PaneId::Main, placed_price)
+                .unwrap() as f32;
+            outcomes.borrow_mut().clear();
+            window.pointer_down(point(px(350.0), px(hy)), MouseButton::Left, cx);
+            window.pointer_move(point(px(350.0), px(hy - 24.0)), Some(MouseButton::Left), cx);
+            assert!(
+                outcomes.borrow().iter().all(|o| o.modified.is_none()),
+                "drag Move must not emit modified: {:?}",
+                outcomes.borrow()
+            );
+            window.pointer_up(point(px(350.0), px(hy - 24.0)), MouseButton::Left, cx);
+            assert!(
+                outcomes
+                    .borrow()
+                    .iter()
+                    .any(|o| o.modified == Some(hline_id)),
+                "drag Up must emit modified: {:?}",
+                outcomes.borrow()
+            );
+            let undo_mod = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("z", true, false, false),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(undo_mod.modified, Some(hline_id));
+            let redo_mod = helper.borrow_mut().handle_key_down_outcome(
+                &key_event("y", false, true, false),
+                &mut shapes.borrow_mut(),
+            );
+            assert_eq!(redo_mod.modified, Some(hline_id));
+
+            {
+                let mut s = shapes.borrow_mut();
+                helper.borrow_mut().set_tool(DrawingTool::TrendLine, &mut s);
+            }
+            outcomes.borrow_mut().clear();
+            window.pointer_down(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            window.pointer_up(point(px(200.0), px(200.0)), MouseButton::Left, cx);
+            window.pointer_down(point(px(250.0), px(210.0)), MouseButton::Right, cx);
+            window.pointer_up(point(px(250.0), px(210.0)), MouseButton::Right, cx);
+            assert!(
+                outcomes.borrow().iter().any(|o| {
+                    o.action == PointerAction::Consume
+                        && o.deleted.is_none()
+                        && o.created.is_none()
+                        && o.tool_changed_to == Some(DrawingTool::Select)
+                }),
+                "ContextMenu draft cancel must clear draft without deleted: {:?}",
+                outcomes.borrow()
+            );
+
+            // 9. Synthetic DoubleClick, Eraser handle/stay mode, cross-pane ShapeId(0)
+            //    isolation, and effective-visibility guards across Delete/DoubleClick/Eraser.
+            let tpl = event_template
+                .borrow()
+                .clone()
+                .expect("captured real ChartPointerEvent");
+            let prim_id = tpl.hit.as_ref().expect("captured hit event").0;
+            let mk_ev = |kind: PointerEventKind,
+                         button: Option<MouseButton>,
+                         pane: Option<PaneId>,
+                         ts: Option<i64>,
+                         val: Option<f64>,
+                         hit: Option<&str>| {
+                let mut ev = tpl.clone();
+                ev.kind = kind;
+                ev.button = button;
+                ev.pane = pane;
+                ev.timestamp = ts;
+                ev.value = val;
+                ev.hit = hit.map(|h| (prim_id, PrimitiveHit::new(h.to_owned(), None)));
+                ev
+            };
+
+            let mut s = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+            let mut h = ShapesInteractionHelper::new();
+            let sid = s
+                .try_add_selected(ShapeEntity::new(ShapeKind::TextCallout {
+                    anchor: ShapeAnchor::new(bars[10].timestamp, bars[10].close),
+                    text: "Hello".to_owned(),
+                    fill_color: None,
+                }))
+                .unwrap();
+            assert_eq!(sid.get(), 0);
+            let body_hit = format!("shape:{}:body", sid.get());
+            let handle_hit = format!("shape:{}:handle:0", sid.get());
+
+            // (a) Unlocked DoubleClick -> Consume + text_edit_requested.
+            let dbl_unlocked = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(dbl_unlocked.action, PointerAction::Consume);
+            assert_eq!(dbl_unlocked.text_edit_requested, Some(sid));
+
+            // (b) Locked DoubleClick -> Propagate + None.
+            s.try_mutate(sid, |e| e.locked = true).unwrap();
+            let dbl_locked = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(dbl_locked.action, PointerAction::Propagate);
+            assert_eq!(dbl_locked.text_edit_requested, None);
+            s.try_mutate(sid, |e| e.locked = false).unwrap();
+
+            // (c) DoubleClick during Polyline placement commits polyline without text edit.
+            h.set_tool(DrawingTool::Polyline, &mut s);
+            let _ = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[5].timestamp),
+                    Some(bars[5].low),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            let _ = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[12].timestamp),
+                    Some(bars[12].high),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            let poly_out = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[12].timestamp),
+                    Some(bars[12].high),
+                    None,
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(poly_out.action, PointerAction::Consume);
+            assert!(poly_out.created.is_some());
+            assert_eq!(poly_out.text_edit_requested, None);
+            assert!(!h.is_placing());
+
+            // (d) Cross-pane ShapeId(0) collision must NOT select, edit, or erase Main's ShapeId(0).
+            let other_pane = Some(PaneId::named("rsi"));
+            s.set_selected(Some(sid));
+            let cross_down = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    other_pane.clone(),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_down.action, PointerAction::Propagate);
+            assert_eq!(s.selected(), Some(sid));
+            let cross_dbl = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    other_pane.clone(),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_dbl.action, PointerAction::Propagate);
+            assert_eq!(cross_dbl.text_edit_requested, None);
+            h.set_tool(DrawingTool::Eraser, &mut s);
+            let cross_erase = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    other_pane,
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(cross_erase.action, PointerAction::Propagate);
+            assert!(s.get(sid).is_some());
+
+            // TimeAxis hits (pane: None) remain selectable/editable/erasable.
+            h.set_tool(DrawingTool::Select, &mut s);
+            let time_axis_dbl = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::DoubleClick,
+                    Some(MouseButton::Left),
+                    None,
+                    None,
+                    None,
+                    Some(&body_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(time_axis_dbl.action, PointerAction::Consume);
+            assert_eq!(time_axis_dbl.text_edit_requested, Some(sid));
+
+            // (e) Hidden shapes (entity.visible, primitive visible, visibility_filter)
+            //     ignore Delete/Backspace, DoubleClick, and Eraser.
+            for mode in ["entity", "primitive", "filter"] {
+                match mode {
+                    "entity" => s.try_mutate(sid, |e| e.visible = false).unwrap(),
+                    "primitive" => s.set_visible(false),
+                    "filter" => s.set_visibility_filter(Some(Arc::new(move |id, _| id != sid))),
+                    _ => unreachable!(),
+                }
+                s.set_selected(Some(sid));
+                h.set_tool(DrawingTool::Select, &mut s);
+                let del_hidden =
+                    h.handle_key_down_outcome(&key_event("delete", false, false, false), &mut s);
+                assert_eq!(del_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert_eq!(del_hidden.deleted, None, "mode={mode}");
+                let dbl_hidden = h.handle_pointer_event_outcome(
+                    &mk_ev(
+                        PointerEventKind::DoubleClick,
+                        Some(MouseButton::Left),
+                        Some(PaneId::Main),
+                        Some(bars[10].timestamp),
+                        Some(bars[10].close),
+                        Some(&body_hit),
+                    ),
+                    &mut s,
+                    None,
+                    None,
+                );
+                assert_eq!(dbl_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert_eq!(dbl_hidden.text_edit_requested, None, "mode={mode}");
+                h.set_tool(DrawingTool::Eraser, &mut s);
+                let erase_hidden = h.handle_pointer_event_outcome(
+                    &mk_ev(
+                        PointerEventKind::Down,
+                        Some(MouseButton::Left),
+                        Some(PaneId::Main),
+                        Some(bars[10].timestamp),
+                        Some(bars[10].close),
+                        Some(&body_hit),
+                    ),
+                    &mut s,
+                    None,
+                    None,
+                );
+                assert_eq!(erase_hidden.action, PointerAction::Propagate, "mode={mode}");
+                assert!(s.get(sid).is_some(), "mode={mode}");
+
+                s.try_mutate(sid, |e| e.visible = true).unwrap();
+                s.set_visible(true);
+                s.set_visibility_filter(None);
+            }
+
+            // (f) Eraser on ShapeHit::Handle with stay_in_drawing_mode = true keeps Eraser armed.
+            h.set_stay_in_drawing_mode(true);
+            h.set_tool(DrawingTool::Eraser, &mut s);
+            let erase_handle = h.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(PaneId::Main),
+                    Some(bars[10].timestamp),
+                    Some(bars[10].close),
+                    Some(&handle_hit),
+                ),
+                &mut s,
+                None,
+                None,
+            );
+            assert_eq!(erase_handle.action, PointerAction::Consume);
+            assert_eq!(erase_handle.deleted, Some(sid));
+            assert_eq!(erase_handle.tool_changed_to, None);
+            assert_eq!(h.tool(), DrawingTool::Eraser);
+            assert!(s.get(sid).is_none());
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn new_drawing_tools_and_magnet_mode_serde_roundtrip() {
+        for tool in [DrawingTool::TextCallout, DrawingTool::Eraser] {
+            let json = serde_json::to_string(&tool).unwrap();
+            assert_eq!(serde_json::from_str::<DrawingTool>(&json).unwrap(), tool);
+        }
+        for mode in [
+            MagnetMode::Off,
+            MagnetMode::Weak {
+                max_distance_px: 12.5,
+            },
+            MagnetMode::Strong,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<MagnetMode>(&json).unwrap(), mode);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "background",
+    feature = "watermark",
+    feature = "legend",
+    feature = "price-line",
+    feature = "marks",
+    feature = "shapes",
+    feature = "trading",
+    feature = "extremes",
+    feature = "band-fill",
+    feature = "volume-profile"
+))]
+mod visibility_parity_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext, point, px, size};
+    use gpui_klinechart::core::ChartModel;
+    use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, Primitive, SeriesId};
+    use gpui_klinechart_overlays::{
+        BackgroundBand, BackgroundBandsPrimitive, BandFillPrimitive, BandFillSpec, BarMark,
+        ExtremesPrimitive, LegendPrimitive, MarkPosition, MarkShape, MarksPrimitive, OrderLine,
+        PriceLinePrimitive, PriceLineSpec, ShapeEntity, ShapeKind, ShapesPrimitive, TimescaleMark,
+        TradeSide, TradingPrimitive, VolumeProfilePrimitive, WatermarkLine, WatermarkPrimitive,
+    };
+
+    use super::{Host, sample_bars};
+
+    #[gpui_kit::test]
+    fn all_ten_overlays_support_is_visible_and_set_visible_parity(cx: &mut TestAppContext) {
+        let bars = sample_bars();
+        let mut model = ChartModel::default();
+        model.store_mut().try_replace_all(&bars).unwrap();
+        let style = ChartStyle::dark();
+
+        let bg = Rc::new(RefCell::new(BackgroundBandsPrimitive::new()));
+        bg.borrow_mut()
+            .try_set_bands(&[BackgroundBand::new(
+                bars[5].timestamp,
+                bars[15].timestamp,
+                Color::rgba(80, 120, 200, 32),
+            )])
+            .unwrap();
+
+        let wm = Rc::new(RefCell::new(WatermarkPrimitive::new()));
+        wm.borrow_mut()
+            .try_set_lines(vec![WatermarkLine::new("TEST", 28.0)])
+            .unwrap();
+
+        let legend = Rc::new(RefCell::new(
+            LegendPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+
+        let pl = Rc::new(RefCell::new(
+            PriceLinePrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        pl.borrow_mut()
+            .try_add(
+                PriceLineSpec::new(110.0)
+                    .with_label("Level")
+                    .with_include_in_autoscale(true),
+            )
+            .unwrap();
+
+        let marks = Rc::new(RefCell::new(MarksPrimitive::try_new(PaneId::Main).unwrap()));
+        marks
+            .borrow_mut()
+            .try_set_bar_marks(vec![BarMark {
+                id: "b1".to_owned(),
+                timestamp: bars[10].timestamp,
+                position: MarkPosition::AboveBar,
+                shape: MarkShape::Circle,
+                color: None,
+                size: 8.0,
+                text: Some("A".to_owned()),
+                tooltip: None,
+            }])
+            .unwrap();
+        marks
+            .borrow_mut()
+            .try_set_timescale_marks(vec![TimescaleMark {
+                id: "t1".to_owned(),
+                timestamp: bars[12].timestamp,
+                label: "E".to_owned(),
+                color: None,
+                tooltip: None,
+                priority: 1,
+            }])
+            .unwrap();
+
+        let shapes = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        shapes.borrow_mut().set_show_axis_labels(true);
+        shapes
+            .borrow_mut()
+            .try_add(
+                ShapeEntity::new(ShapeKind::HorizontalLine { price: 112.0 })
+                    .with_include_in_autoscale(true),
+            )
+            .unwrap();
+
+        let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
+        trading.borrow_mut().set_include_in_autoscale(true);
+        trading
+            .borrow_mut()
+            .try_upsert_order(
+                OrderLine::new("o1", TradeSide::Buy, 108.0)
+                    .with_label("LMT")
+                    .with_quantity_text("1"),
+            )
+            .unwrap();
+
+        let extremes = Rc::new(RefCell::new(ExtremesPrimitive::new()));
+
+        let band_fill = Rc::new(RefCell::new(
+            BandFillPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        let dummy_a = SeriesId::from_raw(1_u64);
+        let dummy_b = SeriesId::from_raw(2_u64);
+        band_fill
+            .borrow_mut()
+            .add(BandFillSpec::new(dummy_a, dummy_b));
+
+        let vp = Rc::new(RefCell::new(VolumeProfilePrimitive::new()));
+        let mut vp_style = vp.borrow().style().clone();
+        vp_style.show_poc_axis_tag = true;
+        vp.borrow_mut().try_set_style(vp_style).unwrap();
+
+        // All 10 default to visible == true.
+        assert!(bg.borrow().is_visible());
+        assert!(wm.borrow().is_visible());
+        assert!(legend.borrow().is_visible());
+        assert!(pl.borrow().is_visible());
+        assert!(marks.borrow().is_visible());
+        assert!(shapes.borrow().is_visible());
+        assert!(trading.borrow().is_visible());
+        assert!(extremes.borrow().is_visible());
+        assert!(band_fill.borrow().is_visible());
+        assert!(vp.borrow().is_visible());
+
+        // Autoscale contributions are non-empty when visible.
+        assert!(pl.borrow().autoscale_info(&model, 0..30).is_some());
+        assert_ne!(
+            pl.borrow().autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_ne!(
+            marks
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert!(shapes.borrow().autoscale_info(&model, 0..30).is_some());
+        assert_ne!(
+            shapes
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert!(trading.borrow().autoscale_info(&model, 0..30).is_some());
+        assert_ne!(
+            trading
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_ne!(
+            extremes
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+
+        // Hide all 10 primitives.
+        bg.borrow_mut().set_visible(false);
+        wm.borrow_mut().set_visible(false);
+        legend.borrow_mut().set_visible(false);
+        pl.borrow_mut().set_visible(false);
+        marks.borrow_mut().set_visible(false);
+        shapes.borrow_mut().set_visible(false);
+        trading.borrow_mut().set_visible(false);
+        extremes.borrow_mut().set_visible(false);
+        band_fill.borrow_mut().set_visible(false);
+        vp.borrow_mut().set_visible(false);
+
+        assert!(!bg.borrow().is_visible());
+        assert!(!wm.borrow().is_visible());
+        assert!(!legend.borrow().is_visible());
+        assert!(!pl.borrow().is_visible());
+        assert!(!marks.borrow().is_visible());
+        assert!(!shapes.borrow().is_visible());
+        assert!(!trading.borrow().is_visible());
+        assert!(!extremes.borrow().is_visible());
+        assert!(!band_fill.borrow().is_visible());
+        assert!(!vp.borrow().is_visible());
+
+        // Hidden primitives contribute nothing to autoscale.
+        assert_eq!(pl.borrow().autoscale_info(&model, 0..30), None);
+        assert_eq!(
+            pl.borrow().autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            marks
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_eq!(shapes.borrow().autoscale_info(&model, 0..30), None);
+        assert_eq!(
+            shapes
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_eq!(trading.borrow().autoscale_info(&model, 0..30), None);
+        assert_eq!(
+            trading
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            extremes
+                .borrow()
+                .autoscale_margins(&model, 0..30, &style, false),
+            (0.0, 0.0)
+        );
+
+        let saw_hit = Rc::new(RefCell::new(false));
+        let saw_hit_cb = saw_hit.clone();
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                for p in [
+                    Box::new(bg.clone()) as Box<dyn Primitive>,
+                    Box::new(wm.clone()),
+                    Box::new(legend.clone()),
+                    Box::new(pl.clone()),
+                    Box::new(marks.clone()),
+                    Box::new(shapes.clone()),
+                    Box::new(trading.clone()),
+                    Box::new(extremes.clone()),
+                    Box::new(band_fill.clone()),
+                    Box::new(vp.clone()),
+                ] {
+                    chart.try_add_primitive(p, cx).unwrap();
+                }
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.hit.is_some() {
+                        *saw_hit_cb.borrow_mut() = true;
+                    }
+                    gpui_klinechart::PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+
+        // While all 10 are hidden, sweeping across plot & right axis produces zero hits.
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            for y in (40..500).step_by(20) {
+                window.pointer_move(point(px(300.0), px(y as f32)), None, cx);
+                window.pointer_move(point(px(860.0), px(y as f32)), None, cx);
+            }
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(!*saw_hit.borrow(), "hidden primitives must emit zero hits");
+
+        // Restore all 10 -> autoscale and hit-testing return cleanly.
+        bg.borrow_mut().set_visible(true);
+        wm.borrow_mut().set_visible(true);
+        legend.borrow_mut().set_visible(true);
+        pl.borrow_mut().set_visible(true);
+        marks.borrow_mut().set_visible(true);
+        shapes.borrow_mut().set_visible(true);
+        trading.borrow_mut().set_visible(true);
+        extremes.borrow_mut().set_visible(true);
+        band_fill.borrow_mut().set_visible(true);
+        vp.borrow_mut().set_visible(true);
+
+        assert!(pl.borrow().autoscale_info(&model, 0..30).is_some());
+        assert!(shapes.borrow().autoscale_info(&model, 0..30).is_some());
+        assert!(trading.borrow().autoscale_info(&model, 0..30).is_some());
+
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let y_order = chart.read(cx).value_to_y(&PaneId::Main, 108.0).unwrap() as f32;
+            window.pointer_move(point(px(300.0), px(y_order)), None, cx);
+        })
+        .unwrap();
+        assert!(*saw_hit.borrow(), "visible primitives must be hit-testable");
+    }
+}

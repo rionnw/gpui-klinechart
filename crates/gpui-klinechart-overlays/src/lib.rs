@@ -7,8 +7,8 @@
 //! - `legend`: `LegendPrimitive`, `LegendLayout`, `LegendAnchor`, `LegendStyle`, & `LegendHit`
 //! - `price-line`: `PriceLinePrimitive` & `PriceLineLabelAlign`
 //! - `marks`: `MarksPrimitive`
-//! - `shapes`: `ShapesPrimitive`, `ShapesInteractionHelper`, `DrawingTool`, & `snap_anchor_to_store`
-//! - `trading`: `TradingPrimitive`, `TradingStyle`, `TradingCardStyle`, & `TradingCardAlign`
+//! - `shapes`: `ShapesPrimitive`, `ShapesInteractionHelper`, `ShapeInteractionOutcome`, `DrawingTool`, `MagnetMode`, `snap_anchor_to_store`, & `snap_anchor_to_store_weak`
+//! - `trading`: `TradingPrimitive`, `TradingInteractionHelper`, `TradingAction`, `TradingStyle`, `TradingCardStyle`, & `TradingCardAlign`
 //! - `extremes`: `ExtremesPrimitive`
 //! - `band-fill`: `BandFillPrimitive` & `BandFillSpec`
 //! - `volume-profile`: `VolumeProfilePrimitive`, `VolumeProfileStyle`, & `VolumeProfileSnapshot`
@@ -61,13 +61,14 @@ pub use marks::{BarMark, MarkHit, MarkPosition, MarkShape, MarksPrimitive, Times
 pub use price_line::{PriceLineHit, PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec};
 #[cfg(feature = "shapes")]
 pub use shapes::{
-    DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
-    ShapesInteractionHelper, ShapesPrimitive, snap_anchor_to_store,
+    DrawingTool, MagnetMode, ShapeAnchor, ShapeEntity, ShapeHit, ShapeInteractionOutcome,
+    ShapeKind, ShapeStyle, ShapesInteractionHelper, ShapesPrimitive, snap_anchor_to_store,
+    snap_anchor_to_store_weak,
 };
 #[cfg(feature = "trading")]
 pub use trading::{
-    ExecutionMark, OrderLine, PositionLine, TradeSide, TradingCardAlign, TradingCardStyle,
-    TradingHit, TradingPrimitive, TradingStyle,
+    ExecutionMark, OrderLine, PositionLine, TradeSide, TradingAction, TradingCardAlign,
+    TradingCardStyle, TradingHit, TradingInteractionHelper, TradingPrimitive, TradingStyle,
 };
 #[cfg(feature = "volume-profile")]
 pub use volume_profile::{
