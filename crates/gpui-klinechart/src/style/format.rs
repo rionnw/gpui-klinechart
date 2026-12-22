@@ -1,9 +1,16 @@
 //! Pure Layer-1 value and timestamp label formatting helpers plus axis tick
 //! spacing metrics shared across `primitive`, `runtime`, and `render`.
 
+use std::sync::Arc;
+
 use gpui_klinechart_core::{TimeTickWeight, ValueScaleMode, civil_time_parts};
 
 use super::{ChartStyle, ValueFormat, ValueFormatter, decimals_for_step};
+
+/// Shared per-timestamp timezone offset resolver (returns offset in seconds
+/// for Unix millisecond `timestamp`, enabling DST-aware time-axis boundaries
+/// and labels without external chrono/tz dependencies).
+pub type TimeZoneOffsetResolver = Arc<dyn Fn(i64) -> i64 + Send + Sync>;
 
 const MONTH_ABBREVIATIONS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -139,8 +146,8 @@ pub(crate) fn format_time_label(timestamp: i64, style: &ChartStyle) -> String {
     match &style.time_formatter {
         Some(formatter) => formatter(timestamp),
         None => {
-            let (_, _, _, hour, minute, second, millis) =
-                civil_time_parts(timestamp, style.time_zone_offset_seconds);
+            let tz_offset = style.resolve_time_zone_offset_seconds(timestamp);
+            let (_, _, _, hour, minute, second, millis) = civil_time_parts(timestamp, tz_offset);
             if millis != 0 {
                 format!("{hour:02}:{minute:02}:{second:02}.{millis:03}")
             } else if second != 0 {

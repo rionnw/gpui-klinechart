@@ -15,6 +15,7 @@ mod series;
 pub use chart::{ChartStyle, ChartStyleOverrides, TimeFormatter, ValueFormatter};
 pub use color::Color;
 pub use error::StyleError;
+pub use format::TimeZoneOffsetResolver;
 pub(crate) use format::{
     format_pane_label, format_time_label, format_time_tick_label, value_tick_metrics,
 };

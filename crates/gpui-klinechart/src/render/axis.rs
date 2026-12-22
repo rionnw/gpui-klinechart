@@ -585,7 +585,9 @@ pub(super) fn paint_last_price(window: &mut Window, cx: &mut App, ctx: &RenderCo
     }
     let layout = ctx.layout;
     let (last_value, base_color) = match ctx.main_series_style {
-        MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+        MainSeriesStyle::Candlestick
+        | MainSeriesStyle::HollowCandlestick
+        | MainSeriesStyle::OhlcBar => {
             let Some(last_bar) = ctx.model.view_last_bar() else {
                 return;
             };

@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui_kit::{Bounds, Window, fill, point, px, size};
 use gpui_klinechart_core::ValueProjection;
 
-use crate::style::BarColorOverride;
+use crate::style::{BarColorOverride, MainSeriesStyle};
 
 use super::conflation::{
     conflation_bucket_center_index, for_each_conflated_bar_bucket_with_colors,
@@ -101,7 +101,9 @@ fn paint_candle_at(
     let body_top = y_open.min(y_close);
     let body_h = (y_open - y_close).abs().max(ctx.hairline);
     let body_bottom = body_top + body_h;
-    let draw_hollow = is_up && ctx.style.hollow_up_candles && body_w >= 3.0 && body_h >= 3.0;
+    let hollow_up = matches!(ctx.main_series_style, MainSeriesStyle::HollowCandlestick)
+        || ctx.style.hollow_up_candles;
+    let draw_hollow = is_up && hollow_up && body_w >= 3.0 && body_h >= 3.0;
     let paint_border = |window: &mut Window, border: gpui_kit::Hsla| {
         let t = 1.0_f64.max(ctx.hairline);
         // Top & bottom horizontal edges.
@@ -168,7 +170,7 @@ fn paint_candle_at(
             ),
             wick_color,
         ));
-        let fill_color = if is_up && ctx.style.hollow_up_candles {
+        let fill_color = if is_up && hollow_up {
             border_color.unwrap_or(body_color)
         } else {
             body_color

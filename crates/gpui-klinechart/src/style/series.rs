@@ -313,9 +313,9 @@ fn histogram_value_color(value: Option<f64>, baseline: f64, style: &HistogramSty
 
 /// Presentation mode for the chart's main pane series.
 ///
-/// `Candlestick` and `OhlcBar` require OHLC bar data; `Scalar` renders either
-/// `Bar::close` (when backed by OHLC bars) or pure [`gpui_klinechart_core::ValueSeries`]
-/// values.
+/// `Candlestick`, `HollowCandlestick`, and `OhlcBar` require OHLC bar data;
+/// `Scalar` renders either `Bar::close` (when backed by OHLC bars) or pure
+/// [`gpui_klinechart_core::ValueSeries`] values.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -323,6 +323,9 @@ pub enum MainSeriesStyle {
     /// Standard Japanese candlesticks (requires OHLC bars).
     #[default]
     Candlestick,
+    /// Hollow Japanese candlesticks with outlined bullish bodies and solid
+    /// bearish bodies (requires OHLC bars).
+    HollowCandlestick,
     /// Classic OHLC bars with left open tick and right close tick (requires OHLC bars).
     OhlcBar,
     /// Scalar series presentation (`Line`, `Area`, `Baseline`, or `Histogram`).
@@ -337,7 +340,7 @@ impl MainSeriesStyle {
     /// Returns [`StyleError`] when an inner scalar style is invalid.
     pub fn validate(&self) -> Result<(), StyleError> {
         match self {
-            Self::Candlestick | Self::OhlcBar => Ok(()),
+            Self::Candlestick | Self::HollowCandlestick | Self::OhlcBar => Ok(()),
             Self::Scalar(style) => style.validate(),
         }
     }
@@ -455,6 +458,8 @@ pub enum MainSeriesAppearance {
     /// Standard Japanese candlesticks (requires OHLC bars).
     #[default]
     Candlestick,
+    /// Hollow Japanese candlesticks (requires OHLC bars).
+    HollowCandlestick,
     /// Classic OHLC bars (requires OHLC bars).
     OhlcBar,
     /// Scalar series presentation (explicit or theme-bound).
@@ -465,6 +470,7 @@ impl From<MainSeriesStyle> for MainSeriesAppearance {
     fn from(style: MainSeriesStyle) -> Self {
         match style {
             MainSeriesStyle::Candlestick => Self::Candlestick,
+            MainSeriesStyle::HollowCandlestick => Self::HollowCandlestick,
             MainSeriesStyle::OhlcBar => Self::OhlcBar,
             MainSeriesStyle::Scalar(inner) => Self::Scalar(SeriesAppearance::Explicit(inner)),
         }
@@ -485,6 +491,7 @@ impl MainSeriesAppearance {
     ) -> Result<MainSeriesStyle, StyleError> {
         match self {
             Self::Candlestick => Ok(MainSeriesStyle::Candlestick),
+            Self::HollowCandlestick => Ok(MainSeriesStyle::HollowCandlestick),
             Self::OhlcBar => Ok(MainSeriesStyle::OhlcBar),
             Self::Scalar(appearance) => Ok(MainSeriesStyle::Scalar(
                 appearance.try_resolve(chart_style, main_constraint)?,

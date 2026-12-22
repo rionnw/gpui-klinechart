@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use super::{
     AreaStyle, BaselineStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides,
-    LinePattern, LineStyle, LineStyleOverrides, StyleError, check_non_negative, check_positive,
+    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver,
+    check_non_negative, check_positive,
 };
 
 /// Shared time-label formatter callback; may capture host state such as a
@@ -163,6 +164,13 @@ pub struct ChartStyle {
     /// time-axis boundary weights and labels; custom
     /// [`ChartStyle::time_formatter`] callbacks receive raw timestamps.
     pub time_zone_offset_seconds: i64,
+    /// Optional per-timestamp timezone offset resolver (returns offset in
+    /// seconds for Unix millisecond `timestamp`). When set, overrides
+    /// [`ChartStyle::time_zone_offset_seconds`] for built-in time-axis
+    /// boundaries and labels (supporting DST transitions). Skipped during
+    /// `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub time_zone_offset_resolver: Option<TimeZoneOffsetResolver>,
     /// Optional custom value-axis/crosshair formatter applied to all panes
     /// unless overridden by [`crate::PaneAxis::value_format`]; `None` uses
     /// built-in mode-aware formatting. Skipped during `serde`
@@ -239,6 +247,13 @@ impl fmt::Debug for ChartStyle {
             )
             .field("time_zone_offset_seconds", &self.time_zone_offset_seconds)
             .field(
+                "time_zone_offset_resolver",
+                &self
+                    .time_zone_offset_resolver
+                    .as_ref()
+                    .map(|_| "<resolver>"),
+            )
+            .field(
                 "value_formatter",
                 &self.value_formatter.as_ref().map(|_| "<formatter>"),
             )
@@ -294,6 +309,10 @@ impl PartialEq for ChartStyle {
             && self.font_family == other.font_family
             && formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
+            && formatter_eq(
+                &self.time_zone_offset_resolver,
+                &other.time_zone_offset_resolver,
+            )
             && formatter_eq(&self.value_formatter, &other.value_formatter)
             && self.tick_mark_density == other.tick_mark_density
             && self.entire_text_only == other.entire_text_only
@@ -374,6 +393,7 @@ impl ChartStyle {
             font_family: ".SystemUIFont".to_owned(),
             time_formatter: None,
             time_zone_offset_seconds: 0,
+            time_zone_offset_resolver: None,
             value_formatter: None,
             tick_mark_density: 3.0,
             entire_text_only: true,
@@ -447,10 +467,22 @@ impl ChartStyle {
             font_family: ".SystemUIFont".to_owned(),
             time_formatter: None,
             time_zone_offset_seconds: 0,
+            time_zone_offset_resolver: None,
             value_formatter: None,
             tick_mark_density: 3.0,
             entire_text_only: true,
             value_min_move: 0.01,
+        }
+    }
+
+    /// Resolves the effective timezone offset in seconds for Unix millisecond
+    /// `timestamp`, invoking [`ChartStyle::time_zone_offset_resolver`] when
+    /// configured and falling back to [`ChartStyle::time_zone_offset_seconds`].
+    #[must_use]
+    pub fn resolve_time_zone_offset_seconds(&self, timestamp: i64) -> i64 {
+        match &self.time_zone_offset_resolver {
+            Some(resolver) => resolver(timestamp),
+            None => self.time_zone_offset_seconds,
         }
     }
 
@@ -811,6 +843,11 @@ pub struct ChartStyleOverrides {
     pub time_formatter: Option<Option<TimeFormatter>>,
     /// Optional replacement fixed time-zone offset in seconds.
     pub time_zone_offset_seconds: Option<i64>,
+    /// Optional override for the per-timestamp timezone offset resolver;
+    /// `Some(None)` clears it back to [`ChartStyle::time_zone_offset_seconds`].
+    /// Skipped during `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub time_zone_offset_resolver: Option<Option<TimeZoneOffsetResolver>>,
     /// Optional override for the value formatter; `Some(None)` clears it.
     /// Skipped during `serde` serialization/deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -883,6 +920,13 @@ impl fmt::Debug for ChartStyleOverrides {
             )
             .field("time_zone_offset_seconds", &self.time_zone_offset_seconds)
             .field(
+                "time_zone_offset_resolver",
+                &self
+                    .time_zone_offset_resolver
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "<resolver>")),
+            )
+            .field(
                 "value_formatter",
                 &self
                     .value_formatter
@@ -941,6 +985,10 @@ impl PartialEq for ChartStyleOverrides {
             && self.font_family == other.font_family
             && optional_formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
+            && optional_formatter_eq(
+                &self.time_zone_offset_resolver,
+                &other.time_zone_offset_resolver,
+            )
             && optional_formatter_eq(&self.value_formatter, &other.value_formatter)
             && self.tick_mark_density == other.tick_mark_density
             && self.entire_text_only == other.entire_text_only
@@ -1131,6 +1179,18 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::time_zone_offset_resolver`] (`Some(r)` installs a resolver;
+    /// `None` clears it back to [`ChartStyle::time_zone_offset_seconds`]) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_time_zone_offset_resolver(
+        mut self,
+        resolver: Option<TimeZoneOffsetResolver>,
+    ) -> Self {
+        self.time_zone_offset_resolver = Some(resolver);
+        self
+    }
+
     /// Sets [`Self::time_formatter`] (`Some(f)` installs a formatter; `None`
     /// clears it back to default formatting) and returns `self`.
     #[must_use]
@@ -1304,6 +1364,9 @@ impl ChartStyleOverrides {
         }
         if let Some(value) = self.time_zone_offset_seconds {
             style.time_zone_offset_seconds = value;
+        }
+        if let Some(value) = &self.time_zone_offset_resolver {
+            style.time_zone_offset_resolver = value.clone();
         }
         if let Some(value) = &self.value_formatter {
             style.value_formatter = value.clone();

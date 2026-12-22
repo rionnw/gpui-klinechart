@@ -4,8 +4,9 @@
 
 use gpui_klinechart_core::{ChartModel, TimeProjection, ValueProjection};
 
+use crate::error::ChartError;
 use crate::layout::{PaneRect, pane_effective_height, pane_index_at_y, pane_rects_into};
-use crate::options::CrosshairMode;
+use crate::options::{CrosshairMode, PinnedCrosshair};
 use crate::pane::{PaneAxis, PaneId};
 use crate::style::MainSeriesStyle;
 
@@ -133,7 +134,9 @@ pub(crate) fn resolve_crosshair(
 
         if is_primary && main_series_visible {
             match main_series_style {
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+                MainSeriesStyle::Candlestick
+                | MainSeriesStyle::HollowCandlestick
+                | MainSeriesStyle::OhlcBar => {
                     if !model.is_scalar_main()
                         && let Some(bar) = model.view_bar(view_idx)
                     {
@@ -259,6 +262,77 @@ pub(crate) fn resolve_external_crosshair(
     })
 }
 
+/// Resolves a programmatically pinned crosshair onto pane/time coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_pinned_crosshair(
+    pinned: &PinnedCrosshair,
+    mode: CrosshairMode,
+    plot_x: f64,
+    plot_w: f64,
+    model: &ChartModel,
+    time_projection: Option<&TimeProjection>,
+    panes: &[PaneAxis],
+    rects: &[PaneRect],
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    label_font_size: f32,
+    mut projection_at: impl FnMut(usize) -> Option<(ValueProjection, bool)>,
+) -> Option<ResolvedCrosshair> {
+    if mode == CrosshairMode::Hidden || panes.is_empty() {
+        return None;
+    }
+    let pane_index = panes.iter().position(|axis| axis.id == pinned.pane)?;
+    let pane_rect = *rects.get(pane_index)?;
+    let axis = panes.get(pane_index)?;
+    let (proj, non_negative) = projection_at(pane_index).or_else(|| {
+        let non_neg = axis.is_non_negative(model, main_series_style, main_series_visible);
+        let (proj_h, _) = pane_effective_height(
+            pane_rect.height,
+            non_neg,
+            axis.scale.is_inverted(),
+            axis.scale.mode(),
+            axis.scale.min(),
+            label_font_size,
+        );
+        axis.scale
+            .projection(pane_rect.top, proj_h)
+            .map(|p| (p, non_neg))
+    })?;
+    let y_opt = proj.value_to_y(pinned.value);
+    let show_horizontal =
+        y_opt.is_some_and(|y| y.is_finite() && y >= pane_rect.top && y <= pane_rect.bottom());
+    let y = y_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+
+    let (in_plot_x, x, nearest_index, timestamp) = match pinned.timestamp {
+        Some(ts) => {
+            match resolve_external_crosshair(ts, mode, plot_x, plot_w, model, time_projection) {
+                Some(ext) => (true, ext.x, ext.nearest_index, ext.timestamp),
+                None => (false, 0.0, None, None),
+            }
+        }
+        None => (false, 0.0, None, None),
+    };
+    if !show_horizontal && !in_plot_x {
+        return None;
+    }
+    let value = show_horizontal.then_some(if non_negative {
+        pinned.value.max(0.0)
+    } else {
+        pinned.value
+    });
+    Some(ResolvedCrosshair {
+        pane_index,
+        in_plot_x,
+        show_horizontal,
+        x,
+        y,
+        nearest_index,
+        timestamp,
+        value,
+        snapped: false,
+    })
+}
+
 impl ChartRuntime {
     pub(crate) fn crosshair_mode(&self) -> CrosshairMode {
         self.options.crosshair_mode
@@ -300,6 +374,30 @@ impl ChartRuntime {
         }
         self.external_crosshair_timestamp = timestamp;
         true
+    }
+
+    pub(crate) fn pinned_crosshair(&self) -> Option<PinnedCrosshair> {
+        self.pinned_crosshair.clone()
+    }
+
+    pub(crate) fn try_set_pinned_crosshair(
+        &mut self,
+        pinned: Option<PinnedCrosshair>,
+    ) -> Result<bool, ChartError> {
+        if let Some(ref p) = pinned {
+            Self::validate_pane(&p.pane)?;
+            if !p.value.is_finite() {
+                return Err(ChartError::InvalidOption {
+                    field: "pinned_crosshair.value",
+                    value: p.value,
+                });
+            }
+        }
+        if self.pinned_crosshair == pinned {
+            return Ok(false);
+        }
+        self.pinned_crosshair = pinned;
+        Ok(true)
     }
 
     pub(crate) fn resolve_crosshair_at(

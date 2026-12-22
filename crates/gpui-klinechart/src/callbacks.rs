@@ -136,3 +136,33 @@ pub type PointerCallback = Rc<dyn Fn(&ChartPointerEvent)>;
 /// after mutating an `Rc<RefCell<Primitive>>`). Return `false` to let the
 /// event propagate without repainting.
 pub type KeyCallback = Rc<dyn Fn(&KeyDownEvent) -> bool>;
+
+/// Native GPUI events emitted by [`crate::KLineChart`] via
+/// [`gpui_kit::EventEmitter`].
+///
+/// Events are emitted alongside the legacy single-slot callback setters
+/// (`set_on_viewport_change`, `set_on_crosshair_change`, `set_on_click`,
+/// `set_on_context_menu`, `set_on_pointer_event`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ChartEvent {
+    /// The horizontal time viewport changed to `(bar_spacing, right_offset)`.
+    ViewportChanged {
+        /// Horizontal distance between adjacent bar centers in logical pixels.
+        bar_spacing: f64,
+        /// Right offset in bar slots past the latest bar.
+        right_offset: f64,
+    },
+    /// The local crosshair snapshot changed (never emitted by
+    /// `set_external_crosshair` or `try_set_pinned_crosshair`).
+    CrosshairChanged(Option<(PaneId, i64, f64)>),
+    /// Unconsumed left-button single click (`drag_distance <= 3px`, `click_count == 1`).
+    Clicked(ChartPointerEvent),
+    /// Unconsumed left-button double click (`drag_distance <= 3px`, `click_count >= 2`).
+    DoubleClicked(ChartPointerEvent),
+    /// Unconsumed right-button press opening a host context menu.
+    ContextMenu(ChartPointerEvent),
+    /// Edge-triggered notification emitted once when the pointer transitions
+    /// from inside the chart bounds to outside.
+    PointerLeft,
+}

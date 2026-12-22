@@ -3,6 +3,7 @@
 use gpui_klinechart_core::ChartModelError;
 
 use crate::error::ChartError;
+use crate::pane::PaneId;
 
 pub(crate) const DEFAULT_BAR_SPACING: f64 = 6.0;
 
@@ -16,6 +17,50 @@ pub(crate) fn validate_padding(padding_fraction: f64) -> Result<(), ChartModelEr
         });
     }
     Ok(())
+}
+
+/// Programmatically pinned crosshair specification.
+///
+/// When set on [`crate::KLineChart`] or [`crate::ChartFrame`], the pinned
+/// crosshair takes precedence over both live cursor hover and synchronized
+/// external crosshairs without firing crosshair-change callbacks or events.
+/// If its target pane is removed or both `value` and `timestamp` fall outside
+/// the visible plot range, rendering falls back to the live cursor or external
+/// crosshair.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct PinnedCrosshair {
+    /// Target pane owning `value`.
+    pub pane: PaneId,
+    /// Optional vertical crosshair timestamp (`None` draws only the
+    /// horizontal price crosshair and right-axis value badge).
+    pub timestamp: Option<i64>,
+    /// Raw un-transformed value in `pane`'s primary vertical scale (must be finite).
+    pub value: f64,
+}
+
+impl PinnedCrosshair {
+    /// Creates a pinned crosshair targeting `pane`, optional `timestamp`, and
+    /// raw `value`.
+    #[must_use]
+    pub const fn new(pane: PaneId, timestamp: Option<i64>, value: f64) -> Self {
+        Self {
+            pane,
+            timestamp,
+            value,
+        }
+    }
+
+    /// Creates a horizontal-only pinned crosshair at `value` in `pane`.
+    #[must_use]
+    pub const fn at_value(pane: PaneId, value: f64) -> Self {
+        Self {
+            pane,
+            timestamp: None,
+            value,
+        }
+    }
 }
 
 /// Crosshair visibility and vertical snapping policy matching Lightweight

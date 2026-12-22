@@ -54,12 +54,13 @@ mod runtime;
 pub mod style;
 
 pub use callbacks::{
-    ChartHitRegion, ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction,
+    ChartEvent, ChartHitRegion, ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction,
     PointerCallback, PointerEventKind, PointerInterceptCallback, ViewportCallback,
 };
 pub use chart::KLineChart;
 pub use error::ChartError;
-pub use options::{ChartOptions, CrosshairMode};
+pub use layout::ChartLayoutMetrics;
+pub use options::{ChartOptions, CrosshairMode, PinnedCrosshair};
 pub use pane::{PaneAxis, PaneId, SeriesId, ValueScaleId};
 pub use primitive::{
     Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer, PrimitivePaintContext,
@@ -70,5 +71,6 @@ pub use style::{
     AreaStyle, BarColorOverride, BaselineStyle, ChartStyle, ChartStyleOverrides, Color,
     HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern, LineStyle,
     LineStyleOverrides, LineType, MainSeriesAppearance, MainSeriesStyle, PointShape,
-    SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, ValueFormat, ValueFormatter,
+    SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, TimeZoneOffsetResolver, ValueFormat,
+    ValueFormatter,
 };

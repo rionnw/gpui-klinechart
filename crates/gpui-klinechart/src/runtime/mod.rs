@@ -26,7 +26,7 @@ use crate::interaction::PointerState;
 use crate::layout::{
     DEFAULT_VALUE_AXIS_WIDTH, PaneRect, plot_area_for_dual_layout, time_axis_height,
 };
-use crate::options::ChartOptions;
+use crate::options::{ChartOptions, PinnedCrosshair};
 use crate::pane::{PaneAxis, PaneId, ValueScaleId, main_pane_is_non_negative};
 use crate::primitive::{RenderPalette, ValueAxisTagScratch};
 use crate::style::{
@@ -58,6 +58,7 @@ pub(crate) struct ChartRuntime {
     pub(crate) bounds: Option<Bounds<Pixels>>,
     pub(crate) scale_factor: f64,
     pub(crate) pointer: PointerState,
+    pub(crate) pinned_crosshair: Option<PinnedCrosshair>,
     pub(crate) external_crosshair_timestamp: Option<i64>,
     pub(crate) temporary_magnet_active: bool,
     pub(crate) clock_origin: Instant,
@@ -111,6 +112,7 @@ impl ChartRuntime {
             bounds: None,
             scale_factor: 1.0,
             pointer: PointerState::new(),
+            pinned_crosshair: None,
             external_crosshair_timestamp: None,
             temporary_magnet_active: false,
             clock_origin: Instant::now(),
@@ -252,9 +254,9 @@ impl ChartRuntime {
             hash_value_format(&axis.value_format, &mut hasher);
         }
         let last_val = match self.main_series_style {
-            MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
-                self.model.view_last_bar().map(|bar| bar.close)
-            }
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => self.model.view_last_bar().map(|bar| bar.close),
             MainSeriesStyle::Scalar(_) => self.model.view_last_scalar(),
         };
         let main_axis = &self.panes[self.main_pane_slot];

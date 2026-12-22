@@ -84,7 +84,7 @@ fn paint_main_series(
         return;
     }
     match ctx.main_series_style {
-        MainSeriesStyle::Candlestick => {
+        MainSeriesStyle::Candlestick | MainSeriesStyle::HollowCandlestick => {
             if !ctx.model.is_scalar_main() {
                 paint_candles(window, projection, visible, ctx);
             }

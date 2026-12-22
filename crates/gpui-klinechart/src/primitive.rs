@@ -1063,7 +1063,8 @@ impl<'a> PrimitivePaintContext<'a> {
         )
     }
 
-    /// Formats a timestamp using [`ChartStyle::time_formatter`] and
+    /// Formats a timestamp using [`ChartStyle::time_formatter`],
+    /// [`ChartStyle::time_zone_offset_resolver`], and
     /// [`ChartStyle::time_zone_offset_seconds`].
     #[must_use]
     pub fn format_time(&self, timestamp: i64) -> String {

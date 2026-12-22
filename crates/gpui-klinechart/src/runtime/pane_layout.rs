@@ -6,8 +6,8 @@ use gpui_klinechart_core::{ValueScale, ValueScaleMode};
 
 use crate::error::ChartError;
 use crate::layout::{
-    DEFAULT_SUBPANE_WEIGHT, PANE_SEPARATOR_HIT_RADIUS, PaneRect, pane_index_at_y, pane_rect_at,
-    pane_rects, separator_index_at_y,
+    ChartLayoutMetrics, DEFAULT_SUBPANE_WEIGHT, PANE_SEPARATOR_HIT_RADIUS, PaneRect,
+    pane_index_at_y, pane_rect_at, pane_rects, separator_index_at_y,
 };
 use crate::options::validate_padding;
 use crate::pane::{PaneAxis, PaneId, ValueScaleId};
@@ -54,6 +54,61 @@ impl ChartRuntime {
                 })
                 .collect(),
         )
+    }
+
+    /// Returns a post-layout geometry snapshot with `container_bounds` in
+    /// window coordinates and all sub-regions in chart-local coordinates.
+    pub(crate) fn layout_metrics(&self) -> Option<ChartLayoutMetrics> {
+        let container_bounds = self.bounds?;
+        let (local_plot_x, local_plot_y, plot_w, plot_h) = self.plot_area()?;
+        let plot_bounds = Bounds::new(
+            point(px(local_plot_x as f32), px(local_plot_y as f32)),
+            size(px(plot_w as f32), px(plot_h as f32)),
+        );
+        let right_w = self.effective_value_axis_width();
+        let value_axis_bounds = (self.style.show_value_axis && right_w > 0.0).then(|| {
+            Bounds::new(
+                point(px((local_plot_x + plot_w) as f32), px(local_plot_y as f32)),
+                size(px(right_w as f32), px(plot_h as f32)),
+            )
+        });
+        let left_w = self.effective_left_axis_width();
+        let left_value_axis_bounds = (self.has_left_value_axis() && left_w > 0.0).then(|| {
+            Bounds::new(
+                point(px(0.0), px(local_plot_y as f32)),
+                size(px(left_w as f32), px(plot_h as f32)),
+            )
+        });
+        let time_h = self.effective_time_axis_height();
+        let time_axis_bounds = (self.style.show_time_axis && time_h > 0.0).then(|| {
+            Bounds::new(
+                point(px(local_plot_x as f32), px((local_plot_y + plot_h) as f32)),
+                size(px(plot_w as f32), px(time_h as f32)),
+            )
+        });
+        let rects = pane_rects(local_plot_y, plot_h, &self.panes);
+        let pane_rects = self
+            .panes
+            .iter()
+            .zip(rects)
+            .map(|(axis, r)| {
+                (
+                    axis.id.clone(),
+                    Bounds::new(
+                        point(px(local_plot_x as f32), px(r.top as f32)),
+                        size(px(plot_w as f32), px(r.height as f32)),
+                    ),
+                )
+            })
+            .collect();
+        Some(ChartLayoutMetrics {
+            container_bounds,
+            plot_bounds,
+            value_axis_bounds,
+            left_value_axis_bounds,
+            time_axis_bounds,
+            pane_rects,
+        })
     }
 
     /// Returns `true` when `local` falls horizontally inside the active left

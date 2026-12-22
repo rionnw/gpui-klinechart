@@ -542,6 +542,7 @@ fn area_baseline_and_main_series_styles_validate() {
 
     assert_eq!(MainSeriesStyle::default(), MainSeriesStyle::Candlestick);
     assert!(MainSeriesStyle::Candlestick.validate().is_ok());
+    assert!(MainSeriesStyle::HollowCandlestick.validate().is_ok());
     assert!(MainSeriesStyle::OhlcBar.validate().is_ok());
     assert!(
         MainSeriesStyle::Scalar(SeriesStyle::Area(AreaStyle::default()))
@@ -1327,4 +1328,122 @@ fn new_style_fields_and_keyboard_options_validate_and_clear() {
         opts.with_keyboard_zoom_factor(f64::NAN).validate(),
         Err(ChartError::InvalidOption { field: "keyboard_zoom_factor", value }) if value.is_nan()
     ));
+}
+
+#[test]
+fn time_zone_offset_resolver_and_hollow_candlestick_and_pinned_crosshair() {
+    use std::sync::Arc;
+
+    use gpui_klinechart_core::ValueConstraint;
+
+    use super::{
+        ChartStyle, ChartStyleOverrides, MainSeriesAppearance, MainSeriesStyle,
+        TimeZoneOffsetResolver, format_time_label,
+    };
+    use crate::{PaneId, PinnedCrosshair};
+
+    // Resolver fallback vs active override, Debug, PartialEq (Arc::ptr_eq), and clear.
+    let mut base = ChartStyle::dark();
+    base.time_zone_offset_seconds = 3_600;
+    assert_eq!(base.resolve_time_zone_offset_seconds(0), 3_600);
+
+    let r1: TimeZoneOffsetResolver = Arc::new(|ts| if ts < 1_000 { -18_000 } else { -14_400 });
+    let r2: TimeZoneOffsetResolver = Arc::new(|ts| if ts < 1_000 { -18_000 } else { -14_400 });
+    let with_r1 = base
+        .try_with_overrides(
+            &ChartStyleOverrides::default().with_time_zone_offset_resolver(Some(r1.clone())),
+        )
+        .unwrap();
+    let with_r1_clone = base
+        .try_with_overrides(
+            &ChartStyleOverrides::default().with_time_zone_offset_resolver(Some(r1.clone())),
+        )
+        .unwrap();
+    let with_r2 = base
+        .try_with_overrides(
+            &ChartStyleOverrides::default().with_time_zone_offset_resolver(Some(r2)),
+        )
+        .unwrap();
+    assert_eq!(with_r1, with_r1_clone);
+    assert_ne!(with_r1, with_r2);
+    assert_ne!(with_r1, base);
+    assert!(format!("{with_r1:?}").contains("time_zone_offset_resolver"));
+    assert!(format!("{with_r1:?}").contains("<resolver>"));
+    assert_eq!(with_r1.resolve_time_zone_offset_seconds(0), -18_000);
+    assert_eq!(with_r1.resolve_time_zone_offset_seconds(1_000), -14_400);
+
+    let ts_utc = 1_767_225_600_000_i64 + 12 * 3_600_000; // 2026-01-01 12:00 UTC
+    let resolver_noon: TimeZoneOffsetResolver = Arc::new(|ts| {
+        if ts < 1_767_225_600_000_i64 + 12 * 3_600_000 {
+            -18_000
+        } else {
+            -14_400
+        }
+    });
+    let styled = base
+        .try_with_overrides(
+            &ChartStyleOverrides::default().with_time_zone_offset_resolver(Some(resolver_noon)),
+        )
+        .unwrap();
+    assert_eq!(format_time_label(ts_utc - 60_000, &styled), "06:59");
+    assert_eq!(format_time_label(ts_utc, &styled), "08:00");
+
+    let cleared_ov = ChartStyleOverrides::default().with_time_zone_offset_resolver(None);
+    assert!(!format!("{cleared_ov:?}").contains("Some(\"<resolver>\")"));
+    let cleared = styled.try_with_overrides(&cleared_ov).unwrap();
+    assert!(cleared.time_zone_offset_resolver.is_none());
+    assert_eq!(cleared.resolve_time_zone_offset_seconds(ts_utc), 3_600);
+
+    // MainSeriesAppearance / MainSeriesStyle HollowCandlestick conversion & resolve.
+    let hollow_app: MainSeriesAppearance = MainSeriesStyle::HollowCandlestick.into();
+    assert_eq!(hollow_app, MainSeriesAppearance::HollowCandlestick);
+    assert_eq!(
+        hollow_app
+            .try_resolve(&ChartStyle::dark(), ValueConstraint::Any)
+            .unwrap(),
+        MainSeriesStyle::HollowCandlestick
+    );
+
+    // PinnedCrosshair constructors.
+    let p_full = PinnedCrosshair::new(PaneId::Main, Some(42), 100.5);
+    assert_eq!(p_full.pane, PaneId::Main);
+    assert_eq!(p_full.timestamp, Some(42));
+    assert_eq!(p_full.value, 100.5);
+    let p_val = PinnedCrosshair::at_value(PaneId::named("rsi"), 50.0);
+    assert_eq!(p_val.timestamp, None);
+    assert_eq!(p_val.value, 50.0);
+
+    #[cfg(feature = "serde")]
+    {
+        let s_json = serde_json::to_string(&styled).unwrap();
+        assert!(!s_json.contains("time_zone_offset_resolver"));
+        let s_dec: ChartStyle = serde_json::from_str(&s_json).unwrap();
+        assert!(s_dec.time_zone_offset_resolver.is_none());
+
+        let ov = ChartStyleOverrides::default().with_time_zone_offset_resolver(Some(r1));
+        let ov_json = serde_json::to_string(&ov).unwrap();
+        assert!(!ov_json.contains("time_zone_offset_resolver"));
+        let ov_dec: ChartStyleOverrides = serde_json::from_str(&ov_json).unwrap();
+        assert!(ov_dec.time_zone_offset_resolver.is_none());
+
+        let hs = MainSeriesStyle::HollowCandlestick;
+        let hs_json = serde_json::to_string(&hs).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MainSeriesStyle>(&hs_json).unwrap(),
+            hs
+        );
+
+        let ha = MainSeriesAppearance::HollowCandlestick;
+        let ha_json = serde_json::to_string(&ha).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MainSeriesAppearance>(&ha_json).unwrap(),
+            ha
+        );
+
+        let p_json = serde_json::to_string(&p_full).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PinnedCrosshair>(&p_json).unwrap(),
+            p_full
+        );
+    }
 }
