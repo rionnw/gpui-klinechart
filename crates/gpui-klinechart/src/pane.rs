@@ -10,11 +10,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use gpui_klinechart_core::{
-    ChartModel, ValueConstraint, ValueScale, ValueScaleMode, fitted_value_range,
+    ChartModel, ValueConstraint, ValueScale, ValueScaleMode, ValueSeries, fitted_value_range,
 };
 
 use crate::error::ChartError;
-use crate::style::{MainSeriesStyle, ValueFormat};
+use crate::style::{MainSeriesStyle, SeriesStyle, ValueFormat};
 
 /// Opaque stable identifier assigned to each mounted external
 /// [`gpui_klinechart_core::ValueSeries`].
@@ -544,6 +544,156 @@ pub(crate) fn fitted_pane_range(
         )
     } else {
         fitted_value_range(min, max, None, padding_fraction, ValueConstraint::Any)
+    }
+}
+
+fn fold_series_policy(
+    has_histogram: &mut bool,
+    all_non_negative: &mut bool,
+    baseline: &mut f64,
+    baseline_low: &mut f64,
+    baseline_high: &mut f64,
+    constraint: ValueConstraint,
+    style: SeriesStyle,
+) {
+    if let SeriesStyle::Histogram(hist) = style {
+        let raw_baseline = hist.baseline;
+        let effective_baseline = if constraint == ValueConstraint::NonNegative {
+            raw_baseline.max(0.0)
+        } else {
+            raw_baseline
+        };
+        if !*has_histogram {
+            *baseline = raw_baseline;
+            *baseline_low = effective_baseline;
+            *baseline_high = effective_baseline;
+        } else {
+            *baseline_low = baseline_low.min(effective_baseline);
+            *baseline_high = baseline_high.max(effective_baseline);
+        }
+        *has_histogram = true;
+    }
+    if constraint != ValueConstraint::NonNegative {
+        *all_non_negative = false;
+    }
+}
+
+/// Computes `(has_histogram, all_non_negative, baseline, baseline_low, baseline_high)`
+/// uniformly for every pane's primary `Right` axis and secondary scales so
+/// stateful `ChartRuntime` and stateless `ChartFrame` painting never diverge.
+pub(crate) fn compute_pane_policies<'a>(
+    panes: &mut [PaneAxis],
+    main_pane_slot: Option<usize>,
+    model: &ChartModel,
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    visible_series: impl IntoIterator<Item = (usize, &'a ValueScaleId, ValueConstraint, SeriesStyle)>,
+) {
+    let mut has_series = vec![false; panes.len()];
+    let any_extra = panes.iter().any(|axis| !axis.extra_scales.is_empty());
+    let mut has_secondary_series: Vec<Vec<bool>> = if any_extra {
+        panes
+            .iter()
+            .map(|axis| vec![false; axis.extra_scales.len()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for axis in panes.iter_mut() {
+        axis.has_histogram = false;
+        axis.all_non_negative = true;
+        axis.baseline = 0.0;
+        axis.baseline_low = f64::INFINITY;
+        axis.baseline_high = f64::NEG_INFINITY;
+        for sec in &mut axis.extra_scales {
+            sec.has_histogram = false;
+            sec.all_non_negative = true;
+            sec.baseline = 0.0;
+            sec.baseline_low = f64::INFINITY;
+            sec.baseline_high = f64::NEG_INFINITY;
+        }
+    }
+
+    // Fold primary series into whichever slot currently hosts `PaneId::Main` (Right scale).
+    if main_series_visible
+        && let Some(main_slot) = main_pane_slot
+        && let Some(axis) = panes.get_mut(main_slot)
+    {
+        has_series[main_slot] = true;
+        match main_series_style {
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => {
+                axis.all_non_negative = false;
+            }
+            MainSeriesStyle::Scalar(style) => {
+                let constraint = model
+                    .main_series()
+                    .map_or(ValueConstraint::Any, ValueSeries::constraint);
+                fold_series_policy(
+                    &mut axis.has_histogram,
+                    &mut axis.all_non_negative,
+                    &mut axis.baseline,
+                    &mut axis.baseline_low,
+                    &mut axis.baseline_high,
+                    constraint,
+                    style,
+                );
+            }
+        }
+    }
+
+    // Fold all visible external series uniformly into their owning `(pane_slot, value_scale)`.
+    for (slot, value_scale, constraint, style) in visible_series {
+        let Some(axis) = panes.get_mut(slot) else {
+            continue;
+        };
+        if value_scale.is_right() {
+            has_series[slot] = true;
+            fold_series_policy(
+                &mut axis.has_histogram,
+                &mut axis.all_non_negative,
+                &mut axis.baseline,
+                &mut axis.baseline_low,
+                &mut axis.baseline_high,
+                constraint,
+                style,
+            );
+        } else {
+            let Some(sec_idx) = axis
+                .extra_scales
+                .iter()
+                .position(|sec| sec.id == *value_scale)
+            else {
+                continue;
+            };
+            has_secondary_series[slot][sec_idx] = true;
+            let sec = &mut axis.extra_scales[sec_idx];
+            fold_series_policy(
+                &mut sec.has_histogram,
+                &mut sec.all_non_negative,
+                &mut sec.baseline,
+                &mut sec.baseline_low,
+                &mut sec.baseline_high,
+                constraint,
+                style,
+            );
+        }
+    }
+
+    // Empty scales stay signed/unlocked rather than zero-locked.
+    for (slot, axis) in panes.iter_mut().enumerate() {
+        if !has_series[slot] {
+            axis.all_non_negative = false;
+        }
+        if let Some(sec_flags) = has_secondary_series.get(slot) {
+            for (sec_idx, sec) in axis.extra_scales.iter_mut().enumerate() {
+                if !sec_flags[sec_idx] {
+                    sec.all_non_negative = false;
+                }
+            }
+        }
     }
 }
 

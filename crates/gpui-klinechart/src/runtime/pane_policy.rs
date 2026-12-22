@@ -10,7 +10,7 @@ use gpui_klinechart_core::{
 use crate::error::ChartError;
 use crate::interaction::AxisDragSnapshot;
 use crate::layout::{MIN_PANE_HEIGHT, pane_effective_height, pane_rects_into, sanitize_weight};
-use crate::pane::{ValueScaleId, fitted_pane_range};
+use crate::pane::{PaneId, ValueScaleId, compute_pane_policies, fitted_pane_range};
 use crate::style::{MainSeriesStyle, SeriesStyle};
 
 use super::ChartRuntime;
@@ -110,134 +110,19 @@ impl ChartRuntime {
     }
 
     pub(crate) fn refresh_pane_policies(&mut self) {
-        let pane_count = self.panes.len();
-        let mut has_series = vec![false; pane_count];
-        let mut has_secondary_series: Vec<Vec<bool>> = self
-            .panes
+        let visible_series = self
+            .external_series
             .iter()
-            .map(|axis| vec![false; axis.extra_scales.len()])
-            .collect();
-        for axis in &mut self.panes {
-            axis.has_histogram = false;
-            axis.all_non_negative = true;
-            axis.baseline = 0.0;
-            axis.baseline_low = f64::INFINITY;
-            axis.baseline_high = f64::NEG_INFINITY;
-            for sec in &mut axis.extra_scales {
-                sec.has_histogram = false;
-                sec.all_non_negative = true;
-                sec.baseline = 0.0;
-                sec.baseline_low = f64::INFINITY;
-                sec.baseline_high = f64::NEG_INFINITY;
-            }
-        }
-
-        // Fold primary series into whichever slot currently hosts `PaneId::Main` (Right scale).
-        if self.main_series_visible
-            && let Some(axis) = self.panes.get_mut(self.main_pane_slot)
-        {
-            has_series[self.main_pane_slot] = true;
-            match self.main_series_style {
-                MainSeriesStyle::Candlestick
-                | MainSeriesStyle::HollowCandlestick
-                | MainSeriesStyle::OhlcBar => {
-                    axis.all_non_negative = false;
-                }
-                MainSeriesStyle::Scalar(style) => {
-                    let constraint = self
-                        .model
-                        .main_series()
-                        .map_or(ValueConstraint::Any, ValueSeries::constraint);
-                    if let SeriesStyle::Histogram(hist) = style {
-                        let raw_baseline = hist.baseline;
-                        let effective_baseline = if constraint == ValueConstraint::NonNegative {
-                            raw_baseline.max(0.0)
-                        } else {
-                            raw_baseline
-                        };
-                        axis.baseline = raw_baseline;
-                        axis.baseline_low = effective_baseline;
-                        axis.baseline_high = effective_baseline;
-                        axis.has_histogram = true;
-                    }
-                    if constraint != ValueConstraint::NonNegative {
-                        axis.all_non_negative = false;
-                    }
-                }
-            }
-        }
-
-        // Fold all mounted visible external series uniformly into their owning `(pane_slot, value_scale)`.
-        for entry in &self.external_series {
-            if !entry.visible {
-                continue;
-            }
-            let slot = entry.pane_slot;
-            let Some(axis) = self.panes.get_mut(slot) else {
-                continue;
-            };
-            let constraint = entry.series.constraint();
-            let (has_hist, all_nn, baseline, baseline_low, baseline_high) =
-                if entry.value_scale.is_right() {
-                    has_series[slot] = true;
-                    (
-                        &mut axis.has_histogram,
-                        &mut axis.all_non_negative,
-                        &mut axis.baseline,
-                        &mut axis.baseline_low,
-                        &mut axis.baseline_high,
-                    )
-                } else {
-                    let Some(sec_idx) = axis
-                        .extra_scales
-                        .iter()
-                        .position(|sec| sec.id == entry.value_scale)
-                    else {
-                        continue;
-                    };
-                    has_secondary_series[slot][sec_idx] = true;
-                    let sec = &mut axis.extra_scales[sec_idx];
-                    (
-                        &mut sec.has_histogram,
-                        &mut sec.all_non_negative,
-                        &mut sec.baseline,
-                        &mut sec.baseline_low,
-                        &mut sec.baseline_high,
-                    )
-                };
-            if let SeriesStyle::Histogram(style) = entry.style {
-                let raw_baseline = style.baseline;
-                let effective_baseline = if constraint == ValueConstraint::NonNegative {
-                    raw_baseline.max(0.0)
-                } else {
-                    raw_baseline
-                };
-                if !*has_hist {
-                    *baseline = raw_baseline;
-                    *baseline_low = effective_baseline;
-                    *baseline_high = effective_baseline;
-                } else {
-                    *baseline_low = baseline_low.min(effective_baseline);
-                    *baseline_high = baseline_high.max(effective_baseline);
-                }
-                *has_hist = true;
-            }
-            if constraint != ValueConstraint::NonNegative {
-                *all_nn = false;
-            }
-        }
-
-        // Empty scales stay signed/unlocked rather than zero-locked.
-        for (slot, axis) in self.panes.iter_mut().enumerate() {
-            if !has_series[slot] {
-                axis.all_non_negative = false;
-            }
-            for (sec_idx, sec) in axis.extra_scales.iter_mut().enumerate() {
-                if !has_secondary_series[slot][sec_idx] {
-                    sec.all_non_negative = false;
-                }
-            }
-        }
+            .filter(|e| e.visible)
+            .map(|e| (e.pane_slot, &e.value_scale, e.series.constraint(), e.style));
+        compute_pane_policies(
+            &mut self.panes,
+            Some(self.main_pane_slot),
+            &self.model,
+            self.main_series_style,
+            self.main_series_visible,
+            visible_series,
+        );
     }
 
     pub(crate) fn pane_is_zero_locked(&self, slot: usize) -> bool {
@@ -323,7 +208,12 @@ impl ChartRuntime {
 
     pub(crate) fn set_pane_weight(&mut self, slot: usize, weight: f64) -> bool {
         if let Some(axis) = self.panes.get_mut(slot) {
-            axis.weight = weight;
+            if (axis.weight - weight).abs() > f64::EPSILON {
+                axis.weight = weight;
+                self.invalidate_axis_width_sigs();
+            } else {
+                axis.weight = weight;
+            }
             true
         } else {
             false
@@ -712,6 +602,42 @@ impl ChartRuntime {
         self.collect_scale_bounds(slot, &ValueScaleId::Right, range)
     }
 
+    fn main_series_raw_bounds(
+        &self,
+        range: Range<usize>,
+    ) -> Result<(f64, f64, ValueConstraint), gpui_klinechart_core::ChartModelError> {
+        match self.main_series_style {
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => {
+                let (lo, hi) = self.model.value_low_high_for_range(range)?;
+                Ok((lo, hi, ValueConstraint::Any))
+            }
+            MainSeriesStyle::Scalar(_) => {
+                let domain = self
+                    .model
+                    .main_series()
+                    .map_or(ValueConstraint::Any, ValueSeries::constraint);
+                let (lo, hi) = self.model.scalar_low_high_for_range(range, domain)?;
+                Ok((lo, hi, domain))
+            }
+        }
+    }
+
+    pub(crate) fn visible_value_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
+        let slot = self.pane_slot(pane)?;
+        let range = self.visible_bar_range()?;
+        let (mut min, mut max) = self.collect_pane_bounds(slot, &range);
+        if slot == self.main_pane_slot
+            && self.main_series_visible
+            && let Ok((lo, hi, _)) = self.main_series_raw_bounds(range)
+        {
+            min = min.min(lo);
+            max = max.max(hi);
+        }
+        (min.is_finite() && max.is_finite() && min <= max).then_some((min, max))
+    }
+
     pub(crate) fn collect_scale_bounds(
         &self,
         slot: usize,
@@ -785,33 +711,24 @@ impl ChartRuntime {
         let (mut min, mut max, baseline, domain) = if !self.main_series_visible {
             (f64::INFINITY, f64::NEG_INFINITY, None, ValueConstraint::Any)
         } else {
-            match self.main_series_style {
+            let (lo, hi, domain) = self.main_series_raw_bounds(scan_range.clone())?;
+            let baseline = match self.main_series_style {
                 MainSeriesStyle::Candlestick
                 | MainSeriesStyle::HollowCandlestick
-                | MainSeriesStyle::OhlcBar => {
-                    let (lo, hi) = self.model.value_low_high_for_range(scan_range.clone())?;
-                    (lo, hi, None, ValueConstraint::Any)
-                }
+                | MainSeriesStyle::OhlcBar => None,
                 MainSeriesStyle::Scalar(style) => {
                     let raw_baseline = match style {
                         SeriesStyle::Histogram(hist) => Some(hist.baseline),
                         _ => None,
                     };
-                    let domain = self
-                        .model
-                        .main_series()
-                        .map_or(ValueConstraint::Any, ValueSeries::constraint);
-                    let baseline = if is_non_negative_main && mode == ValueScaleMode::Linear {
+                    if is_non_negative_main && mode == ValueScaleMode::Linear {
                         raw_baseline.or(Some(0.0))
                     } else {
                         raw_baseline
-                    };
-                    let (lo, hi) = self
-                        .model
-                        .scalar_low_high_for_range(scan_range.clone(), domain)?;
-                    (lo, hi, baseline, domain)
+                    }
                 }
-            }
+            };
+            (lo, hi, baseline, domain)
         };
 
         // Fold visible external series mounted on the primary pane's Right scale before padding.

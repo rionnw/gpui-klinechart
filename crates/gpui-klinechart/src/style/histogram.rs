@@ -1,6 +1,6 @@
 //! Histogram column style data.
 
-use super::{Color, StyleError};
+use super::{Color, StyleError, TrendPalette};
 
 /// How a histogram chooses each column's color when no per-point color override
 /// is provided.
@@ -56,6 +56,16 @@ impl Default for HistogramStyle {
 }
 
 impl HistogramStyle {
+    /// Updates `positive_color`, `negative_color`, and `neutral_color` from
+    /// `palette` and returns `self`.
+    #[must_use]
+    pub const fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.positive_color = palette.up;
+        self.negative_color = palette.down;
+        self.neutral_color = palette.neutral;
+        self
+    }
+
     /// Validates baseline and width ratio.
     ///
     /// # Errors
@@ -118,6 +128,17 @@ impl HistogramStyleOverrides {
     #[must_use]
     pub const fn with_neutral_color(mut self, color: Color) -> Self {
         self.neutral_color = Some(color);
+        self
+    }
+
+    /// Sets `positive_color`, `negative_color`, and `neutral_color` from
+    /// `palette`, leaving `baseline`, `width_ratio`, and `color_mode`
+    /// untouched.
+    #[must_use]
+    pub const fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.positive_color = Some(palette.up);
+        self.negative_color = Some(palette.down);
+        self.neutral_color = Some(palette.neutral);
         self
     }
 

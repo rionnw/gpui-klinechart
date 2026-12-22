@@ -12,7 +12,9 @@ use std::time::Duration;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
-use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart::{
+    ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind, TrendPalette,
+};
 use gpui_klinechart_indicators::{Boll, IndicatorOverlayController, Rsi, Sma, Volume};
 use gpui_klinechart_overlays::{
     BackgroundBand, BackgroundBandsPrimitive, BarMark, ExecutionMark, LegendPrimitive,
@@ -26,6 +28,7 @@ struct FullShowcaseView {
     indicators: IndicatorOverlayController,
     trading: Rc<RefCell<TradingPrimitive>>,
     dark: bool,
+    red_up: bool,
     rng: u64,
     ticks_in_bar: u32,
     _task: Task<()>,
@@ -280,6 +283,7 @@ impl FullShowcaseView {
             indicators,
             trading,
             dark: true,
+            red_up: false,
             rng,
             ticks_in_bar: 0,
             _task,
@@ -288,11 +292,16 @@ impl FullShowcaseView {
 
     fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
-        let style = if self.dark {
-            ChartStyle::dark()
-        } else {
-            ChartStyle::light()
-        };
+        let style = build_chart_style(self.dark, self.red_up);
+        self.chart.update(cx, |chart, cx| {
+            chart.try_set_style(style, cx).expect("valid chart style");
+        });
+        cx.notify();
+    }
+
+    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.red_up = !self.red_up;
+        let style = build_chart_style(self.dark, self.red_up);
         self.chart.update(cx, |chart, cx| {
             chart.try_set_style(style, cx).expect("valid chart style");
         });
@@ -353,6 +362,11 @@ impl Render for FullShowcaseView {
         } else {
             "Switch to Dark Theme"
         };
+        let trend_label = if self.red_up {
+            "Trend: Red↑"
+        } else {
+            "Trend: Green↑"
+        };
         div()
             .flex()
             .flex_col()
@@ -371,16 +385,41 @@ impl Render for FullShowcaseView {
                     .child("gpui-klinechart · Full 4-Crate Showcase (Drag shapes, click X on order/pos)")
                     .child(
                         div()
-                            .id("toggle-theme")
-                            .test_support()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(border)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme))
-                            .child(theme_label),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("toggle-trend")
+                                    .test_support()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_trend),
+                                    )
+                                    .child(trend_label),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-theme")
+                                    .test_support()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_theme),
+                                    )
+                                    .child(theme_label),
+                            ),
                     ),
             )
             .child(
@@ -392,6 +431,21 @@ impl Render for FullShowcaseView {
                     .child(self.chart.clone()),
             )
     }
+}
+
+fn build_chart_style(dark: bool, red_up: bool) -> ChartStyle {
+    let base = if dark {
+        ChartStyle::dark()
+    } else {
+        ChartStyle::light()
+    };
+    let palette = match (dark, red_up) {
+        (true, false) => TrendPalette::green_up_dark(),
+        (true, true) => TrendPalette::red_up_dark(),
+        (false, false) => TrendPalette::green_up_light(),
+        (false, true) => TrendPalette::red_up_light(),
+    };
+    base.with_trend_palette(palette)
 }
 
 fn build_bars(rng: &mut u64, count: usize) -> Vec<Bar> {

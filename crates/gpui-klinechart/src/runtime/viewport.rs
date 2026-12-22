@@ -377,13 +377,10 @@ impl ChartRuntime {
         from: i64,
         to: i64,
     ) -> Result<(), ChartError> {
-        self.pointer.kinetic.reset();
         if from > to {
-            return Err(TimeScaleError::InvalidBarSpacing {
-                value: (to - from) as f64,
-            }
-            .into());
+            return Err(ChartError::InvalidTimeRange { from, to });
         }
+        self.pointer.kinetic.reset();
         let total = self.model.view_len();
         if total == 0 {
             return Ok(());

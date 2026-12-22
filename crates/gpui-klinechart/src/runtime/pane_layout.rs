@@ -298,6 +298,7 @@ impl ChartRuntime {
             let weight_changed = (axis.weight - weight).abs() > f64::EPSILON;
             axis.weight = weight;
             if weight_changed {
+                self.invalidate_axis_width_sigs();
                 let _ = self.refit_auto_panes();
             }
         } else {
@@ -305,6 +306,7 @@ impl ChartRuntime {
             axis.pinned = true;
             self.panes.push(axis);
             self.rebind_pane_slots();
+            self.invalidate_axis_width_sigs();
             self.refresh_pane_policies();
             self.resolve_overlay_pane_slots();
             let range = self.autoscale_bar_range();
@@ -320,6 +322,7 @@ impl ChartRuntime {
         pane: &PaneId,
         target_index: usize,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         let Some(current_index) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
@@ -333,12 +336,14 @@ impl ChartRuntime {
             let axis = self.panes.remove(current_index);
             self.panes.insert(target_index, axis);
             self.rebind_pane_slots();
+            self.invalidate_axis_width_sigs();
             self.resolve_overlay_pane_slots();
         }
         Ok(())
     }
 
     pub(crate) fn try_remove_pane(&mut self, pane: &PaneId) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         if pane.is_main() {
             return Err(ChartError::CannotRemoveMainPane);
         }
@@ -356,11 +361,23 @@ impl ChartRuntime {
                 series_count: series_in_use,
             });
         }
+        let primitives_in_use = self
+            .primitives
+            .iter()
+            .filter(|e| e.pane_slot == Some(slot))
+            .count();
+        if primitives_in_use > 0 {
+            return Err(ChartError::PaneHasPrimitives {
+                pane: pane.clone(),
+                primitive_count: primitives_in_use,
+            });
+        }
         self.panes.remove(slot);
         if self.panes.len() == 1 {
             self.panes[0].weight = 1.0;
         }
         self.rebind_pane_slots();
+        self.invalidate_axis_width_sigs();
         self.resolve_overlay_pane_slots();
         let _ = self.refit_auto_panes();
         Ok(())
@@ -382,6 +399,7 @@ impl ChartRuntime {
         min: f64,
         max: f64,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -420,6 +438,7 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         enabled: bool,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -464,6 +483,7 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         padding_fraction: Option<f64>,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         if let Some(padding) = padding_fraction {
             validate_padding(padding)?;
@@ -499,6 +519,7 @@ impl ChartRuntime {
         pane: &PaneId,
         padding_fraction: f64,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         validate_padding(padding_fraction)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -514,6 +535,7 @@ impl ChartRuntime {
         pane: &PaneId,
         scale: &ValueScaleId,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -543,12 +565,12 @@ impl ChartRuntime {
         if range.is_empty() {
             return None;
         }
-        if slot == self.main_pane_slot && scale.is_right() {
-            if let Some(series) = self.model.main_series() {
+        if slot == self.main_pane_slot && scale.is_right() && self.main_series_visible {
+            let primary = if let Some(series) = self.model.main_series() {
                 let values = series.values();
                 let mut found = None;
                 self.model
-                    .for_each_source_index_in_view(range, |_, source_index| {
+                    .for_each_source_index_in_view(range.clone(), |_, source_index| {
                         if found.is_none()
                             && let Some(Some(v)) = values.get(source_index).copied()
                             && v.is_finite()
@@ -559,42 +581,45 @@ impl ChartRuntime {
                     });
                 found
             } else {
-                for view_index in range {
+                let mut found = None;
+                for view_index in range.clone() {
                     if let Some(bar) = self.model.view_bar(view_index)
                         && bar.close.is_finite()
                         && bar.close > 0.0
                     {
-                        return Some(bar.close);
+                        found = Some(bar.close);
+                        break;
                     }
                 }
-                None
+                found
+            };
+            if primary.is_some() {
+                return primary;
             }
-        } else {
-            for entry in &self.external_series {
-                if !entry.visible || entry.pane_slot != slot || entry.value_scale != *scale {
-                    continue;
-                }
-                let values = entry.series.values();
-                let index_map = &entry.index_map;
-                let mut found = None;
-                self.model
-                    .for_each_source_index_in_view(range.clone(), |_, source_index| {
-                        if found.is_none()
-                            && let Some(series_index) =
-                                index_map.get(source_index).copied().flatten()
-                            && let Some(Some(v)) = values.get(series_index).copied()
-                            && v.is_finite()
-                            && v > 0.0
-                        {
-                            found = Some(v);
-                        }
-                    });
-                if found.is_some() {
-                    return found;
-                }
-            }
-            None
         }
+        for entry in &self.external_series {
+            if !entry.visible || entry.pane_slot != slot || entry.value_scale != *scale {
+                continue;
+            }
+            let values = entry.series.values();
+            let index_map = &entry.index_map;
+            let mut found = None;
+            self.model
+                .for_each_source_index_in_view(range.clone(), |_, source_index| {
+                    if found.is_none()
+                        && let Some(series_index) = index_map.get(source_index).copied().flatten()
+                        && let Some(Some(v)) = values.get(series_index).copied()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        found = Some(v);
+                    }
+                });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     pub(crate) fn try_set_pane_scale_mode(
@@ -611,6 +636,7 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         mode: ValueScaleMode,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -825,6 +851,7 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         inverted: bool,
     ) -> Result<bool, ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -867,6 +894,7 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         base: Option<f64>,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
@@ -920,11 +948,17 @@ impl ChartRuntime {
         pane: &PaneId,
         weight: f64,
     ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
         Self::validate_pane_weight(weight)?;
         let Some(axis) = self.pane_by_id_mut(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        axis.weight = weight;
+        if (axis.weight - weight).abs() > f64::EPSILON {
+            axis.weight = weight;
+            self.invalidate_axis_width_sigs();
+        } else {
+            axis.weight = weight;
+        }
         let _ = self.refit_auto_panes();
         Ok(())
     }

@@ -6,6 +6,126 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- **`gpui-klinechart` (kernel)**:
+  - Shared `TrendPalette` (`up`, `down`, `neutral`, `#[non_exhaustive]`,
+    optional `serde(default)`) with `green_up_dark()`, `green_up_light()`,
+    `red_up_dark()`, `red_up_light()`, `swapped()`, `for_change()`, and
+    overflow-safe `for_values()`. Re-exported from `style`, crate root, and
+    `prelude`.
+  - `TrendPalette` integration methods: `ChartStyle::with_trend_palette`,
+    `ChartStyle::trend_palette`, `ChartStyleOverrides::with_trend_palette`
+    (preserving existing `default_histogram` overrides),
+    `HistogramStyle::with_trend_palette`,
+    `HistogramStyleOverrides::with_trend_palette`, and
+    `BaselineStyle::with_trend_palette` (preserving all 4 gradient stop alphas).
+  - Configurable candlestick body width ratio `ChartStyle::candle_width_ratio`
+    (default `0.64`, valid range `(0.0, 1.0]`) and
+    `ChartStyleOverrides::with_candle_width_ratio`.
+  - Read-only chart data queries on `KLineChart`: `bar_at_timestamp`,
+    `bar_at_view_index`, `visible_bar_range`, and `visible_value_range`
+    (sharing `ChartRuntime::main_series_raw_bounds` with `fit_primary_pane`).
+  - Completed `ChartStyleOverrides` `with_*` builders for all 50 override
+    fields.
+  - Added `ChartError::InvalidTimeRange { from, to }` (overflow-safe, atomic
+    rejection on `from > to`) and `ChartError::PaneHasPrimitives { pane,
+    primitive_count }` (rejecting `try_remove_pane` while pane-scoped primitives
+    remain attached).
+- **`gpui-klinechart-charts` (new 5th workspace crate — 6 companion financial charts)**:
+  - Standalone companion financial charts outside `KLineChart` (feature-gated
+    with `default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure"]`
+    and optional default-off `serde`).
+  - Shared `ChartsError` (`thiserror`, `#[non_exhaustive]`, adding
+    `InvalidNonNegativeValue`, `InvalidColorDomain`, and `InvalidRatio`) and
+    `DivergingColorScale` (WCAG relative luminance contrast picker,
+    overflow-safe domain normalization, `serde(default)`).
+  - `sparkline` module: `SparklineStyle` (`area`, `area_for_change`, `line`,
+    `line_for_change`, chainable builders including `with_fill_alpha` preserving
+    existing RGB, `with_reference_line`, `with_total_slots`, `with_downsample`,
+    `validate`), `SparklineDownsample` (default `Lttb { min_spacing_px: 2.5 }`,
+    `MinMax { bucket_px }`, `None`), `paint_sparkline` (transparent background,
+    alpha-0 vertical gradient fill, `ContentMask` clipping, clamped dashed
+    strokes with segment cap, streaming zero-allocation LTTB / min-max
+    downsampling aware of `total_slots` and `NaN` runs, `fitted_value_range`
+    reuse, stroke inset), and stateless `Sparkline<T>` / `sparkline(...)`
+    `IntoElement` wrapper.
+  - `treemap` module: `TreemapNode`, `TreemapRect`, `TreemapTile`,
+    `TreemapLayout`, `TreemapStyle`, `compute_treemap_layout` (Bruls–Huizing–van
+    Wijk squarified layout with recursive group headers and overflow-safe
+    weighting), `paint_treemap` (4-level LOD typography, `ContentMask`, edge-clamped
+    tooltip), and interactive `TreemapChart` (hover highlight, click-to-drill-down
+    with breadcrumbs, layout caching).
+  - `equity` module: `EquityPoint`, `DrawdownSummary`, `PeriodMetrics`,
+    `EquitySeriesRole`, `EquitySeries`, `EquityFillMode`, `EquityHoverState`,
+    `EquitySelection`, `EquityCurveStyle`, pure helpers
+    (`cumulative_returns_from_nav`, `underwater_drawdown`, `excess_returns` via
+    `align_timestamps_to_base`, `compute_period_metrics`), `paint_equity_curve`
+    (zero-baseline split gradient with exact crossing interpolation, linked
+    underwater drawdown pane, max-DD shaded band, LTTB downsampling), and
+    interactive `EquityCurveChart` (legend toggles, crosshair hover,
+    outside-bounds drag-to-measure selection).
+  - `depth` module: `DepthLevel`, `DepthValueMode`, `DepthSide`,
+    `DepthCumulativePoint`, `DepthCurve`, `DepthStyle`, `DepthHoverInfo`,
+    `compute_depth_curve` (duplicate aggregation, outward accumulation, spread &
+    bps), `paint_depth_chart` (stepped bid/ask gradient curves, mid line, spread
+    pill, mirror hover), and interactive `DepthChart`.
+  - `heatmap` module: `MonthlyReturnCell`, `DailyReturnCell`,
+    `ReturnsHeatmapData`, `HeatmapCellHit`, `HeatmapStyle`,
+    `monthly_returns_from_daily` (timezone-aware compounding via
+    `civil_time_parts`), `paint_returns_heatmap` (monthly grid + compounded YTD
+    and GitHub-style daily calendar modes, diverging color bar), and interactive
+    `ReturnsHeatmapChart`.
+  - `term-structure` module: `TermPoint`, `TermSeries`, `TermXAxisMode`,
+    `CurveInterpolation`, `TermReferenceX`, `TermHoverInfo`,
+    `TermStructureStyle`, `sample_monotone_cubic` (Fritsch–Carlson zero-overshoot
+    interpolation), `paint_term_structure` (categorical/proportional X axis,
+    crossing-split spread fill, reference X marker), and interactive
+    `TermStructureChart`.
+  - Examples: `watchlist_sparklines`, `market_treemap`, `equity_curve`,
+    `orderbook_depth`, `returns_heatmap`, and `term_structure`, plus external
+    integration tests in `crates/gpui-klinechart-charts/tests/public_api.rs`.
+- **Examples & tooling**:
+  - `bar_replay` example in `gpui-klinechart-overlays` (pure host-side replay
+    with `Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,
+    `TrendPalette`, and `fit_content` framing).
+  - `intraday_timesharing` example in `gpui-klinechart-overlays` (zero-kernel-change
+    1m area time-sharing composition with `Vwap`, `Volume`, `PriceLinePrimitive`
+    `"Prev Close"`, `LegendPrimitive`, and `Price / Chg %` toggle).
+  - Red-Up / Green-Down `TrendPalette` toggle button in `full_kline.rs` (and
+    automated verification step in `scripts/verify-examples.py`).
+  - Visual README gallery (`assets/readme/` Hero GIF, 2 interactive GIFs, 9
+    high-DPI PNGs) and reproducible capture script
+    `scripts/capture-readme-media.py`.
+  - Updated `scripts/check-boundaries.py`, `scripts/verify-examples.py` (26
+    examples: 24 GUI + 2 CLI), `.github/workflows/ci.yml`, and
+    `.github/workflows/release.yml` for the 5-crate workspace and 6-chart
+    feature matrix.
+
+### Fixed
+
+- Suppressed the stray 1px bottom border in `paint_pane_separators` when
+  `ChartStyle::show_time_axis` is `false`.
+- Derived pane policies (`all_non_negative`, `has_histogram`, `baseline`) in
+  stateless `ChartFrame` rendering via shared Layer 1 `compute_pane_policies`,
+  matching stateful `KLineChart` behavior.
+- Bounded stateless `ChartFrame` crosshair resolution to chart/axis bounds,
+  included all pane weights in `left_axis_width_signature`, fell back to
+  visible external series on `PaneId::Main` in `first_visible_positive_value`,
+  unified blank `PaneId`/`ValueScaleId` validation across `try_*` APIs,
+  cached `PrimitiveEntry::layer`, and unified render/hit-test
+  `PrimitivePaintContext` construction.
+- Resolved `gpui-klinechart-charts` audit findings: hidden-primary equity
+  drawdown/selection/axis gating, single-point drag suppression, recursive
+  `treemap` `effective_weight`/`weighted_change` (single-pass $O(N)$),
+  validate-before-background in `depth`, interpolated `term_structure` hover
+  values/spreads, explicit `TreemapStyle`/`HeatmapStyle` tooltip colors,
+  revision-keyed hover caches, and shared `render_util` helper convergence.
+- Upgraded GitHub Actions `actions/checkout` and `actions/setup-python` to `v7`
+  (Node 24 compatibility).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

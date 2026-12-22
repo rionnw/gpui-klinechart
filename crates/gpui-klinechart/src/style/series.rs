@@ -7,7 +7,7 @@ use gpui_klinechart_core::ValueConstraint;
 
 use super::{
     ChartStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern,
-    LineStyle, LineStyleOverrides, StyleError, ValueFormatter, check_positive,
+    LineStyle, LineStyleOverrides, StyleError, TrendPalette, ValueFormatter, check_positive,
 };
 
 /// Visual style for an area series (stroke line plus top-to-bottom vertical
@@ -134,6 +134,19 @@ impl BaselineStyle {
             bottom_fill_color1: down.with_alpha(10),
             bottom_fill_color2: down.with_alpha(84),
         }
+    }
+
+    /// Applies `palette` to the upper/lower stroke and gradient fills while
+    /// preserving each gradient stop's existing alpha channel.
+    #[must_use]
+    pub const fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.top_line_color = palette.up;
+        self.bottom_line_color = palette.down;
+        self.top_fill_color1 = palette.up.with_alpha(self.top_fill_color1.a());
+        self.top_fill_color2 = palette.up.with_alpha(self.top_fill_color2.a());
+        self.bottom_fill_color1 = palette.down.with_alpha(self.bottom_fill_color1.a());
+        self.bottom_fill_color2 = palette.down.with_alpha(self.bottom_fill_color2.a());
+        self
     }
 
     /// Validates `base_value`, `line_width`, and `pattern`.

@@ -1474,3 +1474,383 @@ fn time_zone_offset_resolver_and_hollow_candlestick_and_pinned_crosshair() {
         );
     }
 }
+
+#[test]
+fn trend_palette_presets_mapping_and_style_integrations() {
+    use super::{BaselineStyle, HistogramColorMode, TrendPalette};
+
+    let dark = ChartStyle::dark();
+    let light = ChartStyle::light();
+
+    // Presets match ChartStyle::dark() / ChartStyle::light().
+    let g_dark = TrendPalette::green_up_dark();
+    let g_light = TrendPalette::green_up_light();
+    assert_eq!(TrendPalette::default(), g_dark);
+    assert_eq!(g_dark.up, dark.up_candle);
+    assert_eq!(g_dark.down, dark.down_candle);
+    assert_eq!(g_dark.neutral, dark.default_histogram.neutral_color);
+    assert_eq!(g_light.up, light.up_candle);
+    assert_eq!(g_light.down, light.down_candle);
+    assert_eq!(g_light.neutral, light.default_histogram.neutral_color);
+
+    let r_dark = TrendPalette::red_up_dark();
+    let r_light = TrendPalette::red_up_light();
+    assert_eq!(r_dark, g_dark.swapped());
+    assert_eq!(r_light, g_light.swapped());
+    assert_eq!(r_dark.up, g_dark.down);
+    assert_eq!(r_dark.down, g_dark.up);
+    assert_eq!(r_dark.neutral, g_dark.neutral);
+
+    // for_change and for_values edge cases.
+    assert_eq!(g_dark.for_change(1.5), g_dark.up);
+    assert_eq!(g_dark.for_change(-0.25), g_dark.down);
+    assert_eq!(g_dark.for_change(0.0), g_dark.neutral);
+    assert_eq!(g_dark.for_change(-0.0), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::NAN), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::INFINITY), g_dark.neutral);
+    assert_eq!(g_dark.for_change(f64::NEG_INFINITY), g_dark.neutral);
+
+    assert_eq!(g_dark.for_values(105.0, 100.0), g_dark.up);
+    assert_eq!(g_dark.for_values(95.0, 100.0), g_dark.down);
+    assert_eq!(g_dark.for_values(100.0, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(f64::MAX, -f64::MAX), g_dark.up);
+    assert_eq!(g_dark.for_values(-f64::MAX, f64::MAX), g_dark.down);
+    assert_eq!(g_dark.for_values(f64::NAN, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(100.0, f64::NAN), g_dark.neutral);
+    assert_eq!(g_dark.for_values(f64::INFINITY, 100.0), g_dark.neutral);
+    assert_eq!(g_dark.for_values(100.0, f64::NEG_INFINITY), g_dark.neutral);
+    assert_eq!(
+        g_dark.for_values(f64::INFINITY, f64::INFINITY),
+        g_dark.neutral
+    );
+
+    // HistogramStyle and HistogramStyleOverrides.
+    let custom = TrendPalette::new(
+        Color::from_rgb_hex(0x11aa22),
+        Color::from_rgb_hex(0xcc3344),
+        Color::from_rgb_hex(0x778899),
+    );
+    let hist = HistogramStyle {
+        baseline: 5.0,
+        width_ratio: 0.5,
+        color_mode: HistogramColorMode::ByBarDirection,
+        ..HistogramStyle::default()
+    }
+    .with_trend_palette(custom);
+    assert_eq!(hist.positive_color, custom.up);
+    assert_eq!(hist.negative_color, custom.down);
+    assert_eq!(hist.neutral_color, custom.neutral);
+    assert_eq!(hist.baseline, 5.0);
+    assert_eq!(hist.width_ratio, 0.5);
+    assert_eq!(hist.color_mode, HistogramColorMode::ByBarDirection);
+
+    let hist_ov = HistogramStyleOverrides::default()
+        .with_baseline(2.5)
+        .with_width_ratio(0.4)
+        .with_color_mode(HistogramColorMode::ByBarDirection)
+        .with_trend_palette(custom);
+    assert_eq!(hist_ov.positive_color, Some(custom.up));
+    assert_eq!(hist_ov.negative_color, Some(custom.down));
+    assert_eq!(hist_ov.neutral_color, Some(custom.neutral));
+    assert_eq!(hist_ov.baseline, Some(2.5));
+    assert_eq!(hist_ov.width_ratio, Some(0.4));
+    assert_eq!(hist_ov.color_mode, Some(HistogramColorMode::ByBarDirection));
+
+    // BaselineStyle preserves all 4 gradient stop alphas.
+    let baseline = BaselineStyle::dark(100.0);
+    let b_alphas = (
+        baseline.top_fill_color1.a(),
+        baseline.top_fill_color2.a(),
+        baseline.bottom_fill_color1.a(),
+        baseline.bottom_fill_color2.a(),
+    );
+    let b_updated = baseline.with_trend_palette(custom);
+    assert_eq!(b_updated.top_line_color, custom.up);
+    assert_eq!(b_updated.bottom_line_color, custom.down);
+    assert_eq!(b_updated.top_fill_color1, custom.up.with_alpha(b_alphas.0));
+    assert_eq!(b_updated.top_fill_color2, custom.up.with_alpha(b_alphas.1));
+    assert_eq!(
+        b_updated.bottom_fill_color1,
+        custom.down.with_alpha(b_alphas.2)
+    );
+    assert_eq!(
+        b_updated.bottom_fill_color2,
+        custom.down.with_alpha(b_alphas.3)
+    );
+
+    // ChartStyle::with_trend_palette leaves explicit wick/border/flat untouched.
+    let explicit_wick = Color::from_rgb_hex(0x010101);
+    let explicit_border = Color::from_rgb_hex(0x020202);
+    let explicit_flat = Color::from_rgb_hex(0x030303);
+    let mut styled = dark.clone();
+    styled.up_wick = Some(explicit_wick);
+    styled.down_wick = Some(explicit_wick);
+    styled.up_border = Some(explicit_border);
+    styled.down_border = Some(explicit_border);
+    styled.flat_candle = Some(explicit_flat);
+    assert_eq!(dark.trend_palette(), g_dark);
+    let recolored = styled.with_trend_palette(r_dark);
+    assert_eq!(recolored.up_candle, r_dark.up);
+    assert_eq!(recolored.down_candle, r_dark.down);
+    assert_eq!(recolored.default_histogram.positive_color, r_dark.up);
+    assert_eq!(recolored.default_histogram.negative_color, r_dark.down);
+    assert_eq!(recolored.default_histogram.neutral_color, r_dark.neutral);
+    assert_eq!(recolored.up_wick, Some(explicit_wick));
+    assert_eq!(recolored.down_wick, Some(explicit_wick));
+    assert_eq!(recolored.up_border, Some(explicit_border));
+    assert_eq!(recolored.down_border, Some(explicit_border));
+    assert_eq!(recolored.flat_candle, Some(explicit_flat));
+    assert_eq!(
+        recolored.trend_palette(),
+        TrendPalette::new(r_dark.up, r_dark.down, explicit_flat)
+    );
+
+    // ChartStyleOverrides::with_trend_palette preserves existing histogram fields.
+    let ov = ChartStyleOverrides {
+        default_histogram: Some(
+            HistogramStyleOverrides::default()
+                .with_baseline(10.0)
+                .with_width_ratio(0.75)
+                .with_color_mode(HistogramColorMode::ByBarDirection),
+        ),
+        ..Default::default()
+    }
+    .with_trend_palette(r_light);
+    assert_eq!(ov.up_candle, Some(r_light.up));
+    assert_eq!(ov.down_candle, Some(r_light.down));
+    let merged = ov.try_apply(&light).unwrap();
+    assert_eq!(merged.up_candle, r_light.up);
+    assert_eq!(merged.down_candle, r_light.down);
+    assert_eq!(merged.default_histogram.positive_color, r_light.up);
+    assert_eq!(merged.default_histogram.negative_color, r_light.down);
+    assert_eq!(merged.default_histogram.neutral_color, r_light.neutral);
+    assert_eq!(merged.default_histogram.baseline, 10.0);
+    assert_eq!(merged.default_histogram.width_ratio, 0.75);
+    assert_eq!(
+        merged.default_histogram.color_mode,
+        HistogramColorMode::ByBarDirection
+    );
+
+    // Also works when default_histogram starts as None.
+    let fresh_ov = ChartStyleOverrides::default().with_trend_palette(r_dark);
+    let fresh_merged = fresh_ov.try_apply(&dark).unwrap();
+    assert_eq!(fresh_merged.trend_palette(), r_dark);
+
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<TrendPalette>(&json).unwrap(), custom);
+        assert_eq!(
+            serde_json::from_str::<TrendPalette>("{}").unwrap(),
+            TrendPalette::default()
+        );
+    }
+}
+
+#[test]
+fn candle_width_ratio_defaults_validates_overrides_and_serde() {
+    let dark = ChartStyle::dark();
+    let light = ChartStyle::light();
+    assert_eq!(dark.candle_width_ratio, 0.64);
+    assert_eq!(light.candle_width_ratio, 0.64);
+
+    for valid in [0.01_f32, 0.5, 0.64, 0.85, 1.0] {
+        let mut style = dark.clone();
+        style.candle_width_ratio = valid;
+        assert!(style.validate().is_ok(), "expected {valid} to be valid");
+    }
+
+    for invalid in [0.0_f32, -0.2, 1.01, f32::NAN, f32::INFINITY] {
+        let err = ChartStyleOverrides::default()
+            .with_candle_width_ratio(invalid)
+            .try_apply(&dark)
+            .unwrap_err();
+        assert!(
+            matches!(err, StyleError::InvalidWidthRatio { .. }),
+            "expected InvalidWidthRatio for {invalid}, got {err:?}"
+        );
+    }
+
+    let ov = ChartStyleOverrides::default().with_candle_width_ratio(0.8);
+    let updated = ov.try_apply(&dark).unwrap();
+    assert_eq!(updated.candle_width_ratio, 0.8);
+    assert_ne!(updated, dark);
+
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&updated).unwrap();
+        let decoded: ChartStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.candle_width_ratio, 0.8);
+
+        let default_decoded: ChartStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_decoded.candle_width_ratio, 0.64);
+    }
+}
+
+#[test]
+fn chart_style_overrides_all_with_builders_apply_and_compare() {
+    use std::sync::Arc;
+
+    let base = ChartStyle::dark();
+    let c = |hex| Color::from_rgb_hex(hex);
+    let time_fmt: crate::style::TimeFormatter = Arc::new(|ts| format!("t{ts}"));
+    let tz_resolver: crate::style::TimeZoneOffsetResolver = Arc::new(|_| 3_600);
+    let value_fmt: crate::style::ValueFormatter = Arc::new(|v| format!("{v:.3}"));
+    let dashed_grid = LinePattern::Dashed {
+        dash: 4.0,
+        gap: 2.0,
+    };
+    let dashed_cross = LinePattern::Dashed {
+        dash: 3.0,
+        gap: 3.0,
+    };
+    let dashed_last = LinePattern::Dashed {
+        dash: 2.0,
+        gap: 1.0,
+    };
+    let palette = vec![c(0x111111), c(0x222222)];
+    let line_ov = LineStyleOverrides::default().with_width(2.5);
+    let hist_ov = HistogramStyleOverrides::default()
+        .with_baseline(1.5)
+        .with_width_ratio(0.5);
+
+    let ov = ChartStyleOverrides::default()
+        .with_background(c(0x010203))
+        .with_panel_background(c(0x040506))
+        .with_grid_line(c(0x070809))
+        .with_border(c(0x0a0b0c))
+        .with_text(c(0x0d0e0f))
+        .with_muted_text(c(0x101112))
+        .with_up_candle(c(0x131415))
+        .with_down_candle(c(0x161718))
+        .with_hollow_up_candles(true)
+        .with_up_wick(Some(c(0x191a1b)))
+        .with_down_wick(Some(c(0x1c1d1e)))
+        .with_up_border(Some(c(0x1f2021)))
+        .with_down_border(Some(c(0x222324)))
+        .with_candle_width_ratio(0.8)
+        .with_show_horizontal_grid(false)
+        .with_show_vertical_grid(false)
+        .with_grid_line_pattern(dashed_grid)
+        .with_pane_separator_color(Some(c(0x252627)))
+        .with_pane_separator_thickness(5.0)
+        .with_flat_candle(Some(c(0x28292a)))
+        .with_crosshair_color(Some(c(0x2b2c2d)))
+        .with_crosshair_width(2.0)
+        .with_crosshair_pattern(dashed_cross)
+        .with_crosshair_label_background(Some(c(0x2e2f30)))
+        .with_crosshair_label_text(Some(c(0x313233)))
+        .with_crosshair_label_corner_radius(4.0)
+        .with_show_crosshair_horizontal(false)
+        .with_show_crosshair_vertical(false)
+        .with_show_last_price_line(false)
+        .with_last_price_line_color(Some(c(0x343536)))
+        .with_last_price_line_width(1.75)
+        .with_last_price_line_pattern(dashed_last)
+        .with_show_last_price_label(false)
+        .with_show_value_axis(false)
+        .with_show_time_axis(false)
+        .with_line_palette(palette.clone())
+        .with_default_line(line_ov)
+        .with_default_histogram(hist_ov)
+        .with_last_price_line_alpha(123)
+        .with_label_font_size(14.0)
+        .with_small_font_size(10.0)
+        .with_font_family("JetBrains Mono")
+        .with_tabular_nums(false)
+        .with_time_formatter(Some(time_fmt.clone()))
+        .with_time_zone_offset_seconds(7_200)
+        .with_time_zone_offset_resolver(Some(tz_resolver.clone()))
+        .with_value_formatter(Some(value_fmt.clone()))
+        .with_tick_mark_density(4.5)
+        .with_entire_text_only(false)
+        .with_value_min_move(0.001);
+
+    let applied = ov.try_apply(&base).expect("all overrides must be valid");
+    assert_eq!(applied.background, c(0x010203));
+    assert_eq!(applied.panel_background, c(0x040506));
+    assert_eq!(applied.grid_line, c(0x070809));
+    assert_eq!(applied.border, c(0x0a0b0c));
+    assert_eq!(applied.text, c(0x0d0e0f));
+    assert_eq!(applied.muted_text, c(0x101112));
+    assert_eq!(applied.up_candle, c(0x131415));
+    assert_eq!(applied.down_candle, c(0x161718));
+    assert!(applied.hollow_up_candles);
+    assert_eq!(applied.up_wick, Some(c(0x191a1b)));
+    assert_eq!(applied.down_wick, Some(c(0x1c1d1e)));
+    assert_eq!(applied.up_border, Some(c(0x1f2021)));
+    assert_eq!(applied.down_border, Some(c(0x222324)));
+    assert_eq!(applied.candle_width_ratio, 0.8);
+    assert!(!applied.show_horizontal_grid);
+    assert!(!applied.show_vertical_grid);
+    assert_eq!(applied.grid_line_pattern, dashed_grid);
+    assert_eq!(applied.pane_separator_color, Some(c(0x252627)));
+    assert_eq!(applied.pane_separator_thickness, 5.0);
+    assert_eq!(applied.flat_candle, Some(c(0x28292a)));
+    assert_eq!(applied.crosshair_color, Some(c(0x2b2c2d)));
+    assert_eq!(applied.crosshair_width, 2.0);
+    assert_eq!(applied.crosshair_pattern, dashed_cross);
+    assert_eq!(applied.crosshair_label_background, Some(c(0x2e2f30)));
+    assert_eq!(applied.crosshair_label_text, Some(c(0x313233)));
+    assert_eq!(applied.crosshair_label_corner_radius, 4.0);
+    assert!(!applied.show_crosshair_horizontal);
+    assert!(!applied.show_crosshair_vertical);
+    assert!(!applied.show_last_price_line);
+    assert_eq!(applied.last_price_line_color, Some(c(0x343536)));
+    assert_eq!(applied.last_price_line_width, 1.75);
+    assert_eq!(applied.last_price_line_pattern, dashed_last);
+    assert!(!applied.show_last_price_label);
+    assert!(!applied.show_value_axis);
+    assert!(!applied.show_time_axis);
+    assert_eq!(applied.line_palette, palette);
+    assert_eq!(applied.default_line.width, 2.5);
+    assert_eq!(applied.default_histogram.baseline, 1.5);
+    assert_eq!(applied.default_histogram.width_ratio, 0.5);
+    assert_eq!(applied.last_price_line_alpha, 123);
+    assert_eq!(applied.label_font_size, 14.0);
+    assert_eq!(applied.small_font_size, 10.0);
+    assert_eq!(applied.font_family, "JetBrains Mono");
+    assert!(!applied.tabular_nums);
+    assert!(Arc::ptr_eq(
+        applied.time_formatter.as_ref().unwrap(),
+        &time_fmt
+    ));
+    assert_eq!(applied.time_zone_offset_seconds, 7_200);
+    assert!(Arc::ptr_eq(
+        applied.time_zone_offset_resolver.as_ref().unwrap(),
+        &tz_resolver
+    ));
+    assert!(Arc::ptr_eq(
+        applied.value_formatter.as_ref().unwrap(),
+        &value_fmt
+    ));
+    assert_eq!(applied.tick_mark_density, 4.5);
+    assert!(!applied.entire_text_only);
+    assert_eq!(applied.value_min_move, 0.001);
+    assert_ne!(applied, base);
+
+    // Individual grid toggles operate independently.
+    let horiz_only = ChartStyleOverrides::default()
+        .with_show_horizontal_grid(false)
+        .try_apply(&base)
+        .unwrap();
+    assert!(!horiz_only.show_horizontal_grid);
+    assert!(horiz_only.show_vertical_grid);
+    assert_ne!(horiz_only, base);
+
+    // Clearing optional color fields with Some(None) distinguishes from default None.
+    let cleared_ov = ChartStyleOverrides::default()
+        .with_up_wick(None)
+        .with_down_wick(None)
+        .with_up_border(None)
+        .with_down_border(None)
+        .with_crosshair_color(None);
+    assert_ne!(cleared_ov, ChartStyleOverrides::default());
+    let cleared = cleared_ov.try_apply(&applied).unwrap();
+    assert_eq!(cleared.up_wick, None);
+    assert_eq!(cleared.down_wick, None);
+    assert_eq!(cleared.up_border, None);
+    assert_eq!(cleared.down_border, None);
+    assert_eq!(cleared.crosshair_color, None);
+    assert_ne!(cleared, applied);
+}

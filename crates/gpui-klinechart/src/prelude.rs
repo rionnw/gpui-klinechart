@@ -15,5 +15,6 @@ pub use crate::primitive::{Primitive, PrimitiveId, PrimitiveLayer, PrimitiveScop
 pub use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, Color, HistogramStyle,
     HistogramStyleOverrides, LinePattern, LineStyle, LineStyleOverrides, LineType,
-    MainSeriesAppearance, MainSeriesStyle, SeriesAppearance, SeriesStyle, ValueFormat,
+    MainSeriesAppearance, MainSeriesStyle, SeriesAppearance, SeriesStyle, TrendPalette,
+    ValueFormat,
 };

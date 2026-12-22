@@ -21,7 +21,14 @@ pub(super) fn paint_candles(
     };
     let step = ctx.conflation_step();
     let slot = time_projection.bar_spacing() * step as f64;
+    let raw_ratio = f64::from(ctx.style.candle_width_ratio);
+    let width_ratio = if raw_ratio.is_finite() && raw_ratio > 0.0 && raw_ratio <= 1.0 {
+        raw_ratio
+    } else {
+        0.64
+    };
     let min_body_width = if step > 1 { ctx.hairline } else { 1.0 };
+    let body_w = (slot * width_ratio).max(min_body_width).min(slot);
     for_each_conflated_bar_bucket_with_colors(
         ctx.model,
         ctx.bar_colors,
@@ -38,7 +45,7 @@ pub(super) fn paint_candles(
                 center,
                 (open, high, low, close),
                 color_override,
-                (slot, min_body_width),
+                body_w,
                 projection,
                 ctx,
             );
@@ -52,7 +59,7 @@ fn paint_candle_at(
     center: f64,
     (open, high, low, close): (f64, f64, f64, f64),
     color_override: Option<BarColorOverride>,
-    (slot, min_body_width): (f64, f64),
+    body_w: f64,
     projection: &ValueProjection,
     ctx: &RenderContext<'_>,
 ) {
@@ -90,7 +97,6 @@ fn paint_candle_at(
     let y_open = ctx.snap(y_open);
     let y_close = ctx.snap(y_close);
 
-    let body_w = (slot * 0.64).max(min_body_width).min(slot);
     let wick_w = ctx.hairline;
     let center_phys = (center * ctx.sf).round();
 

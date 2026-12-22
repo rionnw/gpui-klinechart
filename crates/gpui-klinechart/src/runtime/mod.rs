@@ -305,12 +305,12 @@ impl ChartRuntime {
         self.style_revision.hash(&mut hasher);
         self.panes.len().hash(&mut hasher);
         for axis in &self.panes {
+            axis.weight.to_bits().hash(&mut hasher);
             let Some(sec) = axis.secondary_scale(&ValueScaleId::Left) else {
                 0u8.hash(&mut hasher);
                 continue;
             };
             1u8.hash(&mut hasher);
-            axis.weight.to_bits().hash(&mut hasher);
             sec.all_non_negative.hash(&mut hasher);
             sec.has_histogram.hash(&mut hasher);
             sec.scale.is_inverted().hash(&mut hasher);

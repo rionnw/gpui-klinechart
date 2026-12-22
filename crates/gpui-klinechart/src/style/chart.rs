@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use super::{
     AreaStyle, BaselineStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides,
-    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver,
+    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver, TrendPalette,
     check_non_negative, check_positive,
 };
+
+const DEFAULT_CANDLE_WIDTH_RATIO: f32 = 0.64;
 
 /// Shared time-label formatter callback; may capture host state such as a
 /// timezone offset or locale. Callbacks are `Arc`-shared and `Send + Sync`, so
@@ -79,6 +81,10 @@ pub struct ChartStyle {
     pub up_border: Option<Color>,
     /// Optional bearish candle border color; `None` draws no extra border.
     pub down_border: Option<Color>,
+    /// Fraction of the horizontal bar slot occupied by each candlestick body;
+    /// must be finite and within `(0.0, 1.0]` (default `0.64`). Adjacent candle
+    /// gaps scale dynamically as `slot * (1.0 - candle_width_ratio)`.
+    pub candle_width_ratio: f32,
     /// Whether horizontal value-axis grid lines are painted (default `true`).
     pub show_horizontal_grid: bool,
     /// Whether vertical time-axis grid lines are painted (default `true`).
@@ -211,6 +217,7 @@ impl fmt::Debug for ChartStyle {
             .field("down_wick", &self.down_wick)
             .field("up_border", &self.up_border)
             .field("down_border", &self.down_border)
+            .field("candle_width_ratio", &self.candle_width_ratio)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
             .field("grid_line_pattern", &self.grid_line_pattern)
@@ -284,6 +291,7 @@ impl PartialEq for ChartStyle {
             && self.down_wick == other.down_wick
             && self.up_border == other.up_border
             && self.down_border == other.down_border
+            && self.candle_width_ratio == other.candle_width_ratio
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
             && self.grid_line_pattern == other.grid_line_pattern
@@ -362,6 +370,7 @@ impl ChartStyle {
             down_wick: None,
             up_border: None,
             down_border: None,
+            candle_width_ratio: DEFAULT_CANDLE_WIDTH_RATIO,
             show_horizontal_grid: true,
             show_vertical_grid: true,
             grid_line_pattern: LinePattern::Solid,
@@ -437,6 +446,7 @@ impl ChartStyle {
             down_wick: None,
             up_border: None,
             down_border: None,
+            candle_width_ratio: DEFAULT_CANDLE_WIDTH_RATIO,
             show_horizontal_grid: true,
             show_vertical_grid: true,
             grid_line_pattern: LinePattern::Solid,
@@ -502,6 +512,14 @@ impl ChartStyle {
     pub fn validate(&self) -> Result<(), StyleError> {
         self.default_line.validate()?;
         self.default_histogram.validate()?;
+        if !self.candle_width_ratio.is_finite()
+            || self.candle_width_ratio <= 0.0
+            || self.candle_width_ratio > 1.0
+        {
+            return Err(StyleError::InvalidWidthRatio {
+                value: self.candle_width_ratio,
+            });
+        }
         if let LinePattern::Dashed { dash, gap } = self.grid_line_pattern {
             check_positive("grid_line_dash", dash)?;
             check_positive("grid_line_gap", gap)?;
@@ -633,6 +651,32 @@ impl ChartStyle {
         Ok(style)
     }
 
+    /// Applies `palette` to `up_candle`, `down_candle`, and `default_histogram`
+    /// and returns `self`.
+    ///
+    /// Explicit `up_wick`, `down_wick`, `up_border`, `down_border`, and
+    /// `flat_candle` overrides are left untouched (when `None`, they keep
+    /// their existing fallback behavior).
+    #[must_use]
+    pub fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.up_candle = palette.up;
+        self.down_candle = palette.down;
+        self.default_histogram = self.default_histogram.with_trend_palette(palette);
+        self
+    }
+
+    /// Extracts the active [`TrendPalette`] from `up_candle`, `down_candle`,
+    /// and `flat_candle` (falling back to `default_histogram.neutral_color`).
+    #[must_use]
+    pub fn trend_palette(&self) -> TrendPalette {
+        TrendPalette::new(
+            self.up_candle,
+            self.down_candle,
+            self.flat_candle
+                .unwrap_or(self.default_histogram.neutral_color),
+        )
+    }
+
     /// Derives a theme-matched volume [`HistogramStyle`].
     ///
     /// Uses `baseline = 0.0` and [`HistogramColorMode::ByBarDirection`],
@@ -741,6 +785,8 @@ pub struct ChartStyleOverrides {
         )
     )]
     pub down_border: Option<Option<Color>>,
+    /// Optional replacement candlestick body width ratio in `(0.0, 1.0]`.
+    pub candle_width_ratio: Option<f32>,
     /// Optional replacement for horizontal grid visibility.
     pub show_horizontal_grid: Option<bool>,
     /// Optional replacement for vertical grid visibility.
@@ -887,6 +933,7 @@ impl fmt::Debug for ChartStyleOverrides {
             .field("down_wick", &self.down_wick)
             .field("up_border", &self.up_border)
             .field("down_border", &self.down_border)
+            .field("candle_width_ratio", &self.candle_width_ratio)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
             .field("grid_line_pattern", &self.grid_line_pattern)
@@ -966,6 +1013,7 @@ impl PartialEq for ChartStyleOverrides {
             && self.down_wick == other.down_wick
             && self.up_border == other.up_border
             && self.down_border == other.down_border
+            && self.candle_width_ratio == other.candle_width_ratio
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
             && self.grid_line_pattern == other.grid_line_pattern
@@ -1065,10 +1113,77 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::candle_width_ratio`] and returns `self`.
+    #[must_use]
+    pub fn with_candle_width_ratio(mut self, ratio: f32) -> Self {
+        self.candle_width_ratio = Some(ratio);
+        self
+    }
+
+    /// Sets `up_candle` and `down_candle` and updates `default_histogram`
+    /// colors in place without overwriting any existing histogram `baseline`,
+    /// `width_ratio`, or `color_mode` overrides.
+    #[must_use]
+    pub fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.up_candle = Some(palette.up);
+        self.down_candle = Some(palette.down);
+        let hist = self
+            .default_histogram
+            .get_or_insert_with(HistogramStyleOverrides::default);
+        *hist = hist.with_trend_palette(palette);
+        self
+    }
+
     /// Sets [`Self::hollow_up_candles`] and returns `self`.
     #[must_use]
     pub fn with_hollow_up_candles(mut self, hollow: bool) -> Self {
         self.hollow_up_candles = Some(hollow);
+        self
+    }
+
+    /// Sets [`Self::up_wick`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_up_wick(mut self, color: Option<Color>) -> Self {
+        self.up_wick = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_wick`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_down_wick(mut self, color: Option<Color>) -> Self {
+        self.down_wick = Some(color);
+        self
+    }
+
+    /// Sets [`Self::up_border`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_up_border(mut self, color: Option<Color>) -> Self {
+        self.up_border = Some(color);
+        self
+    }
+
+    /// Sets [`Self::down_border`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_down_border(mut self, color: Option<Color>) -> Self {
+        self.down_border = Some(color);
+        self
+    }
+
+    /// Sets [`Self::show_horizontal_grid`] and returns `self`.
+    #[must_use]
+    pub fn with_show_horizontal_grid(mut self, show: bool) -> Self {
+        self.show_horizontal_grid = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_vertical_grid`] and returns `self`.
+    #[must_use]
+    pub fn with_show_vertical_grid(mut self, show: bool) -> Self {
+        self.show_vertical_grid = Some(show);
         self
     }
 
@@ -1132,6 +1247,14 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::crosshair_color`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_crosshair_color(mut self, color: Option<Color>) -> Self {
+        self.crosshair_color = Some(color);
+        self
+    }
+
     /// Sets [`Self::crosshair_width`] and returns `self`.
     #[must_use]
     pub fn with_crosshair_width(mut self, width: f32) -> Self {
@@ -1162,6 +1285,27 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::show_crosshair_horizontal`] and returns `self`.
+    #[must_use]
+    pub fn with_show_crosshair_horizontal(mut self, show: bool) -> Self {
+        self.show_crosshair_horizontal = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_crosshair_vertical`] and returns `self`.
+    #[must_use]
+    pub fn with_show_crosshair_vertical(mut self, show: bool) -> Self {
+        self.show_crosshair_vertical = Some(show);
+        self
+    }
+
+    /// Sets [`Self::show_last_price_line`] and returns `self`.
+    #[must_use]
+    pub fn with_show_last_price_line(mut self, show: bool) -> Self {
+        self.show_last_price_line = Some(show);
+        self
+    }
+
     /// Sets [`Self::last_price_line_color`] (`Some(c)` sets it; `None` clears
     /// it) and returns `self`.
     #[must_use]
@@ -1181,6 +1325,41 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_last_price_line_pattern(mut self, pattern: LinePattern) -> Self {
         self.last_price_line_pattern = Some(pattern);
+        self
+    }
+
+    /// Sets [`Self::show_last_price_label`] and returns `self`.
+    #[must_use]
+    pub fn with_show_last_price_label(mut self, show: bool) -> Self {
+        self.show_last_price_label = Some(show);
+        self
+    }
+
+    /// Sets [`Self::line_palette`] and returns `self`.
+    #[must_use]
+    pub fn with_line_palette(mut self, palette: Vec<Color>) -> Self {
+        self.line_palette = Some(palette);
+        self
+    }
+
+    /// Sets [`Self::default_line`] and returns `self`.
+    #[must_use]
+    pub fn with_default_line(mut self, overrides: LineStyleOverrides) -> Self {
+        self.default_line = Some(overrides);
+        self
+    }
+
+    /// Sets [`Self::default_histogram`] and returns `self`.
+    #[must_use]
+    pub fn with_default_histogram(mut self, overrides: HistogramStyleOverrides) -> Self {
+        self.default_histogram = Some(overrides);
+        self
+    }
+
+    /// Sets [`Self::last_price_line_alpha`] and returns `self`.
+    #[must_use]
+    pub fn with_last_price_line_alpha(mut self, alpha: u8) -> Self {
+        self.last_price_line_alpha = Some(alpha);
         self
     }
 
@@ -1240,6 +1419,27 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::small_font_size`] and returns `self`.
+    #[must_use]
+    pub fn with_small_font_size(mut self, size: f32) -> Self {
+        self.small_font_size = Some(size);
+        self
+    }
+
+    /// Sets [`Self::tick_mark_density`] and returns `self`.
+    #[must_use]
+    pub fn with_tick_mark_density(mut self, density: f32) -> Self {
+        self.tick_mark_density = Some(density);
+        self
+    }
+
+    /// Sets [`Self::entire_text_only`] and returns `self`.
+    #[must_use]
+    pub fn with_entire_text_only(mut self, enabled: bool) -> Self {
+        self.entire_text_only = Some(enabled);
+        self
+    }
+
     /// Sets [`Self::value_min_move`] and returns `self`.
     #[must_use]
     pub fn with_value_min_move(mut self, min_move: f64) -> Self {
@@ -1293,6 +1493,9 @@ impl ChartStyleOverrides {
         }
         if let Some(value) = self.down_border {
             style.down_border = value;
+        }
+        if let Some(value) = self.candle_width_ratio {
+            style.candle_width_ratio = value;
         }
         if let Some(value) = self.show_horizontal_grid {
             style.show_horizontal_grid = value;

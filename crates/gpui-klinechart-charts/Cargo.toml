@@ -1,0 +1,61 @@
+[package]
+name = "gpui-klinechart-charts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["gpui", "kline", "chart", "finance", "treemap"]
+categories = ["gui", "visualization", "finance"]
+description = "Standalone companion financial charts for gpui-klinechart (sparkline, treemap, equity curve, order-book depth, returns heatmap, and term structure)"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure"]
+sparkline = []
+treemap = []
+equity = []
+depth = []
+heatmap = []
+term-structure = []
+serde = ["dep:serde", "gpui-klinechart/serde"]
+
+[dependencies]
+gpui-klinechart.workspace = true
+gpui-kit.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support", "driver"] }
+serde_json.workspace = true
+
+[[example]]
+name = "watchlist_sparklines"
+required-features = ["sparkline"]
+
+[[example]]
+name = "market_treemap"
+required-features = ["treemap"]
+
+[[example]]
+name = "equity_curve"
+required-features = ["equity"]
+
+[[example]]
+name = "orderbook_depth"
+required-features = ["depth"]
+
+[[example]]
+name = "returns_heatmap"
+required-features = ["heatmap"]
+
+[[example]]
+name = "term_structure"
+required-features = ["term-structure"]
+
+[lints]
+workspace = true
