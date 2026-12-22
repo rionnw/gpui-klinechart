@@ -4,29 +4,36 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, InteractiveElement, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas,
-    div,
+    App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div,
 };
-use gpui_klinechart_core::{Bar, BarStore, LastUpdate, ValueScaleMode, ValueSeries};
+use gpui_klinechart_core::{Bar, BarStore, LastUpdate, ValueScale, ValueScaleMode, ValueSeries};
 
 use crate::callbacks::{
-    ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction, PointerCallback,
+    ChartEvent, ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction, PointerCallback,
     PointerEventKind, PointerInterceptCallback, ViewportCallback,
 };
 use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
-use crate::options::{ChartOptions, CrosshairMode};
-use crate::pane::{PaneId, SeriesId};
+use crate::layout::ChartLayoutMetrics;
+use crate::options::{ChartOptions, CrosshairMode, PinnedCrosshair};
+use crate::pane::{PaneId, SeriesId, ValueScaleId};
 use crate::primitive::{Primitive, PrimitiveId, TextShapeCache};
 use crate::render::{RenderCache, paint_runtime};
 use crate::runtime::ChartRuntime;
-use crate::runtime::crosshair::mouse_up_out_shift_magnet;
+use crate::runtime::crosshair::mouse_up_out_temporary_magnet;
+
 use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, Color, MainSeriesAppearance,
     MainSeriesStyle, SeriesAppearance, SeriesStyle, ValueFormat,
 };
+
+#[inline]
+fn is_magnet_modifier(modifiers: &Modifiers, cx: &App) -> bool {
+    modifiers.secondary(cx)
+}
 
 /// GPUI chart component backed by [`crate::core::ChartModel`] and explicit
 /// [`ChartStyle`] injection.
@@ -52,21 +59,25 @@ pub struct KLineChart {
     batch_flush_listeners: bool,
 }
 
+impl EventEmitter<ChartEvent> for KLineChart {}
+
 /// Construction, options & batching.
 impl KLineChart {
     /// Creates an empty chart with the default dark style and default options.
     #[must_use]
     pub fn new() -> Self {
+        let runtime = ChartRuntime::new();
+        let last_viewport = Some(runtime.viewport_snapshot());
         Self {
-            state: Rc::new(RefCell::new(ChartRuntime::new())),
+            state: Rc::new(RefCell::new(runtime)),
             on_viewport_change: None,
             on_crosshair_change: None,
             on_pointer_event: None,
             on_click: None,
             on_context_menu: None,
             on_key_down: None,
-            last_viewport: None,
-            last_crosshair: None,
+            last_viewport,
+            last_crosshair: Some(None),
             focus_handle: None,
             render_cache: Rc::new(RefCell::new(RenderCache::new())),
             text_cache: Rc::new(RefCell::new(TextShapeCache::new())),
@@ -84,16 +95,18 @@ impl KLineChart {
     /// thresholds.
     pub fn try_with_options(options: ChartOptions) -> Result<Self, ChartError> {
         options.validate()?;
+        let runtime = ChartRuntime::with_options(options);
+        let last_viewport = Some(runtime.viewport_snapshot());
         Ok(Self {
-            state: Rc::new(RefCell::new(ChartRuntime::with_options(options))),
+            state: Rc::new(RefCell::new(runtime)),
             on_viewport_change: None,
             on_crosshair_change: None,
             on_pointer_event: None,
             on_click: None,
             on_context_menu: None,
             on_key_down: None,
-            last_viewport: None,
-            last_crosshair: None,
+            last_viewport,
+            last_crosshair: Some(None),
             focus_handle: None,
             render_cache: Rc::new(RefCell::new(RenderCache::new())),
             text_cache: Rc::new(RefCell::new(TextShapeCache::new())),
@@ -153,7 +166,7 @@ impl KLineChart {
             self.batch_dirty = false;
             let flush = std::mem::take(&mut self.batch_flush_listeners);
             if flush {
-                self.flush_listeners();
+                self.flush_listeners(cx);
             }
             cx.notify();
         }
@@ -167,7 +180,7 @@ impl KLineChart {
             return;
         }
         if flush_listeners {
-            self.flush_listeners();
+            self.flush_listeners(cx);
         }
         cx.notify();
     }
@@ -188,25 +201,27 @@ impl KLineChart {
         self.mark_dirty(cx, true);
     }
 
-    fn flush_listeners(&mut self) {
-        if self.on_viewport_change.is_none() && self.on_crosshair_change.is_none() {
-            return;
-        }
+    fn flush_listeners(&mut self, cx: &mut Context<Self>) {
         let (viewport, crosshair) = {
             let state = self.state.borrow();
             (state.viewport_snapshot(), state.crosshair_snapshot())
         };
-        if self.on_viewport_change.is_some() && self.last_viewport != Some(viewport) {
+        if self.last_viewport != Some(viewport) {
             self.last_viewport = Some(viewport);
             if let Some(callback) = self.on_viewport_change.clone() {
                 callback(viewport.0, viewport.1);
             }
+            cx.emit(ChartEvent::ViewportChanged {
+                bar_spacing: viewport.0,
+                right_offset: viewport.1,
+            });
         }
-        if self.on_crosshair_change.is_some() && self.last_crosshair != Some(crosshair.clone()) {
+        if self.last_crosshair != Some(crosshair.clone()) {
             self.last_crosshair = Some(crosshair.clone());
             if let Some(callback) = self.on_crosshair_change.clone() {
-                callback(crosshair);
+                callback(crosshair.clone());
             }
+            cx.emit(ChartEvent::CrosshairChanged(crosshair));
         }
     }
 }
@@ -372,8 +387,8 @@ impl KLineChart {
     }
 
     /// Switches the presentation mode of the main pane series (`Candlestick`,
-    /// `OhlcBar`, or `Scalar(Line | Area | Baseline | Histogram)`), refits
-    /// automatic scales, and repaints.
+    /// `HollowCandlestick`, `OhlcBar`, or `Scalar(Line | Area | Baseline | Histogram)`),
+    /// refits automatic scales, and repaints.
     ///
     /// When backed by OHLC bars, switching to a scalar style renders `Bar::close`
     /// while keeping all bars and mounted series intact.
@@ -381,8 +396,8 @@ impl KLineChart {
     /// # Errors
     ///
     /// Returns [`ChartError::MainSeriesRequiresBars`] when selecting
-    /// `Candlestick` or `OhlcBar` while in pure scalar mode, or
-    /// [`ChartError::Style`] when the inner style fails validation.
+    /// `Candlestick`, `HollowCandlestick`, or `OhlcBar` while in pure scalar mode,
+    /// or [`ChartError::Style`] when the inner style fails validation.
     pub fn try_set_main_series_style(
         &mut self,
         appearance: impl Into<MainSeriesAppearance>,
@@ -751,10 +766,125 @@ impl KLineChart {
         self.state.borrow().y_to_value(pane, window_y)
     }
 
+    /// Projects a raw value onto vertical window coordinates in `scale` on
+    /// `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn value_to_y_for(&self, pane: &PaneId, scale: &ValueScaleId, value: f64) -> Option<f64> {
+        self.state.borrow().value_to_y_for(pane, scale, value)
+    }
+
+    /// Converts a window-space vertical coordinate into a raw value in `scale`
+    /// on `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn y_to_value_for(
+        &self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        window_y: f64,
+    ) -> Option<f64> {
+        self.state.borrow().y_to_value_for(pane, scale, window_y)
+    }
+
     /// Returns the pane occupying window vertical coordinate `window_y`.
     #[must_use]
     pub fn pane_at_y(&self, window_y: f64) -> Option<PaneId> {
         self.state.borrow().pane_at_window_y(window_y)
+    }
+
+    /// Returns a post-layout geometry snapshot with `container_bounds` in
+    /// window coordinates and all sub-regions in chart-local coordinates, or
+    /// `None` before layout.
+    #[must_use]
+    pub fn layout_metrics(&self) -> Option<ChartLayoutMetrics> {
+        self.state.borrow().layout_metrics()
+    }
+
+    /// Converts a GPUI window coordinate into chart-local coordinates relative
+    /// to the container origin, or `None` before layout.
+    #[must_use]
+    pub fn window_to_local(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        self.state.borrow().window_to_local(position)
+    }
+
+    /// Converts a chart-local coordinate relative to the container origin into
+    /// GPUI window coordinates, or `None` before layout.
+    #[must_use]
+    pub fn local_to_window(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        self.state.borrow().local_to_window(position)
+    }
+
+    /// Projects a timestamp onto horizontal chart-local coordinates using the
+    /// active view timeline.
+    #[must_use]
+    pub fn time_to_local_x(&self, timestamp: i64) -> Option<f64> {
+        self.state.borrow().time_to_local_x(timestamp)
+    }
+
+    /// Projects a continuous logical bar index onto horizontal chart-local
+    /// coordinates.
+    #[must_use]
+    pub fn logical_to_local_x(&self, logical_index: f64) -> Option<f64> {
+        self.state.borrow().logical_to_local_x(logical_index)
+    }
+
+    /// Converts a chart-local horizontal coordinate to a continuous logical bar
+    /// index.
+    #[must_use]
+    pub fn local_x_to_logical(&self, local_x: f64) -> Option<f64> {
+        self.state.borrow().local_x_to_logical(local_x)
+    }
+
+    /// Converts a chart-local horizontal coordinate to an interpolated
+    /// timestamp.
+    #[must_use]
+    pub fn local_x_to_time(&self, local_x: f64) -> Option<i64> {
+        self.state.borrow().local_x_to_time(local_x)
+    }
+
+    /// Projects a raw value onto vertical chart-local coordinates in `pane`'s
+    /// primary scale.
+    #[must_use]
+    pub fn value_to_local_y(&self, pane: &PaneId, value: f64) -> Option<f64> {
+        self.state.borrow().value_to_local_y(pane, value)
+    }
+
+    /// Converts a chart-local vertical coordinate into a raw value in `pane`'s
+    /// primary scale.
+    #[must_use]
+    pub fn local_y_to_value(&self, pane: &PaneId, local_y: f64) -> Option<f64> {
+        self.state.borrow().local_y_to_value(pane, local_y)
+    }
+
+    /// Projects a raw value onto vertical chart-local coordinates in `scale` on
+    /// `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn value_to_local_y_for(
+        &self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        value: f64,
+    ) -> Option<f64> {
+        self.state.borrow().value_to_local_y_for(pane, scale, value)
+    }
+
+    /// Converts a chart-local vertical coordinate into a raw value in `scale`
+    /// on `pane` (returns `None` when the pane or scale is unregistered).
+    #[must_use]
+    pub fn local_y_to_value_for(
+        &self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        local_y: f64,
+    ) -> Option<f64> {
+        self.state
+            .borrow()
+            .local_y_to_value_for(pane, scale, local_y)
+    }
+
+    /// Returns the pane occupying chart-local vertical coordinate `local_y`.
+    #[must_use]
+    pub fn pane_at_local_y(&self, local_y: f64) -> Option<PaneId> {
+        self.state.borrow().pane_at_local_y(local_y)
     }
 }
 
@@ -789,6 +919,110 @@ impl KLineChart {
     #[must_use]
     pub fn pane_scale_mode(&self, pane: &PaneId) -> Option<ValueScaleMode> {
         self.state.borrow().pane_scale_mode(pane)
+    }
+
+    /// Returns a snapshot clone of the [`ValueScale`] registered under `scale`
+    /// on `pane`, or `None` when the pane or scale is unregistered.
+    #[must_use]
+    pub fn pane_scale_for(&self, pane: &PaneId, scale: &ValueScaleId) -> Option<ValueScale> {
+        self.state.borrow().pane_scale_for(pane, scale).cloned()
+    }
+
+    /// Switches the vertical scale mode of `scale` on `pane` while preserving
+    /// raw bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`],
+    /// [`ChartError::UnsupportedPaneScaleMode`], or [`ChartError::ValueScale`].
+    pub fn try_set_pane_scale_mode_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        mode: ValueScaleMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_mode_for(pane, scale, mode)
+        })
+    }
+
+    /// Inverts or restores `scale` on `pane` and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_scale_inverted_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        inverted: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_inverted_for(pane, scale, inverted)
+        })
+    }
+
+    /// Sets or clears the explicit [`ValueFormat`] for `scale` on `pane` and
+    /// repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::PaneNotFound`], [`ChartError::ValueScaleNotFound`], or
+    /// [`ChartError::Style`].
+    pub fn try_set_pane_value_format_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        format: Option<ValueFormat>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_value_format_for(pane, scale, format)
+        })
+    }
+
+    /// Sets or clears the vertical auto-scale padding fraction for `scale` on
+    /// `pane`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::Model`],
+    /// [`ChartError::PaneNotFound`], or [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_scale_padding_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        padding: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_padding_for(pane, scale, padding)
+        })
+    }
+
+    /// Sets an explicit vertical range on `scale` of `pane` and disables
+    /// auto-scaling for that scale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`].
+    pub fn try_set_pane_scale_range_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        min: f64,
+        max: f64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_range_for(pane, scale, min, max)
+        })
     }
 
     /// Switches the vertical scale mode of `pane` while preserving raw bounds.
@@ -830,6 +1064,25 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_auto_scale(pane, enabled))
+    }
+
+    /// Enables or disables automatic scaling on `scale` of `pane`; enabling
+    /// immediately refits that scale to its active visible range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScaleNotFound`].
+    pub fn try_set_pane_auto_scale_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        auto_scale: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_auto_scale_for(pane, scale, auto_scale)
+        })
     }
 
     /// Fits all auto-scaled panes to the visible view bars and repaints.
@@ -901,6 +1154,23 @@ impl KLineChart {
         })
     }
 
+    /// Re-enables automatic fitting on `scale` of `pane` using that scale's
+    /// active padding fraction, fits it to visible view bars, and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], [`ChartError::ValueScale`], or
+    /// [`ChartError::Model`] when fitting fails.
+    pub fn try_reset_pane_scale_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_reset_pane_scale_for(pane, scale))
+    }
+
     /// Returns the active reference base value used by `Percentage` /
     /// `IndexedTo100` modes on `pane`.
     #[must_use]
@@ -934,6 +1204,29 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_scale_base(pane, base))
+    }
+
+    /// Sets or clears the explicit reference base used by `Percentage` /
+    /// `IndexedTo100` modes on `scale` of `pane`.
+    ///
+    /// Pass `Some(base)` to lock a fixed reference value, or `None` to revert
+    /// to automatic anchoring on the first visible positive value on `scale`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScale`] for a
+    /// non-finite or non-positive base.
+    pub fn try_set_pane_scale_base_for(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        base: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_scale_base_for(pane, scale, base)
+        })
     }
 
     /// Returns `true` when `pane`'s vertical axis is inverted (smaller values
@@ -1033,6 +1326,12 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_set_pane_range(pane, min, max))
     }
 
+    /// Relative height weight of `pane`, or `None` when absent.
+    #[must_use]
+    pub fn pane_weight(&self, pane: &PaneId) -> Option<f64> {
+        self.state.borrow().pane_weight_by_id(pane)
+    }
+
     /// Updates the relative height weight of `pane`.
     ///
     /// # Errors
@@ -1089,6 +1388,13 @@ impl KLineChart {
         self.state.borrow().series_pane(id)
     }
 
+    /// Returns the vertical value scale bound to external series `id`, or
+    /// `None` when absent.
+    #[must_use]
+    pub fn series_scale(&self, series_id: SeriesId) -> Option<ValueScaleId> {
+        self.state.borrow().series_scale(series_id).cloned()
+    }
+
     /// Returns the resolved [`SeriesStyle`] of external series `id`, or `None`
     /// when absent.
     #[must_use]
@@ -1130,6 +1436,27 @@ impl KLineChart {
         let appearance = appearance.into();
         self.mutate_result(cx, |runtime| {
             runtime.try_add_series(series, pane, appearance)
+        })
+    }
+
+    /// Mounts an external timestamped [`ValueSeries`] onto `pane` bound to an
+    /// explicit vertical `scale` (`Right`, `Left`, or `Overlay`) and repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// or [`ChartError::Style`].
+    pub fn try_add_series_on_scale(
+        &mut self,
+        pane: PaneId,
+        scale: ValueScaleId,
+        series: ValueSeries,
+        appearance: impl Into<SeriesAppearance>,
+        cx: &mut Context<Self>,
+    ) -> Result<SeriesId, ChartError> {
+        let appearance = appearance.into();
+        self.mutate_result(cx, |runtime| {
+            runtime.try_add_series_on_scale(pane, scale, series, appearance)
         })
     }
 
@@ -1286,6 +1613,22 @@ impl KLineChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartError> {
         self.mutate_result(cx, |runtime| runtime.try_set_series_pane(id, pane))
+    }
+
+    /// Rebinds a mounted external series to a different vertical `scale` within
+    /// its current pane, synchronizes secondary scales, refits auto axes, and
+    /// repaints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidScaleId`] or [`ChartError::SeriesNotFound`].
+    pub fn try_set_series_scale(
+        &mut self,
+        series_id: SeriesId,
+        scale: ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_set_series_scale(series_id, scale))
     }
 
     /// Shows or hides external series `id` on canvas, legends, magnet snapping,
@@ -1455,22 +1798,25 @@ impl KLineChart {
         self.mutate_result(cx, |runtime| runtime.try_apply_style_overrides(overrides))
     }
 
-    /// Configured base crosshair mode (before temporary `Shift`-magnet).
+    /// Configured base crosshair mode (before temporary platform secondary-key
+    /// magnet: `Cmd` on macOS, `Ctrl` on Windows/Linux).
     #[must_use]
     pub fn crosshair_mode(&self) -> CrosshairMode {
         self.state.borrow().crosshair_mode()
     }
 
-    /// Effective crosshair mode after applying temporary `Shift`-magnet.
+    /// Effective crosshair mode after applying temporary platform secondary-key
+    /// magnet (`Cmd` on macOS, `Ctrl` on Windows/Linux).
     #[must_use]
     pub fn effective_crosshair_mode(&self) -> CrosshairMode {
         self.state.borrow().effective_crosshair_mode()
     }
 
-    /// Whether temporary `Shift`-magnet snapping is currently engaged.
+    /// Whether temporary platform secondary-key magnet snapping (`Cmd` on
+    /// macOS, `Ctrl` on Windows/Linux) is currently engaged.
     #[must_use]
-    pub fn shift_magnet_active(&self) -> bool {
-        self.state.borrow().shift_magnet_active()
+    pub fn temporary_magnet_active(&self) -> bool {
+        self.state.borrow().temporary_magnet_active()
     }
 
     /// Updates the base crosshair mode, notifies crosshair listeners, and
@@ -1502,6 +1848,51 @@ impl KLineChart {
         }
     }
 
+    /// Current programmatically pinned crosshair specification, if any.
+    #[must_use]
+    pub fn pinned_crosshair(&self) -> Option<PinnedCrosshair> {
+        self.state.borrow().pinned_crosshair()
+    }
+
+    /// Sets or clears a programmatically pinned crosshair that takes precedence
+    /// over both live cursor hover and synchronized external crosshairs.
+    ///
+    /// If the target pane is removed or both `value` and `timestamp` fall
+    /// outside the visible plot range, rendering falls back to the live cursor
+    /// or external crosshair. Never invokes `on_crosshair_change` or emits
+    /// [`ChartEvent::CrosshairChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`] for an empty named pane id or
+    /// [`ChartError::InvalidOption`] when `value` is non-finite without
+    /// mutating state.
+    pub fn try_set_pinned_crosshair(
+        &mut self,
+        pinned: Option<PinnedCrosshair>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        let changed = self.state.borrow_mut().try_set_pinned_crosshair(pinned)?;
+        if changed {
+            self.mark_dirty(cx, false);
+        }
+        Ok(())
+    }
+
+    /// Clears the programmatically pinned crosshair and restores live tracking.
+    /// Returns `true` when a pinned crosshair was previously active.
+    pub fn clear_pinned_crosshair(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self
+            .state
+            .borrow_mut()
+            .try_set_pinned_crosshair(None)
+            .expect("clearing pinned crosshair is infallible");
+        if changed {
+            self.mark_dirty(cx, false);
+        }
+        changed
+    }
+
     /// Installs or clears the horizontal viewport change callback.
     ///
     /// This is a single-slot setter: installing a new callback overwrites any
@@ -1509,9 +1900,9 @@ impl KLineChart {
     /// panning, zooming, layout fits, and programmatic view mutations that
     /// change `(bar_spacing, right_offset)`.
     pub fn set_on_viewport_change(&mut self, callback: Option<ViewportCallback>) {
-        self.last_viewport = callback
-            .as_ref()
-            .map(|_| self.state.borrow().viewport_snapshot());
+        if callback.is_some() && self.batch_depth == 0 {
+            self.last_viewport = Some(self.state.borrow().viewport_snapshot());
+        }
         self.on_viewport_change = callback;
     }
 
@@ -1521,9 +1912,9 @@ impl KLineChart {
     /// previously registered listener. The callback receives `None` when the
     /// cursor leaves the plot area.
     pub fn set_on_crosshair_change(&mut self, callback: Option<CrosshairCallback>) {
-        self.last_crosshair = callback
-            .as_ref()
-            .map(|_| self.state.borrow().crosshair_snapshot());
+        if callback.is_some() && self.batch_depth == 0 {
+            self.last_crosshair = Some(self.state.borrow().crosshair_snapshot());
+        }
         self.on_crosshair_change = callback;
     }
 
@@ -1562,9 +1953,11 @@ impl KLineChart {
     /// focus and receives a [`gpui_kit::KeyDownEvent`].
     ///
     /// This is a single-slot setter: installing a new callback overwrites any
-    /// previously registered listener. The chart implements no built-in
-    /// keyboard shortcuts; returning `true` stops propagation, refreshes
-    /// auto-scaled panes, and repaints in the same frame.
+    /// previously registered listener. Returning `true` stops propagation,
+    /// refreshes auto-scaled panes, and repaints in the same frame. When unset
+    /// or returning `false`, built-in keyboard navigation runs if
+    /// [`ChartOptions::enable_keyboard_navigation`] is `true` and no
+    /// Ctrl/Cmd/Alt modifier is held.
     pub fn set_on_key_down(&mut self, callback: Option<KeyCallback>) {
         self.on_key_down = callback;
     }
@@ -1584,9 +1977,9 @@ impl KLineChart {
     ) {
         let changed = {
             let mut state = self.state.borrow_mut();
-            let allow = event.modifiers.shift
+            let allow = is_magnet_modifier(&event.modifiers, cx)
                 && (state.pointer.cursor_local.is_some() || !state.pointer.drag.is_none());
-            state.set_shift_magnet(allow)
+            state.set_temporary_magnet(allow)
         };
         if changed {
             self.notify_after_change(cx);
@@ -1594,12 +1987,24 @@ impl KLineChart {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(callback) = self.on_key_down.clone() else {
-            return;
-        };
-        if callback(event) {
+        if let Some(callback) = self.on_key_down.clone()
+            && callback(event)
+        {
             cx.stop_propagation();
             let _ = self.state.borrow_mut().refit_auto_panes();
+            self.notify_after_change(cx);
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        let handled = self
+            .state
+            .borrow_mut()
+            .handle_key_navigation(event.keystroke.key.as_str(), modifiers.shift);
+        if handled {
+            cx.stop_propagation();
             self.notify_after_change(cx);
         }
     }
@@ -1618,7 +2023,7 @@ impl KLineChart {
         let shift_changed = self
             .state
             .borrow_mut()
-            .set_shift_magnet(event.modifiers.shift);
+            .set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx));
         let (local, pointer_event) = {
             let state = self.state.borrow();
             let Some(local) = state.local_from_window(event.position) else {
@@ -1658,7 +2063,11 @@ impl KLineChart {
                 state.pointer.drag = ActiveDrag::ExternalCapture {
                     button: event.button,
                 };
-                state.pointer.press_origin = None;
+                state.pointer.press_origin = (event.button == MouseButton::Left).then_some((
+                    local.0,
+                    local.1,
+                    event.click_count,
+                ));
                 state.pointer.was_inside_bounds = true;
             }
             state.pointer.cursor_local = Some(local);
@@ -1679,6 +2088,7 @@ impl KLineChart {
             if let Some(cb) = &self.on_context_menu {
                 cb(&pointer_event);
             }
+            cx.emit(ChartEvent::ContextMenu(pointer_event));
             if force_notify {
                 self.notify_after_change(cx);
             }
@@ -1708,7 +2118,7 @@ impl KLineChart {
         if *hovered {
             return;
         }
-        let (changed, leave_event) = {
+        let (changed, was_inside, leave_event) = {
             let mut state = self.state.borrow_mut();
             if !state.pointer.drag.is_none() {
                 return;
@@ -1722,7 +2132,7 @@ impl KLineChart {
             if state.pointer.hover_cursor.take().is_some() {
                 changed = true;
             }
-            changed |= state.set_shift_magnet(false);
+            changed |= state.set_temporary_magnet(false);
             let pe = (was_inside && self.on_pointer_event.is_some()).then(|| {
                 state.build_pointer_event(
                     PointerEventKind::Leave,
@@ -1732,7 +2142,7 @@ impl KLineChart {
                     None,
                 )
             });
-            (changed, pe)
+            (changed, was_inside, pe)
         };
         let mut repaint = changed;
         if let Some(leave_event) = leave_event {
@@ -1741,6 +2151,9 @@ impl KLineChart {
                 let _ = self.state.borrow_mut().refit_auto_panes();
                 repaint = true;
             }
+        }
+        if was_inside {
+            cx.emit(ChartEvent::PointerLeft);
         }
         if repaint {
             self.notify_after_change(cx);
@@ -1754,21 +2167,30 @@ impl KLineChart {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (local, is_inside, was_inside, drag_snapshot, hit) = {
-            let state = self.state.borrow();
+        let (local, is_inside, was_inside, drag_snapshot, pre_shift_changed, hit) = {
+            let mut state = self.state.borrow_mut();
             let Some(local) = state.local_from_window(event.position) else {
                 return;
             };
             let is_inside = hitbox_hovered && state.point_in_bounds(local);
             let drag = state.pointer.drag;
-            let hit = if is_inside
+            let (pre_shift_changed, hit) = if is_inside
                 && (drag.is_none() || matches!(drag, ActiveDrag::ExternalCapture { .. }))
             {
-                state.hit_test_primitives(event.position)
+                let shift_changed =
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx));
+                (shift_changed, state.hit_test_primitives(event.position))
             } else {
-                None
+                (false, None)
             };
-            (local, is_inside, state.pointer.was_inside_bounds, drag, hit)
+            (
+                local,
+                is_inside,
+                state.pointer.was_inside_bounds,
+                drag,
+                pre_shift_changed,
+                hit,
+            )
         };
 
         // External pointer capture routes Move/implicit-Up exclusively to on_pointer_event.
@@ -1779,14 +2201,15 @@ impl KLineChart {
                 state.pointer.was_inside_bounds = is_inside;
                 state.pointer.cursor_local = is_inside.then_some(local);
                 state.pointer.hover_cursor = hit.as_ref().and_then(|(_, h)| h.cursor);
-                let next_shift = if released && !is_inside {
+                let next_magnet = if released && !is_inside {
                     false
                 } else {
-                    event.modifiers.shift
+                    is_magnet_modifier(&event.modifiers, cx)
                 };
-                let shift_changed = state.set_shift_magnet(next_shift);
+                let shift_changed = pre_shift_changed | state.set_temporary_magnet(next_magnet);
                 if released {
                     state.pointer.drag = ActiveDrag::None;
+                    state.pointer.press_origin = None;
                 }
                 let pe = state.build_pointer_event(
                     if released {
@@ -1802,15 +2225,18 @@ impl KLineChart {
                 (shift_changed, pe)
             };
             let action = self.dispatch_pointer_intercept(&pe);
-            if released && !is_inside && self.on_pointer_event.is_some() {
-                let leave_event = self.state.borrow().build_pointer_event(
-                    PointerEventKind::Leave,
-                    None,
-                    event.modifiers,
-                    event.position,
-                    None,
-                );
-                let _ = self.dispatch_pointer_intercept(&leave_event);
+            if released && !is_inside {
+                if self.on_pointer_event.is_some() {
+                    let leave_event = self.state.borrow().build_pointer_event(
+                        PointerEventKind::Leave,
+                        None,
+                        event.modifiers,
+                        event.position,
+                        None,
+                    );
+                    let _ = self.dispatch_pointer_intercept(&leave_event);
+                }
+                cx.emit(ChartEvent::PointerLeft);
             }
             if released || shift_changed || action != PointerAction::Propagate {
                 let _ = self.state.borrow_mut().refit_auto_panes();
@@ -1825,7 +2251,7 @@ impl KLineChart {
                 let mut state = self.state.borrow_mut();
                 state.pointer.was_inside_bounds = false;
                 state.pointer.cursor_local = None;
-                state.set_shift_magnet(false);
+                state.set_temporary_magnet(false);
                 state.pointer.hover_cursor = None;
                 state.build_pointer_event(
                     PointerEventKind::Leave,
@@ -1839,6 +2265,7 @@ impl KLineChart {
             if action != PointerAction::Propagate {
                 let _ = self.state.borrow_mut().refit_auto_panes();
             }
+            cx.emit(ChartEvent::PointerLeft);
             self.notify_after_change(cx);
             return;
         }
@@ -1856,7 +2283,7 @@ impl KLineChart {
                 if state.pointer.hover_cursor.take().is_some() {
                     changed = true;
                 }
-                changed |= state.set_shift_magnet(false);
+                changed |= state.set_temporary_magnet(false);
                 changed
             };
             if changed {
@@ -1866,33 +2293,43 @@ impl KLineChart {
         }
 
         let new_hover = hit.as_ref().and_then(|(_, h)| h.cursor);
-        let (hover_changed, shift_changed, move_event) = {
+        let (hover_changed, shift_changed, emit_move_events, move_event, move_hit) = {
             let mut state = self.state.borrow_mut();
-            state.pointer.was_inside_bounds = is_inside;
+            if drag_snapshot.is_none() || is_inside {
+                state.pointer.was_inside_bounds = is_inside;
+            }
             let hover_changed = state.pointer.hover_cursor != new_hover;
             state.pointer.hover_cursor = new_hover;
-            let shift_changed = if is_inside || !drag_snapshot.is_none() {
-                state.set_shift_magnet(event.modifiers.shift)
-            } else {
-                false
-            };
-            let pe = if self.on_pointer_event.is_some() && (is_inside || !drag_snapshot.is_none()) {
-                Some(state.build_pointer_event(
+            let shift_changed = pre_shift_changed
+                | if is_inside || !drag_snapshot.is_none() {
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx))
+                } else {
+                    false
+                };
+            let emit_move_events =
+                state.options.emit_pointer_move_events && is_inside && drag_snapshot.is_none();
+            let need_intercept =
+                self.on_pointer_event.is_some() && (is_inside || !drag_snapshot.is_none());
+            let (pe, move_hit) = if need_intercept {
+                let move_hit = emit_move_events.then(|| hit.clone()).flatten();
+                let pe = state.build_pointer_event(
                     PointerEventKind::Move,
                     event.pressed_button,
                     event.modifiers,
                     event.position,
                     hit,
-                ))
+                );
+                (Some(pe), move_hit)
             } else {
-                None
+                (None, hit)
             };
-            (hover_changed, shift_changed, pe)
+            (hover_changed, shift_changed, emit_move_events, pe, move_hit)
         };
 
         let mut force_notify = hover_changed || shift_changed;
-        if let Some(pe) = move_event {
-            match self.dispatch_pointer_intercept(&pe) {
+        let mut refitted_by_intercept = false;
+        if let Some(ref pe) = move_event {
+            match self.dispatch_pointer_intercept(pe) {
                 PointerAction::Consume => {
                     let _ = self.state.borrow_mut().refit_auto_panes();
                     self.notify_after_change(cx);
@@ -1901,22 +2338,68 @@ impl KLineChart {
                 PointerAction::PropagateAndRepaint => {
                     let _ = self.state.borrow_mut().refit_auto_panes();
                     force_notify = true;
+                    refitted_by_intercept = true;
                 }
                 PointerAction::Propagate => {}
             }
         }
 
-        let changed = {
+        let (changed, implicit_leave, pointer_moved_event) = {
             let mut state = self.state.borrow_mut();
             let now = state.elapsed_ms();
             let mut changed = false;
+            let mut implicit_leave = false;
             if !state.pointer.drag.is_none() && event.pressed_button != Some(MouseButton::Left) {
                 let _ = state.pointer_release(Some(local.0), now, cx.reduce_motion());
                 changed = true;
+                if !is_inside && state.pointer.was_inside_bounds {
+                    state.pointer.was_inside_bounds = false;
+                    state.pointer.cursor_local = None;
+                    state.pointer.hover_cursor = None;
+                    state.set_temporary_magnet(false);
+                    implicit_leave = true;
+                }
             }
-            changed |= state.pointer_move(local, now);
-            changed
+            if !implicit_leave {
+                changed |= state.pointer_move(local, now);
+            }
+            let pointer_moved_event =
+                if !implicit_leave && emit_move_events && state.pointer.drag.is_none() {
+                    if !refitted_by_intercept && let Some(pe) = move_event {
+                        Some(pe)
+                    } else {
+                        Some(state.build_pointer_event(
+                            PointerEventKind::Move,
+                            event.pressed_button,
+                            event.modifiers,
+                            event.position,
+                            move_hit,
+                        ))
+                    }
+                } else {
+                    None
+                };
+            (changed, implicit_leave, pointer_moved_event)
         };
+        if let Some(pe) = pointer_moved_event {
+            cx.emit(ChartEvent::PointerMoved(pe));
+        }
+        if implicit_leave {
+            if self.on_pointer_event.is_some() {
+                let leave_event = self.state.borrow().build_pointer_event(
+                    PointerEventKind::Leave,
+                    None,
+                    event.modifiers,
+                    event.position,
+                    None,
+                );
+                let action = self.dispatch_pointer_intercept(&leave_event);
+                if action != PointerAction::Propagate {
+                    let _ = self.state.borrow_mut().refit_auto_panes();
+                }
+            }
+            cx.emit(ChartEvent::PointerLeft);
+        }
         if changed || force_notify {
             self.notify_after_change(cx);
         }
@@ -1933,20 +2416,40 @@ impl KLineChart {
                 ActiveDrag::ExternalCapture { button } if button == event.button
             ) {
                 state.pointer.drag = ActiveDrag::None;
+                let press_origin = if event.button == MouseButton::Left {
+                    state.pointer.press_origin.take()
+                } else {
+                    None
+                };
+                let double_click = !out
+                    && event.button == MouseButton::Left
+                    && matches!(
+                        (press_origin, local),
+                        (Some((ox, oy, count)), Some((lx, ly)))
+                            if count >= 2 && (lx - ox).hypot(ly - oy) <= 3.0
+                    );
                 let shift_changed = if out {
                     state.pointer.cursor_local = None;
                     state.pointer.hover_cursor = None;
                     state.pointer.was_inside_bounds = false;
-                    mouse_up_out_shift_magnet(true).is_some_and(|next| state.set_shift_magnet(next))
+                    mouse_up_out_temporary_magnet(true)
+                        .is_some_and(|next| state.set_temporary_magnet(next))
                 } else {
-                    state.set_shift_magnet(event.modifiers.shift)
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx))
                 };
                 let hit = if out {
                     None
                 } else {
                     state.hit_test_primitives(event.position)
                 };
-                (true, false, shift_changed, None, hit, was_inside)
+                (
+                    true,
+                    false,
+                    shift_changed,
+                    double_click.then_some(PointerEventKind::DoubleClick),
+                    hit,
+                    was_inside,
+                )
             } else {
                 let was_dragging = !state.pointer.drag.is_none();
                 if event.button == MouseButton::Left && was_dragging {
@@ -1974,10 +2477,10 @@ impl KLineChart {
                     state.pointer.cursor_local = None;
                     state.pointer.hover_cursor = None;
                     state.pointer.was_inside_bounds = false;
-                    mouse_up_out_shift_magnet(was_dragging)
-                        .is_some_and(|next| state.set_shift_magnet(next))
+                    mouse_up_out_temporary_magnet(was_dragging)
+                        .is_some_and(|next| state.set_temporary_magnet(next))
                 } else {
-                    state.set_shift_magnet(event.modifiers.shift)
+                    state.set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx))
                 };
                 let hit = if out {
                     None
@@ -1996,7 +2499,7 @@ impl KLineChart {
         };
 
         if was_external {
-            let up_event = self.state.borrow().build_pointer_event(
+            let mut up_event = self.state.borrow().build_pointer_event(
                 PointerEventKind::Up,
                 Some(event.button),
                 event.modifiers,
@@ -2004,15 +2507,22 @@ impl KLineChart {
                 hit,
             );
             let _ = self.dispatch_pointer_intercept(&up_event);
-            if out && self.on_pointer_event.is_some() {
-                let leave_event = self.state.borrow().build_pointer_event(
-                    PointerEventKind::Leave,
-                    None,
-                    event.modifiers,
-                    event.position,
-                    None,
-                );
-                let _ = self.dispatch_pointer_intercept(&leave_event);
+            if click_kind == Some(PointerEventKind::DoubleClick) {
+                up_event.kind = PointerEventKind::DoubleClick;
+                let _ = self.dispatch_pointer_intercept(&up_event);
+            }
+            if out {
+                if self.on_pointer_event.is_some() {
+                    let leave_event = self.state.borrow().build_pointer_event(
+                        PointerEventKind::Leave,
+                        None,
+                        event.modifiers,
+                        event.position,
+                        None,
+                    );
+                    let _ = self.dispatch_pointer_intercept(&leave_event);
+                }
+                cx.emit(ChartEvent::PointerLeft);
             }
             let _ = self.state.borrow_mut().refit_auto_panes();
             self.notify_after_change(cx);
@@ -2020,9 +2530,7 @@ impl KLineChart {
         }
 
         let mut force_notify = was_dragging || out || shift_changed;
-        let up_event = if self.on_pointer_event.is_some()
-            || (click_kind.is_some() && self.on_click.is_some())
-        {
+        let up_event = if self.on_pointer_event.is_some() || click_kind.is_some() {
             Some(self.state.borrow().build_pointer_event(
                 PointerEventKind::Up,
                 Some(event.button),
@@ -2068,20 +2576,28 @@ impl KLineChart {
             if let Some(cb) = &self.on_click {
                 cb(&click_event);
             }
+            match kind {
+                PointerEventKind::DoubleClick => cx.emit(ChartEvent::DoubleClicked(click_event)),
+                PointerEventKind::Click => cx.emit(ChartEvent::Clicked(click_event)),
+                _ => {}
+            }
         }
 
-        if out && was_inside && self.on_pointer_event.is_some() {
-            let leave_event = self.state.borrow().build_pointer_event(
-                PointerEventKind::Leave,
-                None,
-                event.modifiers,
-                event.position,
-                None,
-            );
-            let action = self.dispatch_pointer_intercept(&leave_event);
-            if action != PointerAction::Propagate {
-                let _ = self.state.borrow_mut().refit_auto_panes();
+        if out && was_inside {
+            if self.on_pointer_event.is_some() {
+                let leave_event = self.state.borrow().build_pointer_event(
+                    PointerEventKind::Leave,
+                    None,
+                    event.modifiers,
+                    event.position,
+                    None,
+                );
+                let action = self.dispatch_pointer_intercept(&leave_event);
+                if action != PointerAction::Propagate {
+                    let _ = self.state.borrow_mut().refit_auto_panes();
+                }
             }
+            cx.emit(ChartEvent::PointerLeft);
         }
 
         if force_notify {
@@ -2098,13 +2614,11 @@ impl KLineChart {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(window.line_height());
-        let dx = f32::from(delta.x) as f64;
-        let dy = f32::from(delta.y) as f64;
+        let (dx, dy) = scroll_delta_pixels(event.delta, window.line_height());
         let mut force_notify = self
             .state
             .borrow_mut()
-            .set_shift_magnet(event.modifiers.shift);
+            .set_temporary_magnet(is_magnet_modifier(&event.modifiers, cx));
         if self.on_pointer_event.is_some() {
             let scroll_event = {
                 let state = self.state.borrow();
@@ -2144,6 +2658,44 @@ impl KLineChart {
     }
 }
 
+/// Normalizes `ScrollDelta` into logical pixels, calibrating discrete wheel
+/// notches (`ScrollDelta::Lines` on Windows/Linux) so high line heights do not
+/// overshoot zoom while leaving trackpad pixel deltas untouched.
+fn scroll_delta_pixels(delta: ScrollDelta, line_height: Pixels) -> (f64, f64) {
+    match delta {
+        ScrollDelta::Pixels(pixels) => {
+            let dx = f32::from(pixels.x) as f64;
+            let dy = f32::from(pixels.y) as f64;
+            (
+                if dx.is_finite() { dx } else { 0.0 },
+                if dy.is_finite() { dy } else { 0.0 },
+            )
+        }
+        ScrollDelta::Lines(lines) => {
+            let raw_line_h = f32::from(line_height) as f64;
+            let line_px = if raw_line_h.is_finite() {
+                raw_line_h.clamp(16.0, 20.0)
+            } else {
+                18.0
+            };
+            let dx = lines.x as f64 * line_px;
+            let dy = lines.y as f64 * line_px;
+            (
+                if dx.is_finite() {
+                    dx.clamp(-120.0, 120.0)
+                } else {
+                    0.0
+                },
+                if dy.is_finite() {
+                    dy.clamp(-120.0, 120.0)
+                } else {
+                    0.0
+                },
+            )
+        }
+    }
+}
+
 impl Default for KLineChart {
     fn default() -> Self {
         Self::new()
@@ -2161,14 +2713,13 @@ impl Render for KLineChart {
             let entity_id = cx.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(entity_id));
         }
-        self.flush_listeners();
+        self.flush_listeners(cx);
         let cursor = self.state.borrow().cursor_style();
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache_prepaint = self.text_cache.clone();
         let text_cache_paint = self.text_cache.clone();
         let render_cache_paint = self.render_cache.clone();
-        let has_viewport_listener = self.on_viewport_change.is_some();
         let viewport_dirty = Rc::new(Cell::new(false));
         let viewport_dirty_prepaint = viewport_dirty.clone();
         let viewport_dirty_paint = viewport_dirty;
@@ -2208,6 +2759,27 @@ impl Render for KLineChart {
                         if sf_changed && state.options.enable_conflation {
                             let _ = state.refit_auto_panes();
                         }
+                        if state.has_left_value_axis() && state.pointer.drag.is_none() {
+                            let sig = state.left_axis_width_signature();
+                            if sig != state.left_axis_width_sig {
+                                let had_prev = state.left_axis_width_sig.is_some();
+                                let measured = crate::render::measure_runtime_left_value_axis_width(
+                                    &state,
+                                    &text_cache_prepaint,
+                                    window,
+                                );
+                                let target = if had_prev {
+                                    crate::layout::stabilize_value_axis_width(
+                                        state.left_value_axis_width,
+                                        measured,
+                                    )
+                                } else {
+                                    measured
+                                };
+                                state.set_left_value_axis_width(target);
+                                state.left_axis_width_sig = state.left_axis_width_signature();
+                            }
+                        }
                         if state.style.show_value_axis && state.pointer.drag.is_none() {
                             let sig = state.axis_width_signature();
                             if sig != state.axis_width_sig {
@@ -2236,7 +2808,7 @@ impl Render for KLineChart {
                         window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
                     move |bounds, hitbox, window, cx| {
-                        if has_viewport_listener && viewport_dirty_paint.take() {
+                        if viewport_dirty_paint.take() {
                             cx.notify(entity_id);
                         }
                         let weak_for_move = weak_chart.clone();

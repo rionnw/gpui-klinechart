@@ -29,8 +29,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-targets --all-features
+      - name: Tests (default features)
+        run: cargo test --workspace --lib
       - name: Zero-UI Indicators
         env:
           RUSTDOCFLAGS: -D warnings
@@ -42,7 +46,7 @@ jobs:
         shell: bash
         run: |
           cargo test -p gpui-klinechart-overlays --no-default-features
-          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+          for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
             cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
           done
       - name: Doc tests
@@ -53,3 +57,33 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features
       - name: Boundaries
         run: python scripts/check-boundaries.py
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: MSRV checks
+        run: |
+          cargo test -p gpui-klinechart-core
+          # `gpui-klinechart-indicators` keeps `gpui-kit` in `[dev-dependencies]`
+          # for `chart`-feature entity tests, so `--lib` avoids pulling newer-MSRV
+          # dev-dep transitive crates here; indicator tests run in `check` on stable.
+          cargo check -p gpui-klinechart-indicators --no-default-features --lib
+
+  docsrs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev pkg-config
+      - name: docs.rs build
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+        run: cargo doc --workspace --no-deps --all-features

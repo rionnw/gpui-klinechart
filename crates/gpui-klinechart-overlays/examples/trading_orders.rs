@@ -8,6 +8,8 @@
 //! - [`PriceLinePrimitive`]: Support, Resistance, and Alert levels with
 //!   [`PriceLineSpec::visible`] toggling and shared right-axis pill collision
 //!   avoidance alongside trading tags and the latest-price badge.
+//! - [`CrosshairActionPrimitive`]: interactive `+` button along the active
+//!   crosshair line toggling [`PinnedCrosshair`] at the clicked price.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example trading_orders`
@@ -15,22 +17,20 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
-use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart::{
+    ChartStyle, Color, KLineChart, PaneId, PinnedCrosshair, PointerAction, PointerEventKind,
+};
 use gpui_klinechart_overlays::{
-    ExecutionMark, OrderLine, PositionLine, PriceLineHit, PriceLineId, PriceLinePrimitive,
-    PriceLineSpec, TradeSide, TradingHit, TradingPrimitive,
+    CrosshairActionHit, CrosshairActionPrimitive, ExecutionMark, OrderLine, PositionLine,
+    PriceLineHit, PriceLineId, PriceLinePrimitive, PriceLineSpec, TradeSide, TradingAction,
+    TradingCardAlign, TradingCardStyle, TradingInteractionHelper, TradingPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
 const BAR_STEP_MS: i64 = 300_000;
-
-#[derive(Clone)]
-struct OrderDrag {
-    id: String,
-    original_price: f64,
-}
 
 struct TradingOrdersView {
     chart: Entity<KLineChart>,
@@ -40,12 +40,16 @@ struct TradingOrdersView {
     price_lines: Rc<RefCell<PriceLinePrimitive>>,
     alert_id: PriceLineId,
     status: Rc<RefCell<String>>,
-    order_drag: Rc<RefCell<Option<OrderDrag>>>,
+    helper: Rc<RefCell<TradingInteractionHelper>>,
     next_seq: u32,
     show_orders: bool,
     show_positions: bool,
     show_executions: bool,
     show_alert_line: bool,
+    outlined_cards: bool,
+    card_align: TradingCardAlign,
+    custom_pnl_colors: bool,
+    show_axis_tags: bool,
     dark: bool,
 }
 
@@ -67,16 +71,38 @@ impl TradingOrdersView {
             "Drag Limit/Stop orders vertically (Esc restores) · Click Close/Reverse/Cancel"
                 .to_owned(),
         ));
-        let order_drag: Rc<RefCell<Option<OrderDrag>>> = Rc::new(RefCell::new(None));
+        let helper = Rc::new(RefCell::new(TradingInteractionHelper::new()));
 
         let chart = cx.new(|_| KLineChart::new());
-        cx.observe(&chart, |_, _, cx| cx.notify()).detach();
+        let pending_pin = Rc::new(RefCell::new(None::<f64>));
+        let pin_obs = pending_pin.clone();
+        let st_obs = status.clone();
+        cx.observe(&chart, move |_, chart, cx| {
+            let maybe_price = pin_obs.borrow_mut().take();
+            if let Some(price) = maybe_price {
+                chart.update(cx, |chart, cx| {
+                    if chart.pinned_crosshair().is_some() {
+                        chart.clear_pinned_crosshair(cx);
+                        *st_obs.borrow_mut() = "Cleared pinned crosshair".to_owned();
+                    } else {
+                        let _ = chart.try_set_pinned_crosshair(
+                            Some(PinnedCrosshair::at_value(PaneId::Main, price)),
+                            cx,
+                        );
+                        *st_obs.borrow_mut() = format!("Pinned crosshair @ {price:.2}");
+                    }
+                });
+            }
+            cx.notify();
+        })
+        .detach();
 
         let t_ptr = trading.clone();
-        let drag_ptr = order_drag.clone();
+        let h_ptr = helper.clone();
         let st_ptr = status.clone();
+        let pin_ptr = pending_pin;
         let t_key = trading.clone();
-        let drag_key = order_drag.clone();
+        let h_key = helper.clone();
         let st_key = status.clone();
 
         chart.update(cx, |chart, cx| {
@@ -87,120 +113,122 @@ impl TradingOrdersView {
             chart
                 .try_add_primitive(Box::new(trading.clone()), cx)
                 .expect("mount trading primitive");
+            chart
+                .try_add_primitive(Box::new(CrosshairActionPrimitive::new()), cx)
+                .expect("mount crosshair action primitive");
 
             chart.set_on_pointer_event(Some(Rc::new(move |ev| {
-                let active_drag = drag_ptr.borrow().clone();
-                if let Some(drag) = active_drag {
-                    match ev.kind {
-                        PointerEventKind::Move => {
-                            if ev.pane.as_ref() == Some(&PaneId::Main)
-                                && let Some(price) = ev.value
-                                && price.is_finite()
+                let was_dragging = h_ptr.borrow().is_dragging();
+                let (action, trading_action) = {
+                    let mut t = t_ptr.borrow_mut();
+                    h_ptr.borrow_mut().handle_pointer_event(ev, &mut t)
+                };
+                if let Some(ta) = trading_action {
+                    match ta {
+                        TradingAction::OrderMoved {
+                            order_id,
+                            new_price,
+                            ..
+                        } => {
+                            *st_ptr.borrow_mut() =
+                                format!("Order {order_id} moved to {new_price:.2}");
+                        }
+                        TradingAction::OrderMoveCancelled {
+                            order_id,
+                            original_price,
+                        } => {
+                            *st_ptr.borrow_mut() =
+                                format!("Restored {order_id} to {original_price:.2}");
+                        }
+                        TradingAction::OrderCancelClicked { order_id } => {
+                            t_ptr.borrow_mut().remove_order(&order_id);
+                            *st_ptr.borrow_mut() = format!("Cancelled order {order_id}");
+                        }
+                        TradingAction::PositionCloseClicked { position_id } => {
+                            t_ptr.borrow_mut().remove_position(&position_id);
+                            *st_ptr.borrow_mut() = format!("Closed position {position_id}");
+                        }
+                        TradingAction::PositionReverseClicked { position_id } => {
+                            let mut t = t_ptr.borrow_mut();
+                            if let Some(mut pos) =
+                                t.positions().iter().find(|p| p.id == position_id).cloned()
                             {
-                                let mut t = t_ptr.borrow_mut();
-                                if let Some(mut order) =
-                                    t.orders().iter().find(|o| o.id == drag.id).cloned()
-                                {
-                                    order.price = price;
-                                    let _ = t.try_upsert_order(order);
-                                    *st_ptr.borrow_mut() = format!(
-                                        "Dragging {} -> {price:.2} (Esc restores {:.2})",
-                                        drag.id, drag.original_price
-                                    );
-                                }
+                                pos.side = match pos.side {
+                                    TradeSide::Buy => TradeSide::Sell,
+                                    TradeSide::Sell => TradeSide::Buy,
+                                };
+                                let _ = t.try_upsert_position(pos);
+                                *st_ptr.borrow_mut() = format!("Reversed position {position_id}");
                             }
-                            return PointerAction::Consume;
                         }
-                        PointerEventKind::Up => {
-                            let final_price = t_ptr
-                                .borrow()
-                                .orders()
-                                .iter()
-                                .find(|o| o.id == drag.id)
-                                .map(|o| o.price);
-                            drag_ptr.borrow_mut().take();
-                            if let Some(price) = final_price {
-                                *st_ptr.borrow_mut() =
-                                    format!("Order {} moved to {price:.2}", drag.id);
-                            }
-                            return PointerAction::Consume;
-                        }
-                        _ => return PointerAction::Consume,
+                        _ => {}
                     }
+                    return action;
                 }
 
-                if ev.kind == PointerEventKind::Down
+                let dragging = {
+                    let h = h_ptr.borrow();
+                    h.dragging_order_id()
+                        .zip(h.dragging_original_price())
+                        .map(|(id, orig)| (id.to_owned(), orig))
+                };
+                if let Some((id, orig)) = dragging {
+                    if !was_dragging {
+                        *st_ptr.borrow_mut() = format!("Dragging {id} (Esc restores {orig:.2})");
+                    } else if ev.pane.as_ref() == Some(&PaneId::Main)
+                        && ev.value.is_some_and(f64::is_finite)
+                    {
+                        let current_price = t_ptr
+                            .borrow()
+                            .orders()
+                            .iter()
+                            .find(|o| o.id == id)
+                            .map(|o| o.price);
+                        if let Some(price) = current_price {
+                            *st_ptr.borrow_mut() =
+                                format!("Dragging {id} -> {price:.2} (Esc restores {orig:.2})");
+                        }
+                    }
+                    return action;
+                }
+                if was_dragging {
+                    *st_ptr.borrow_mut() = "Order price unchanged".to_owned();
+                    return action;
+                }
+
+                if action == PointerAction::Propagate
+                    && ev.kind == PointerEventKind::Down
                     && ev.button == Some(MouseButton::Left)
                     && let Some((_, ref hit)) = ev.hit
                 {
-                    if let Some(th) = TradingHit::parse(hit) {
-                        match th {
-                            TradingHit::OrderCancel(id) => {
-                                t_ptr.borrow_mut().remove_order(id);
-                                *st_ptr.borrow_mut() = format!("Cancelled order {id}");
-                                return PointerAction::Consume;
-                            }
-                            TradingHit::OrderBody(id) => {
-                                let original = t_ptr
-                                    .borrow()
-                                    .orders()
-                                    .iter()
-                                    .find(|o| o.id == id && o.draggable)
-                                    .map(|o| o.price);
-                                if let Some(original_price) = original {
-                                    *drag_ptr.borrow_mut() = Some(OrderDrag {
-                                        id: id.to_owned(),
-                                        original_price,
-                                    });
-                                    *st_ptr.borrow_mut() =
-                                        format!("Dragging {id} (Esc restores {original_price:.2})");
-                                    return PointerAction::Consume;
-                                }
-                            }
-                            TradingHit::PositionClose(id) => {
-                                t_ptr.borrow_mut().remove_position(id);
-                                *st_ptr.borrow_mut() = format!("Closed position {id}");
-                                return PointerAction::Consume;
-                            }
-                            TradingHit::PositionReverse(id) => {
-                                let mut t = t_ptr.borrow_mut();
-                                if let Some(mut pos) =
-                                    t.positions().iter().find(|p| p.id == id).cloned()
-                                {
-                                    pos.side = match pos.side {
-                                        TradeSide::Buy => TradeSide::Sell,
-                                        TradeSide::Sell => TradeSide::Buy,
-                                    };
-                                    let _ = t.try_upsert_position(pos);
-                                    *st_ptr.borrow_mut() = format!("Reversed position {id}");
-                                }
-                                return PointerAction::Consume;
-                            }
-                            _ => {}
+                    if let Some(CrosshairActionHit::Button) = CrosshairActionHit::parse(hit) {
+                        if let Some(price) = ev.value.filter(|v| v.is_finite()) {
+                            *pin_ptr.borrow_mut() = Some(price);
                         }
-                    } else if let Some(pl_id) = PriceLineHit::parse(hit) {
+                        return PointerAction::Consume;
+                    }
+                    if let Some(pl_id) = PriceLineHit::parse(hit) {
                         *st_ptr.borrow_mut() = format!("Clicked PriceLine #{pl_id}");
                         return PointerAction::Consume;
                     }
                 }
-                PointerAction::Propagate
+                action
             })));
 
             chart.set_on_key_down(Some(Rc::new(move |ev| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    let drag = drag_key.borrow_mut().take();
-                    if let Some(d) = drag {
-                        let mut t = t_key.borrow_mut();
-                        if let Some(mut order) = t.orders().iter().find(|o| o.id == d.id).cloned() {
-                            order.price = d.original_price;
-                            let _ = t.try_upsert_order(order);
-                        }
-                        *st_key.borrow_mut() =
-                            format!("Restored {} to {:.2} via Esc", d.id, d.original_price);
-                        return true;
-                    }
+                let (handled, trading_action) = {
+                    let mut t = t_key.borrow_mut();
+                    h_key.borrow_mut().handle_key_down(ev, &mut t)
+                };
+                if let Some(TradingAction::OrderMoveCancelled {
+                    order_id,
+                    original_price,
+                }) = trading_action
+                {
+                    *st_key.borrow_mut() =
+                        format!("Restored {order_id} to {original_price:.2} via Esc");
                 }
-                false
+                handled
             })));
         });
 
@@ -212,14 +240,40 @@ impl TradingOrdersView {
             price_lines,
             alert_id,
             status,
-            order_drag,
+            helper,
             next_seq: 1,
             show_orders: true,
             show_positions: true,
             show_executions: true,
             show_alert_line: true,
+            outlined_cards: false,
+            card_align: TradingCardAlign::Right,
+            custom_pnl_colors: false,
+            show_axis_tags: true,
             dark: true,
         }
+    }
+
+    fn apply_trading_style(&self) {
+        let mut style = self.trading.borrow().style().clone();
+        style.card_style = if self.outlined_cards {
+            TradingCardStyle::Outlined
+        } else {
+            TradingCardStyle::Solid
+        };
+        style.card_align = self.card_align;
+        style.show_axis_tags = self.show_axis_tags;
+        if self.custom_pnl_colors {
+            style.pnl_positive_color = Some(Color::from_rgb_hex(0x22c55e));
+            style.pnl_negative_color = Some(Color::from_rgb_hex(0xf97316));
+        } else {
+            style.pnl_positive_color = None;
+            style.pnl_negative_color = None;
+        }
+        self.trading
+            .borrow_mut()
+            .try_set_style(style)
+            .expect("valid trading style");
     }
 
     fn invalidate(&self, cx: &mut Context<Self>) {
@@ -242,24 +296,23 @@ impl TradingOrdersView {
         let price = self.last_close + offset + (seq as f64 % 3.0) * 0.45;
         self.trading
             .borrow_mut()
-            .try_upsert_order(OrderLine {
-                id: id.clone(),
-                side,
-                price,
-                quantity_text: "0.50".to_owned(),
-                label: format!("{label} #{seq}"),
-                color: None,
-                draggable: true,
-                cancellable: true,
-            })
+            .try_upsert_order(
+                OrderLine::new(id.clone(), side, price)
+                    .with_quantity_text("0.50")
+                    .with_label(format!("{label} #{seq}"))
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
             .expect("valid order");
         *self.status.borrow_mut() = format!("Added draggable {id} @ {price:.2}");
         self.invalidate(cx);
     }
 
     fn reset_demo(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.order_drag.borrow_mut().take();
-        seed_trading(&mut self.trading.borrow_mut(), &self.bars, self.last_close);
+        let mut t = self.trading.borrow_mut();
+        let _ = self.helper.borrow_mut().cancel_drag(&mut t);
+        seed_trading(&mut t, &self.bars, self.last_close);
+        drop(t);
         self.alert_id = seed_price_lines(&mut self.price_lines.borrow_mut(), self.last_close);
         self.show_alert_line = true;
         *self.status.borrow_mut() =
@@ -295,6 +348,7 @@ impl Render for TradingOrdersView {
         let btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(4.0))
@@ -386,6 +440,69 @@ impl Render for TradingOrdersView {
                                     }),
                                 ),
                             )
+                            .child(
+                                btn(
+                                    "card-style",
+                                    if self.outlined_cards {
+                                        "Card: Outlined"
+                                    } else {
+                                        "Card: Solid"
+                                    },
+                                    self.outlined_cards,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.outlined_cards = !this.outlined_cards;
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "card-align",
+                                    match self.card_align {
+                                        TradingCardAlign::Left => "Align: Left",
+                                        TradingCardAlign::Center => "Align: Center",
+                                        _ => "Align: Right",
+                                    },
+                                    self.card_align != TradingCardAlign::Right,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.card_align = match this.card_align {
+                                            TradingCardAlign::Right => TradingCardAlign::Left,
+                                            TradingCardAlign::Left => TradingCardAlign::Center,
+                                            _ => TradingCardAlign::Right,
+                                        };
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                btn("pnl-colors", "PnL Colors", self.custom_pnl_colors)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.custom_pnl_colors = !this.custom_pnl_colors;
+                                            this.apply_trading_style();
+                                            this.invalidate(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                btn("axis-tags", "Axis Tags", self.show_axis_tags).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_axis_tags = !this.show_axis_tags;
+                                        this.apply_trading_style();
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
                             .child(btn("add-buy", "+ Buy Lmt", false).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -418,62 +535,60 @@ impl Render for TradingOrdersView {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h_0().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 
 fn seed_trading(t: &mut TradingPrimitive, bars: &[Bar], last_close: f64) {
     t.clear();
-    t.try_upsert_position(PositionLine {
-        id: "pos:btc".to_owned(),
-        side: TradeSide::Buy,
-        entry_price: last_close - 1.1,
-        quantity_text: "1.00".to_owned(),
-        pnl_text: "+310.00".to_owned(),
-        color: None,
-        closable: true,
-        reversible: true,
-    })
+    t.try_upsert_position(
+        PositionLine::new("pos:btc", TradeSide::Buy, last_close - 1.1)
+            .with_quantity_text("1.00")
+            .with_pnl_text("+310.00")
+            .with_closable(true)
+            .with_reversible(true),
+    )
     .expect("valid position");
-    t.try_upsert_order(OrderLine {
-        id: "ord:tp".to_owned(),
-        side: TradeSide::Sell,
-        price: last_close + 2.5,
-        quantity_text: "1.00".to_owned(),
-        label: "TP LMT".to_owned(),
-        color: None,
-        draggable: true,
-        cancellable: true,
-    })
+    t.try_upsert_order(
+        OrderLine::new("ord:tp", TradeSide::Sell, last_close + 2.5)
+            .with_quantity_text("1.00")
+            .with_label("TP LMT")
+            .with_draggable(true)
+            .with_cancellable(true),
+    )
     .expect("valid tp order");
-    t.try_upsert_order(OrderLine {
-        id: "ord:sl".to_owned(),
-        side: TradeSide::Sell,
-        price: last_close - 3.0,
-        quantity_text: "1.00".to_owned(),
-        label: "SL STP".to_owned(),
-        color: Some(Color::from_rgb_hex(0xf59e0b)),
-        draggable: true,
-        cancellable: true,
-    })
+    t.try_upsert_order(
+        OrderLine::new("ord:sl", TradeSide::Sell, last_close - 3.0)
+            .with_quantity_text("1.00")
+            .with_label("SL STP")
+            .with_color(Color::from_rgb_hex(0xf59e0b))
+            .with_draggable(true)
+            .with_cancellable(true),
+    )
     .expect("valid sl order");
     t.try_set_executions(vec![
-        ExecutionMark {
-            id: "exec:1".to_owned(),
-            timestamp: bars[86].timestamp,
-            side: TradeSide::Buy,
-            price: bars[86].low + 0.25,
-            quantity_text: "0.50".to_owned(),
-            color: None,
-        },
-        ExecutionMark {
-            id: "exec:2".to_owned(),
-            timestamp: bars[104].timestamp,
-            side: TradeSide::Buy,
-            price: bars[104].close,
-            quantity_text: "0.50".to_owned(),
-            color: None,
-        },
+        ExecutionMark::new(
+            "exec:1",
+            bars[86].timestamp,
+            TradeSide::Buy,
+            bars[86].low + 0.25,
+        )
+        .with_quantity_text("0.50"),
+        ExecutionMark::new(
+            "exec:2",
+            bars[104].timestamp,
+            TradeSide::Buy,
+            bars[104].close,
+        )
+        .with_quantity_text("0.50"),
     ])
     .expect("valid executions");
 }

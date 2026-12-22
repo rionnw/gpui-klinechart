@@ -1,13 +1,17 @@
-//! Interactive gallery of all 14 built-in indicators mounted via
-//! [`IndicatorOverlayController`] (zero dependency on `gpui-klinechart-overlays`).
+//! Interactive gallery of all 19 built-in indicators plus a derived
+//! indicator-on-indicator series mounted via [`IndicatorOverlayController`]
+//! (zero dependency on `gpui-klinechart-overlays`).
 //!
 //! Main-pane overlays (toggleable):
 //! - `Sma(20)`, `Ema(12)`, `Boll(20, 2.0)`, `Vwap`, `SuperTrend(10, 3.0)`,
-//!   `Ichimoku::standard()`, `Donchian(20)`
+//!   `Ichimoku::standard()`, `Donchian(20)`, `ParabolicSar(0.02, 0.2)`,
+//!   `KeltnerChannel(20, 10, 2.0)`
 //!
 //! Subpane oscillators (toggleable):
 //! - `Volume`, `Rsi(14)` (pinned `0..100`), `Atr(14)`, `Macd(12, 26, 9)`,
-//!   `Kdj(9, 3, 3)`, `Cci(20)`, `Obv`
+//!   `Kdj(9, 3, 3)`, `Cci(20)`, `Obv`, `StochRsi(14, 14, 3, 3)` (pinned
+//!   `0..100`), `Adx(14)`, `WilliamsR(14)` (pinned `-100..0`), and
+//!   `DerivedIndicator` (`SMA(9) of RSI(14)`, pinned `0..100`)
 //!
 //! Includes live tick streaming (`chart.batch` + `try_upsert_last` +
 //! `try_sync_into`) and dark/light atomic theme switching.
@@ -17,14 +21,16 @@
 
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{
     ChartStyle, Color, KLineChart, LineStyleOverrides, PaneId, SeriesAppearance,
 };
 use gpui_klinechart_indicators::{
-    Atr, Boll, Cci, Donchian, Ema, Ichimoku, Indicator, IndicatorId, IndicatorOverlayController,
-    Kdj, Macd, Obv, Rsi, Sma, SuperTrend, Volume, Vwap,
+    Adx, Atr, Boll, Cci, DerivedIndicator, Donchian, Ema, Ichimoku, Indicator, IndicatorId,
+    IndicatorOverlayController, Kdj, KeltnerChannel, Macd, Obv, ParabolicSar, Rsi, Sma,
+    SmoothingMethod, StochRsi, SuperTrend, Volume, Vwap, WilliamsR,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -40,6 +46,8 @@ enum IndicatorSlot {
     SuperTrend,
     Ichimoku,
     Donchian,
+    ParabolicSar,
+    KeltnerChannel,
     Volume,
     Rsi,
     Atr,
@@ -47,10 +55,16 @@ enum IndicatorSlot {
     Kdj,
     Cci,
     Obv,
+    StochRsi,
+    Adx,
+    WilliamsR,
+    DerivedRsiSma,
 }
 
 impl IndicatorSlot {
-    const MAIN: [Self; 7] = [
+    const COUNT: usize = 20;
+
+    const MAIN: [Self; 9] = [
         Self::Sma,
         Self::Ema,
         Self::Boll,
@@ -58,9 +72,11 @@ impl IndicatorSlot {
         Self::SuperTrend,
         Self::Ichimoku,
         Self::Donchian,
+        Self::ParabolicSar,
+        Self::KeltnerChannel,
     ];
 
-    const SUBPANES: [Self; 7] = [
+    const SUBPANES: [Self; 11] = [
         Self::Volume,
         Self::Rsi,
         Self::Atr,
@@ -68,6 +84,10 @@ impl IndicatorSlot {
         Self::Kdj,
         Self::Cci,
         Self::Obv,
+        Self::StochRsi,
+        Self::Adx,
+        Self::WilliamsR,
+        Self::DerivedRsiSma,
     ];
 
     fn idx(self) -> usize {
@@ -83,6 +103,8 @@ impl IndicatorSlot {
             Self::SuperTrend => "SuperTrend",
             Self::Ichimoku => "Ichimoku",
             Self::Donchian => "Donchian(20)",
+            Self::ParabolicSar => "PSAR",
+            Self::KeltnerChannel => "KC(20,10,2)",
             Self::Volume => "Volume",
             Self::Rsi => "RSI(14)",
             Self::Atr => "ATR(14)",
@@ -90,6 +112,10 @@ impl IndicatorSlot {
             Self::Kdj => "KDJ",
             Self::Cci => "CCI(20)",
             Self::Obv => "OBV",
+            Self::StochRsi => "StochRSI",
+            Self::Adx => "ADX(14)",
+            Self::WilliamsR => "%R(14)",
+            Self::DerivedRsiSma => "SMA(9) of RSI",
         }
     }
 
@@ -101,14 +127,19 @@ impl IndicatorSlot {
             | Self::Vwap
             | Self::SuperTrend
             | Self::Ichimoku
-            | Self::Donchian => PaneId::Main,
+            | Self::Donchian
+            | Self::ParabolicSar
+            | Self::KeltnerChannel => PaneId::Main,
             Self::Volume => PaneId::named("volume"),
-            Self::Rsi => PaneId::named("rsi"),
+            Self::Rsi | Self::DerivedRsiSma => PaneId::named("rsi"),
             Self::Atr => PaneId::named("atr"),
             Self::Macd => PaneId::named("macd"),
             Self::Kdj => PaneId::named("kdj"),
             Self::Cci => PaneId::named("cci"),
             Self::Obv => PaneId::named("obv"),
+            Self::StochRsi => PaneId::named("stoch_rsi"),
+            Self::Adx => PaneId::named("adx"),
+            Self::WilliamsR => PaneId::named("williams_r"),
         }
     }
 
@@ -121,6 +152,10 @@ impl IndicatorSlot {
             Self::SuperTrend => Box::new(SuperTrend::new(10, 3.0).expect("valid supertrend")),
             Self::Ichimoku => Box::new(Ichimoku::standard()),
             Self::Donchian => Box::new(Donchian::new(20).expect("valid donchian")),
+            Self::ParabolicSar => Box::new(ParabolicSar::try_new(0.02, 0.2).expect("valid psar")),
+            Self::KeltnerChannel => {
+                Box::new(KeltnerChannel::try_new(20, 10, 2.0).expect("valid keltner"))
+            }
             Self::Volume => Box::new(Volume::new()),
             Self::Rsi => Box::new(Rsi::new(14).expect("valid rsi")),
             Self::Atr => Box::new(Atr::new(14).expect("valid atr")),
@@ -128,6 +163,18 @@ impl IndicatorSlot {
             Self::Kdj => Box::new(Kdj::new(9, 3, 3).expect("valid kdj")),
             Self::Cci => Box::new(Cci::new(20).expect("valid cci")),
             Self::Obv => Box::new(Obv::new()),
+            Self::StochRsi => Box::new(StochRsi::try_new(14, 14, 3, 3).expect("valid stoch rsi")),
+            Self::Adx => Box::new(Adx::try_new(14).expect("valid adx")),
+            Self::WilliamsR => Box::new(WilliamsR::try_new(14).expect("valid williams r")),
+            Self::DerivedRsiSma => Box::new(
+                DerivedIndicator::try_new(
+                    Box::new(Rsi::new(14).expect("valid rsi")),
+                    "rsi",
+                    SmoothingMethod::Sma,
+                    9,
+                )
+                .expect("valid derived indicator"),
+            ),
         }
     }
 }
@@ -135,7 +182,7 @@ impl IndicatorSlot {
 struct IndicatorsGalleryView {
     chart: Entity<KLineChart>,
     controller: IndicatorOverlayController,
-    mounted: [Option<IndicatorId>; 14],
+    mounted: [Option<IndicatorId>; IndicatorSlot::COUNT],
     playing: bool,
     dark: bool,
     last_bar: Bar,
@@ -150,7 +197,7 @@ impl IndicatorsGalleryView {
         let bars = build_bars(&mut rng, 180);
         let last_bar = *bars.last().expect("non-empty bars");
         let mut controller = IndicatorOverlayController::new();
-        let mut mounted = [None; 14];
+        let mut mounted = [None; IndicatorSlot::COUNT];
 
         let chart = cx.new(|_| KLineChart::new());
         cx.observe(&chart, |_, _, cx| cx.notify()).detach();
@@ -199,8 +246,14 @@ impl IndicatorsGalleryView {
         let id = controller
             .try_add_indicator(chart, slot.build(), slot.pane(), cx)
             .expect("mount built-in indicator");
-        if slot == IndicatorSlot::Rsi {
+        if matches!(
+            slot,
+            IndicatorSlot::Rsi | IndicatorSlot::StochRsi | IndicatorSlot::DerivedRsiSma
+        ) {
             let _ = chart.try_set_pane_range(&slot.pane(), 0.0, 100.0, cx);
+        }
+        if slot == IndicatorSlot::WilliamsR {
+            let _ = chart.try_set_pane_range(&slot.pane(), -100.0, 0.0, cx);
         }
         if slot == IndicatorSlot::SuperTrend {
             if let Some(combined) = controller.series_id(id, "supertrend") {
@@ -322,6 +375,7 @@ impl Render for IndicatorsGalleryView {
         let chip = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(4.0))
@@ -387,12 +441,9 @@ impl Render for IndicatorsGalleryView {
                                     .items_center()
                                     .gap(px(10.0))
                                     .child("chart_indicators_gallery")
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(muted)
-                                            .child(format!("{active_count}/14 mounted")),
-                                    ),
+                                    .child(div().text_size(px(11.5)).text_color(muted).child(
+                                        format!("{active_count}/{} mounted", IndicatorSlot::COUNT),
+                                    )),
                             )
                             .child(
                                 div()
@@ -432,7 +483,15 @@ impl Render for IndicatorsGalleryView {
                     .child(main_row)
                     .child(sub_row),
             )
-            .child(div().flex_1().min_h_0().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

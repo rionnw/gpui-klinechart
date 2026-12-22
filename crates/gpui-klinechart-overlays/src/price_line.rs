@@ -13,12 +13,27 @@ use gpui_klinechart::{
 use crate::color::contrasting_text_color_over;
 use crate::error::{
     OverlayError, PriceLineId, validate_finite, validate_line_pattern, validate_pane,
-    validate_positive,
+    validate_positive, validate_range,
 };
 use crate::stroke::{bounds_contains, paint_horizontal_line, paint_pill_label};
 
 const PRICE_LINE_HIT_PREFIX: &str = "price_line:";
 const LINE_HIT_TOLERANCE: f64 = 5.0;
+const MAX_LABEL_FONT_SIZE: f32 = 64.0;
+
+/// Horizontal alignment of an inline [`PriceLineSpec::label`] pill inside the plot area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum PriceLineLabelAlign {
+    /// Place the label pill near the left edge of the plot area.
+    #[default]
+    Left,
+    /// Center the label pill horizontally inside the plot area.
+    Center,
+    /// Place the label pill near the right edge of the plot area.
+    Right,
+}
 
 /// Visual and behavioral specification for a horizontal price line.
 ///
@@ -39,6 +54,7 @@ const LINE_HIT_TOLERANCE: f64 = 5.0;
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct PriceLineSpec {
     /// Horizontal value in the target pane's data space.
     pub price: f64,
@@ -48,8 +64,15 @@ pub struct PriceLineSpec {
     pub width: f32,
     /// Solid or dashed stroke pattern.
     pub pattern: LinePattern,
-    /// Optional inline title shown near the left edge of the line.
+    /// Optional inline title shown along the line according to [`Self::label_align`].
     pub label: Option<String>,
+    /// Horizontal alignment of [`Self::label`] inside the plot area.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_align: PriceLineLabelAlign,
+    /// Optional inline label font size (`None` uses `(label_font_size - 1.0).max(9.0)`;
+    /// if `Some`, must be finite and `0.0 < size <= 64.0`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_font_size: Option<f32>,
     /// Whether to draw a right-axis price pill tag.
     pub show_axis_label: bool,
     /// Whether this price contributes to the pane's vertical autoscale.
@@ -57,6 +80,12 @@ pub struct PriceLineSpec {
     /// Whether this price line is currently visible across plot, axis, hit-test,
     /// and autoscale.
     pub visible: bool,
+}
+
+impl Default for PriceLineSpec {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
 }
 
 impl PriceLineSpec {
@@ -72,6 +101,8 @@ impl PriceLineSpec {
                 gap: 3.0,
             },
             label: None,
+            label_align: PriceLineLabelAlign::Left,
+            label_font_size: None,
             show_axis_label: true,
             include_in_autoscale: false,
             visible: true,
@@ -106,6 +137,20 @@ impl PriceLineSpec {
         self
     }
 
+    /// Sets [`Self::label_align`] and returns `self`.
+    #[must_use]
+    pub fn with_label_align(mut self, align: PriceLineLabelAlign) -> Self {
+        self.label_align = align;
+        self
+    }
+
+    /// Sets [`Self::label_font_size`] and returns `self`.
+    #[must_use]
+    pub fn with_label_font_size(mut self, font_size: f32) -> Self {
+        self.label_font_size = Some(font_size);
+        self
+    }
+
     /// Sets [`Self::show_axis_label`] and returns `self`.
     #[must_use]
     pub fn with_show_axis_label(mut self, show: bool) -> Self {
@@ -131,6 +176,10 @@ impl PriceLineSpec {
         validate_finite("price", self.price)?;
         validate_positive("width", self.width)?;
         validate_line_pattern(self.pattern)?;
+        if let Some(fs) = self.label_font_size {
+            validate_positive("label_font_size", fs)?;
+            validate_range("label_font_size", fs, 0.0, MAX_LABEL_FONT_SIZE)?;
+        }
         Ok(())
     }
 }
@@ -159,6 +208,7 @@ struct PriceLineEntry {
 #[derive(Debug, Clone)]
 pub struct PriceLinePrimitive {
     pane: PaneId,
+    visible: bool,
     next_id: u64,
     entries: Vec<PriceLineEntry>,
 }
@@ -173,9 +223,22 @@ impl PriceLinePrimitive {
         validate_pane(&pane)?;
         Ok(Self {
             pane,
+            visible: true,
             next_id: 0,
             entries: Vec::new(),
         })
+    }
+
+    /// Returns whether this price line primitive is visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all price lines, labels, axis tags, hits, and autoscale
+    /// contributions owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Validates and appends a new price line, returning its stable [`PriceLineId`].
@@ -265,6 +328,15 @@ fn visible_axis_y(price: f64, y0: f64, y1: f64, ctx: &PrimitivePaintContext<'_>)
     (y >= y0 && y <= y1).then_some(y)
 }
 
+fn label_pill_x(plot_x0: f64, plot_x1: f64, box_w: f64, align: PriceLineLabelAlign) -> f64 {
+    let edge_pad = 6.0_f64;
+    match align {
+        PriceLineLabelAlign::Center => ((plot_x0 + plot_x1 - box_w) * 0.5).max(plot_x0 + edge_pad),
+        PriceLineLabelAlign::Right => (plot_x1 - edge_pad - box_w).max(plot_x0 + edge_pad),
+        _ => plot_x0 + edge_pad,
+    }
+}
+
 impl Primitive for PriceLinePrimitive {
     fn scope(&self) -> PrimitiveScope {
         PrimitiveScope::Pane(self.pane.clone())
@@ -275,7 +347,7 @@ impl Primitive for PriceLinePrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -284,16 +356,18 @@ impl Primitive for PriceLinePrimitive {
         let y0 = f32::from(plot.origin.y) as f64;
         let y1 = y0 + f32::from(plot.size.height) as f64;
         let default_color = ctx.palette().text;
-        let font_size = (ctx.style().label_font_size - 1.0).max(9.0);
+        let default_font_size = (ctx.style().label_font_size - 1.0).max(9.0);
 
         for entry in &self.entries {
             if !entry.spec.visible {
                 continue;
             }
+            let font_size = entry.spec.label_font_size.unwrap_or(default_font_size);
+            let cull_pad = (f64::from(font_size * 1.25) + 8.0).max(20.0);
             let Some(y) = ctx.value_to_y(entry.spec.price) else {
                 continue;
             };
-            if y < y0 - 20.0 || y > y1 + 20.0 {
+            if y < y0 - cull_pad || y > y1 + cull_pad {
                 continue;
             }
             let color = entry
@@ -314,26 +388,18 @@ impl Primitive for PriceLinePrimitive {
             if let Some(ref label) = entry.spec.label
                 && !label.is_empty()
             {
+                let box_w = ctx.measure_text_width(label, font_size) + 12.0;
+                let tag_x = label_pill_x(x0, x1, box_w, entry.spec.label_align);
                 let fg = contrasting_text_color_over(color, ctx.palette().panel_background);
                 let line_h = f64::from(font_size * 1.25) + 4.0;
                 let tag_y = (ctx.snap(y) - line_h - 2.0).max(y0 + 2.0);
-                paint_pill_label(
-                    ctx,
-                    window,
-                    cx,
-                    x0 + 6.0,
-                    tag_y,
-                    label,
-                    font_size,
-                    color,
-                    fg,
-                );
+                paint_pill_label(ctx, window, cx, tag_x, tag_y, label, font_size, color, fg);
             }
         }
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -350,7 +416,7 @@ impl Primitive for PriceLinePrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if self.entries.is_empty() {
+        if !self.visible || self.entries.is_empty() {
             return;
         }
         let plot = ctx.plot_bounds();
@@ -384,6 +450,9 @@ impl Primitive for PriceLinePrimitive {
         _model: &ChartModel,
         _visible_range: Range<usize>,
     ) -> Option<(f64, f64)> {
+        if !self.visible {
+            return None;
+        }
         let mut min_p = f64::INFINITY;
         let mut max_p = f64::NEG_INFINITY;
         for entry in &self.entries {
@@ -407,17 +476,23 @@ impl Primitive for PriceLinePrimitive {
         style: &ChartStyle,
         _inverted: bool,
     ) -> (f64, f64) {
-        let has_labeled = self.entries.iter().any(|entry| {
-            entry.spec.visible
-                && entry.spec.include_in_autoscale
-                && entry.spec.price.is_finite()
-                && entry.spec.label.as_deref().is_some_and(|l| !l.is_empty())
-        });
-        if has_labeled {
-            (
-                (f64::from((style.label_font_size - 1.0).max(9.0) * 1.25) + 8.0).ceil(),
-                0.0,
-            )
+        if !self.visible {
+            return (0.0, 0.0);
+        }
+        let default_font_size = (style.label_font_size - 1.0).max(9.0);
+        let max_font_size = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.spec.visible
+                    && entry.spec.include_in_autoscale
+                    && entry.spec.price.is_finite()
+                    && entry.spec.label.as_deref().is_some_and(|l| !l.is_empty())
+            })
+            .map(|entry| entry.spec.label_font_size.unwrap_or(default_font_size))
+            .fold(0.0_f32, f32::max);
+        if max_font_size > 0.0 {
+            ((f64::from(max_font_size * 1.25) + 8.0).ceil(), 0.0)
         } else {
             (0.0, 0.0)
         }
@@ -429,6 +504,9 @@ impl Primitive for PriceLinePrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         let plot = ctx.plot_bounds();
         let y0 = f32::from(plot.origin.y) as f64;

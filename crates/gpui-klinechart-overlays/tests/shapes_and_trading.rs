@@ -101,36 +101,31 @@ mod m3b_entity_tests {
         {
             let mut t = trading.borrow_mut();
             t.set_include_in_autoscale(true);
-            t.try_upsert_order(OrderLine {
-                id: order_id.to_owned(),
-                side: TradeSide::Buy,
-                price: bars[25].close,
-                quantity_text: "0.5".to_owned(),
-                label: "LMT".to_owned(),
-                color: None,
-                draggable: true,
-                cancellable: true,
-            })
+            t.try_upsert_order(
+                OrderLine::new(order_id, TradeSide::Buy, bars[25].close)
+                    .with_quantity_text("0.5")
+                    .with_label("LMT")
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
             .unwrap();
-            t.try_upsert_position(PositionLine {
-                id: "EX:BTC:POS:1".to_owned(),
-                side: TradeSide::Buy,
-                entry_price: bars[15].close,
-                quantity_text: "1.0".to_owned(),
-                pnl_text: "+25.0".to_owned(),
-                color: None,
-                closable: true,
-                reversible: true,
-            })
+            t.try_upsert_position(
+                PositionLine::new("EX:BTC:POS:1", TradeSide::Buy, bars[15].close)
+                    .with_quantity_text("1.0")
+                    .with_pnl_text("+25.0")
+                    .with_closable(true)
+                    .with_reversible(true),
+            )
             .unwrap();
-            t.try_set_executions(vec![ExecutionMark {
-                id: "EX:FILL:1".to_owned(),
-                timestamp: bars[15].timestamp,
-                side: TradeSide::Buy,
-                price: bars[15].close,
-                quantity_text: "1.0".to_owned(),
-                color: None,
-            }])
+            t.try_set_executions(vec![
+                ExecutionMark::new(
+                    "EX:FILL:1",
+                    bars[15].timestamp,
+                    TradeSide::Buy,
+                    bars[15].close,
+                )
+                .with_quantity_text("1.0"),
+            ])
             .unwrap();
         }
 
@@ -388,29 +383,20 @@ mod value_axis_tag_avoidance_tests {
         let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
         trading
             .borrow_mut()
-            .try_upsert_position(PositionLine {
-                id: "pos-1".to_owned(),
-                side: TradeSide::Buy,
-                entry_price: last_close,
-                quantity_text: "1".to_owned(),
-                pnl_text: "+0".to_owned(),
-                color: None,
-                closable: false,
-                reversible: false,
-            })
+            .try_upsert_position(
+                PositionLine::new("pos-1", TradeSide::Buy, last_close)
+                    .with_quantity_text("1")
+                    .with_pnl_text("+0"),
+            )
             .unwrap();
         trading
             .borrow_mut()
-            .try_upsert_order(OrderLine {
-                id: "ord-1".to_owned(),
-                side: TradeSide::Sell,
-                price: last_close,
-                quantity_text: "1".to_owned(),
-                label: "LMT".to_owned(),
-                color: None,
-                draggable: true,
-                cancellable: false,
-            })
+            .try_upsert_order(
+                OrderLine::new("ord-1", TradeSide::Sell, last_close)
+                    .with_quantity_text("1")
+                    .with_label("LMT")
+                    .with_draggable(true),
+            )
             .unwrap();
 
         struct AxisProbe {

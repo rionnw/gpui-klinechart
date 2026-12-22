@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
@@ -147,36 +148,31 @@ impl FullShowcaseView {
         let last_close = bars.last().expect("non-empty bars").close;
         {
             let mut t = trading.borrow_mut();
-            t.try_upsert_position(PositionLine {
-                id: "POS:BTC:1".to_owned(),
-                side: TradeSide::Buy,
-                entry_price: last_close - 1.2,
-                quantity_text: "0.50 BTC".to_owned(),
-                pnl_text: "+612.40".to_owned(),
-                color: None,
-                closable: true,
-                reversible: true,
-            })
+            t.try_upsert_position(
+                PositionLine::new("POS:BTC:1", TradeSide::Buy, last_close - 1.2)
+                    .with_quantity_text("0.50 BTC")
+                    .with_pnl_text("+612.40")
+                    .with_closable(true)
+                    .with_reversible(true),
+            )
             .expect("valid position");
-            t.try_upsert_order(OrderLine {
-                id: "ORD:BTC:TP".to_owned(),
-                side: TradeSide::Sell,
-                price: last_close + 2.0,
-                quantity_text: "0.50".to_owned(),
-                label: "TP LMT".to_owned(),
-                color: None,
-                draggable: true,
-                cancellable: true,
-            })
+            t.try_upsert_order(
+                OrderLine::new("ORD:BTC:TP", TradeSide::Sell, last_close + 2.0)
+                    .with_quantity_text("0.50")
+                    .with_label("TP LMT")
+                    .with_draggable(true)
+                    .with_cancellable(true),
+            )
             .expect("valid order");
-            t.try_set_executions(vec![ExecutionMark {
-                id: "EXEC:1".to_owned(),
-                timestamp: bars[165].timestamp,
-                side: TradeSide::Buy,
-                price: last_close - 1.2,
-                quantity_text: "0.50".to_owned(),
-                color: None,
-            }])
+            t.try_set_executions(vec![
+                ExecutionMark::new(
+                    "EXEC:1",
+                    bars[165].timestamp,
+                    TradeSide::Buy,
+                    last_close - 1.2,
+                )
+                .with_quantity_text("0.50"),
+            ])
             .expect("valid execution");
         }
 
@@ -376,6 +372,7 @@ impl Render for FullShowcaseView {
                     .child(
                         div()
                             .id("toggle-theme")
+                            .test_support()
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(4.0))
@@ -386,7 +383,14 @@ impl Render for FullShowcaseView {
                             .child(theme_label),
                     ),
             )
-            .child(div().flex_1().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

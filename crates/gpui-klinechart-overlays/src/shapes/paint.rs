@@ -9,9 +9,78 @@ use crate::error::ShapeId;
 use crate::stroke::{bounds_contains, paint_horizontal_line, paint_pill_label, paint_segment};
 
 use super::{
-    HANDLE_RADIUS, LINE_HIT_TOLERANCE, ShapeAnchor, ShapeEntity, ShapeKind, ShapeStyle,
-    TIME_AXIS_TAG_GAP,
+    CHANNEL_DEFAULT_FILL_ALPHA, LINE_HIT_TOLERANCE, PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
+    RECT_DEFAULT_FILL_ALPHA, RISK_REWARD_DEFAULT_FILL_ALPHA, ShapeAnchor, ShapeEntity, ShapeKind,
+    ShapeStyle, TIME_AXIS_TAG_GAP,
 };
+
+fn resolved_label_font_size(style: &ShapeStyle, ctx: &PrimitivePaintContext<'_>) -> f32 {
+    style
+        .label_font_size
+        .unwrap_or_else(|| (ctx.style().label_font_size - 1.0).max(9.0))
+}
+
+fn resolved_label_color(style: &ShapeStyle, bg: Hsla, ctx: &PrimitivePaintContext<'_>) -> Hsla {
+    style
+        .label_color
+        .map(|c| ctx.resolve_color(c))
+        .unwrap_or_else(|| contrasting_text_color_over(bg, ctx.palette().panel_background))
+}
+
+fn resolve_zone_fill(
+    explicit: Option<gpui_klinechart::Color>,
+    fallback: Hsla,
+    fill_alpha: Option<u8>,
+    default_alpha: f32,
+    multiply_default: bool,
+    ctx: &PrimitivePaintContext<'_>,
+) -> Hsla {
+    match explicit {
+        Some(c) => {
+            let mut h = ctx.resolve_color(c);
+            if let Some(a) = fill_alpha {
+                h.a = f32::from(a) / 255.0;
+            }
+            h
+        }
+        None => {
+            let mut h = fallback;
+            if let Some(a) = fill_alpha {
+                h.a = f32::from(a) / 255.0;
+            } else if multiply_default {
+                h.a *= default_alpha;
+            } else {
+                h.a = default_alpha;
+            }
+            h
+        }
+    }
+}
+
+pub(super) fn format_risk_reward_badge(
+    entry: f64,
+    stop_loss: f64,
+    take_profit: f64,
+    is_long: bool,
+) -> String {
+    let dir = if is_long { 1.0 } else { -1.0 };
+    let risk = (entry - stop_loss) * dir;
+    let reward = (take_profit - entry) * dir;
+    let rr_part =
+        if risk.is_finite() && reward.is_finite() && risk > 1e-12 && (reward / risk).is_finite() {
+            format!("R:R {:.2}", reward / risk)
+        } else {
+            "R:R —".to_owned()
+        };
+    if entry.is_finite() && entry.abs() > 1e-12 && reward.is_finite() && risk.is_finite() {
+        let target_pct = (reward / entry) * 100.0;
+        let stop_pct = (risk / entry) * 100.0;
+        if target_pct.is_finite() && stop_pct.is_finite() {
+            return format!("{rr_part} · T {target_pct:+.2}% · S {stop_pct:.2}%");
+        }
+    }
+    rr_part
+}
 
 pub(super) fn extend_fib_price_bounds(
     anchors: &[f64],
@@ -107,6 +176,13 @@ pub(super) fn shape_accent_color(entity: &ShapeEntity, ctx: &PrimitivePaintConte
         .unwrap_or_else(|| match &entity.kind {
             ShapeKind::PriceDateRange { start, end, .. } => {
                 if end.price >= start.price {
+                    ctx.palette().up_candle
+                } else {
+                    ctx.palette().down_candle
+                }
+            }
+            ShapeKind::RiskReward { is_long, .. } => {
+                if *is_long {
                     ctx.palette().up_candle
                 } else {
                     ctx.palette().down_candle
@@ -346,9 +422,9 @@ fn callout_box_bounds(
     anchor_x: f64,
     anchor_y: f64,
     text: &str,
+    font_size: f32,
     ctx: &PrimitivePaintContext<'_>,
 ) -> Bounds<Pixels> {
-    let font_size = ctx.style().label_font_size;
     let text_w = ctx.measure_text_width(text, font_size);
     let (w, h) = callout_box_dimensions(text_w, font_size);
     Bounds::new(
@@ -398,6 +474,13 @@ fn paint_fib_levels(
     resolved.sort_by(|a, b| a.2.total_cmp(&b.2));
 
     // Paint subtle translucent zone tint (~6% alpha, alternating 3% for adjacent band clarity).
+    let (even_a, odd_a) = match style.fill_alpha {
+        Some(a) => {
+            let base = f32::from(a) / 255.0;
+            (base, base * 0.5)
+        }
+        None => (0.06, 0.025),
+    };
     for (idx, pair) in resolved.windows(2).enumerate() {
         let y_top = pair[0].2.max(plot_y0);
         let y_bottom = pair[1].2.min(plot_y1);
@@ -405,7 +488,7 @@ fn paint_fib_levels(
             continue;
         }
         let mut zone = stroke_color;
-        zone.a *= if idx % 2 == 0 { 0.06 } else { 0.025 };
+        zone.a *= if idx % 2 == 0 { even_a } else { odd_a };
         window.paint_quad(fill(
             Bounds::new(
                 point(px(draw_left as f32), px(y_top as f32)),
@@ -418,7 +501,7 @@ fn paint_fib_levels(
         ));
     }
 
-    let fg = contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+    let fg = resolved_label_color(style, stroke_color, ctx);
     for (lvl, price, y) in resolved {
         if y < plot_y0 - 20.0 || y > plot_y1 + 20.0 {
             continue;
@@ -465,7 +548,7 @@ pub(super) fn paint_shape(
         .color
         .map(|c| ctx.resolve_color(c))
         .unwrap_or(ctx.palette().text);
-    let font_size = (ctx.style().label_font_size - 1.0).max(9.0);
+    let font_size = resolved_label_font_size(&entity.style, ctx);
 
     match &entity.kind {
         ShapeKind::TrendLine {
@@ -496,8 +579,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -530,8 +612,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -561,8 +642,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -594,8 +674,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -627,11 +706,14 @@ pub(super) fn paint_shape(
                 let top = y0.min(y1);
                 let w = (x1 - x0).abs().max(1.0);
                 let h = (y1 - y0).abs().max(1.0);
-                let fill_hsla = fill_color.map(|c| ctx.resolve_color(c)).unwrap_or_else(|| {
-                    let mut c = stroke_color;
-                    c.a *= 0.18;
-                    c
-                });
+                let fill_hsla = resolve_zone_fill(
+                    *fill_color,
+                    stroke_color,
+                    entity.style.fill_alpha,
+                    RECT_DEFAULT_FILL_ALPHA,
+                    true,
+                    ctx,
+                );
                 let border_hsla = border_color
                     .map(|c| ctx.resolve_color(c))
                     .unwrap_or(stroke_color);
@@ -691,8 +773,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(border_hsla, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, border_hsla, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -721,11 +802,14 @@ pub(super) fn paint_shape(
                 ctx.value_to_y(start.price + *offset_price),
                 ctx.value_to_y(end.price + *offset_price),
             ) {
-                let fill_hsla = fill_color.map(|c| ctx.resolve_color(c)).unwrap_or_else(|| {
-                    let mut c = stroke_color;
-                    c.a *= 0.14;
-                    c
-                });
+                let fill_hsla = resolve_zone_fill(
+                    *fill_color,
+                    stroke_color,
+                    entity.style.fill_alpha,
+                    CHANNEL_DEFAULT_FILL_ALPHA,
+                    true,
+                    ctx,
+                );
                 let mut builder = PathBuilder::fill();
                 builder.move_to(point(px(x0 as f32), px(y0 as f32)));
                 builder.line_to(point(px(x1 as f32), px(y1 as f32)));
@@ -760,8 +844,7 @@ pub(super) fn paint_shape(
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {
-                    let fg =
-                        contrasting_text_color_over(stroke_color, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
                     paint_pill_label(
                         ctx,
                         window,
@@ -882,12 +965,17 @@ pub(super) fn paint_shape(
                     .unwrap_or(ctx.palette().panel_background);
                 let fg = entity
                     .style
-                    .color
+                    .label_color
+                    .or(entity.style.color)
                     .map(|c| ctx.resolve_color(c))
                     .unwrap_or_else(|| {
                         contrasting_text_color_over(bg, ctx.palette().panel_background)
                     });
-                let box_bounds = callout_box_bounds(x, y, text, ctx);
+                let callout_fs = entity
+                    .style
+                    .label_font_size
+                    .unwrap_or(ctx.style().label_font_size);
+                let box_bounds = callout_box_bounds(x, y, text, callout_fs, ctx);
                 paint_pill_label(
                     ctx,
                     window,
@@ -895,7 +983,7 @@ pub(super) fn paint_shape(
                     f32::from(box_bounds.origin.x) as f64,
                     f32::from(box_bounds.origin.y) as f64,
                     text,
-                    ctx.style().label_font_size,
+                    callout_fs,
                     bg,
                     fg,
                 );
@@ -928,11 +1016,14 @@ pub(super) fn paint_shape(
                             ctx.palette().down_candle
                         }
                     });
-                let fill_hsla = fill_color.map(|c| ctx.resolve_color(c)).unwrap_or_else(|| {
-                    let mut c = accent;
-                    c.a = 0.16;
-                    c
-                });
+                let fill_hsla = resolve_zone_fill(
+                    *fill_color,
+                    accent,
+                    entity.style.fill_alpha,
+                    PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
+                    false,
+                    ctx,
+                );
                 let left = x0.min(x1);
                 let top = y0.min(y1);
                 let w = (x1 - x0).abs().max(1.0);
@@ -1030,7 +1121,7 @@ pub(super) fn paint_shape(
                     *show_duration,
                 );
                 if !lines.is_empty() {
-                    let card_fs = (ctx.style().label_font_size - 1.0).max(9.0);
+                    let card_fs = font_size;
                     let card_bounds = price_date_range_card_bounds(
                         left,
                         right,
@@ -1041,7 +1132,7 @@ pub(super) fn paint_shape(
                         card_fs,
                         ctx,
                     );
-                    let fg = contrasting_text_color_over(accent, ctx.palette().panel_background);
+                    let fg = resolved_label_color(&entity.style, accent, ctx);
                     window
                         .paint_quad(fill(card_bounds, accent).corner_radii(Corners::all(px(4.0))));
                     let line_h = f64::from(card_fs * 1.25);
@@ -1063,31 +1154,299 @@ pub(super) fn paint_shape(
                 }
             }
         }
+        ShapeKind::RiskReward {
+            entry,
+            stop_loss,
+            take_profit,
+            is_long,
+            profit_fill_color,
+            loss_fill_color,
+        } => {
+            if let (Some(x_entry), Some(y_entry), Some(y_sl), Some(x_tp), Some(y_tp)) = (
+                ctx.timestamp_to_x(entry.timestamp),
+                ctx.value_to_y(entry.price),
+                ctx.value_to_y(stop_loss.price),
+                ctx.timestamp_to_x(take_profit.timestamp),
+                ctx.value_to_y(take_profit.price),
+            ) {
+                let left = x_entry.min(x_tp);
+                let right = x_entry.max(x_tp).max(left + 1.0);
+                let box_w = right - left;
+
+                let profit_fill = resolve_zone_fill(
+                    *profit_fill_color,
+                    ctx.palette().up_candle,
+                    entity.style.fill_alpha,
+                    RISK_REWARD_DEFAULT_FILL_ALPHA,
+                    false,
+                    ctx,
+                );
+                let loss_fill = resolve_zone_fill(
+                    *loss_fill_color,
+                    ctx.palette().down_candle,
+                    entity.style.fill_alpha,
+                    RISK_REWARD_DEFAULT_FILL_ALPHA,
+                    false,
+                    ctx,
+                );
+
+                let profit_top = y_entry.min(y_tp);
+                let profit_h = (y_tp - y_entry).abs();
+                if profit_h > 0.5 {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(left as f32), px(profit_top as f32)),
+                            size(px(box_w as f32), px(profit_h as f32)),
+                        ),
+                        profit_fill,
+                    ));
+                }
+
+                let loss_top = y_entry.min(y_sl);
+                let loss_h = (y_sl - y_entry).abs();
+                if loss_h > 0.5 {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(left as f32), px(loss_top as f32)),
+                            size(px(box_w as f32), px(loss_h as f32)),
+                        ),
+                        loss_fill,
+                    ));
+                }
+
+                let profit_line = profit_fill_color
+                    .map(|c| ctx.resolve_color(c))
+                    .unwrap_or(ctx.palette().up_candle);
+                let loss_line = loss_fill_color
+                    .map(|c| ctx.resolve_color(c))
+                    .unwrap_or(ctx.palette().down_candle);
+
+                paint_horizontal_line(
+                    window,
+                    left,
+                    right,
+                    y_tp,
+                    1.0,
+                    entity.style.pattern,
+                    profit_line,
+                    ctx,
+                );
+                paint_horizontal_line(
+                    window,
+                    left,
+                    right,
+                    y_sl,
+                    1.0,
+                    entity.style.pattern,
+                    loss_line,
+                    ctx,
+                );
+                paint_horizontal_line(
+                    window,
+                    left,
+                    right,
+                    y_entry,
+                    entity.style.width,
+                    entity.style.pattern,
+                    stroke_color,
+                    ctx,
+                );
+
+                let badge_text = {
+                    let core = format_risk_reward_badge(
+                        entry.price,
+                        stop_loss.price,
+                        take_profit.price,
+                        *is_long,
+                    );
+                    if let Some(ref label) = entity.style.label
+                        && !label.is_empty()
+                    {
+                        format!("{label} · {core}")
+                    } else {
+                        core
+                    }
+                };
+                let pill_bg = shape_accent_color(entity, ctx);
+                let fg = resolved_label_color(&entity.style, pill_bg, ctx);
+                let pill_w = ctx.measure_text_width(&badge_text, font_size) + 12.0;
+                let pill_h = f64::from(font_size * 1.25) + 4.0;
+                let max_x = (plot_x1 - pill_w - 4.0).max(plot_x0 + 4.0);
+                let max_y = (plot_y1 - pill_h - 4.0).max(plot_y0 + 4.0);
+                let badge_x = ((left + right) * 0.5 - pill_w * 0.5).clamp(plot_x0 + 4.0, max_x);
+                let badge_y = (y_entry - pill_h * 0.5).clamp(plot_y0 + 4.0, max_y);
+                paint_pill_label(
+                    ctx,
+                    window,
+                    cx,
+                    badge_x,
+                    badge_y,
+                    &badge_text,
+                    font_size,
+                    pill_bg,
+                    fg,
+                );
+            }
+        }
+        ShapeKind::Arrow {
+            start,
+            end,
+            head_length,
+        } => {
+            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                ctx.timestamp_to_x(start.timestamp),
+                ctx.value_to_y(start.price),
+                ctx.timestamp_to_x(end.timestamp),
+                ctx.value_to_y(end.price),
+            ) {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = dx.hypot(dy);
+                if len.is_finite() && len > 1e-6 {
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    let head_len = f64::from(*head_length).min(len);
+                    let half_w = head_len * 0.45;
+                    let bx = x1 - ux * head_len;
+                    let by = y1 - uy * head_len;
+                    if len > head_len + 1e-6 {
+                        paint_segment(
+                            window,
+                            x0,
+                            y0,
+                            bx,
+                            by,
+                            entity.style.width,
+                            entity.style.pattern,
+                            stroke_color,
+                            plot,
+                        );
+                    }
+                    let px_u = -uy;
+                    let py_u = ux;
+                    let mut builder = PathBuilder::fill();
+                    builder.move_to(point(px(x1 as f32), px(y1 as f32)));
+                    builder.line_to(point(
+                        px((bx + px_u * half_w) as f32),
+                        px((by + py_u * half_w) as f32),
+                    ));
+                    builder.line_to(point(
+                        px((bx - px_u * half_w) as f32),
+                        px((by - py_u * half_w) as f32),
+                    ));
+                    builder.close();
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, stroke_color);
+                    }
+                    if let Some(ref label) = entity.style.label
+                        && !label.is_empty()
+                    {
+                        let fg = resolved_label_color(&entity.style, stroke_color, ctx);
+                        paint_pill_label(
+                            ctx,
+                            window,
+                            cx,
+                            (x0 + x1) * 0.5 + 4.0,
+                            (y0 + y1) * 0.5 - 18.0,
+                            label,
+                            font_size,
+                            stroke_color,
+                            fg,
+                        );
+                    }
+                }
+            }
+        }
+        ShapeKind::Polyline { points, closed } => {
+            if points.len() >= 2 {
+                let mut first_valid: Option<(f64, f64)> = None;
+                for pair in points.windows(2) {
+                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        ctx.timestamp_to_x(pair[0].timestamp),
+                        ctx.value_to_y(pair[0].price),
+                        ctx.timestamp_to_x(pair[1].timestamp),
+                        ctx.value_to_y(pair[1].price),
+                    ) {
+                        if first_valid.is_none() {
+                            first_valid = Some((x0, y0));
+                        }
+                        paint_segment(
+                            window,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            entity.style.width,
+                            entity.style.pattern,
+                            stroke_color,
+                            plot,
+                        );
+                    }
+                }
+                if *closed
+                    && points.len() >= 3
+                    && let (Some(first), Some(last)) = (points.first(), points.last())
+                    && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        ctx.timestamp_to_x(last.timestamp),
+                        ctx.value_to_y(last.price),
+                        ctx.timestamp_to_x(first.timestamp),
+                        ctx.value_to_y(first.price),
+                    )
+                {
+                    paint_segment(
+                        window,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        entity.style.width,
+                        entity.style.pattern,
+                        stroke_color,
+                        plot,
+                    );
+                }
+                if let Some((lx, ly)) = first_valid
+                    && let Some(ref label) = entity.style.label
+                    && !label.is_empty()
+                {
+                    let fg = resolved_label_color(&entity.style, stroke_color, ctx);
+                    paint_pill_label(
+                        ctx,
+                        window,
+                        cx,
+                        lx + 4.0,
+                        ly - 20.0,
+                        label,
+                        font_size,
+                        stroke_color,
+                        fg,
+                    );
+                }
+            }
+        }
     }
 }
 
 pub(super) fn paint_handles(
     window: &mut Window,
     handles: &[(f64, f64)],
+    radius: f64,
     border: Hsla,
     fill_inner: Hsla,
 ) {
-    let outer_d = (HANDLE_RADIUS * 2.0) as f32;
-    let inner_r = (HANDLE_RADIUS - 1.5).max(1.0);
+    let outer_d = (radius * 2.0) as f32;
+    let inner_r = (radius - 1.5).max(0.5);
     let inner_d = (inner_r * 2.0) as f32;
     for &(hx, hy) in handles {
         window.paint_quad(
             fill(
                 Bounds::new(
-                    point(
-                        px((hx - HANDLE_RADIUS) as f32),
-                        px((hy - HANDLE_RADIUS) as f32),
-                    ),
+                    point(px((hx - radius) as f32), px((hy - radius) as f32)),
                     size(px(outer_d), px(outer_d)),
                 ),
                 border,
             )
-            .corner_radii(Corners::all(px(HANDLE_RADIUS as f32))),
+            .corner_radii(Corners::all(px(radius as f32))),
         );
         window.paint_quad(
             fill(
@@ -1288,7 +1647,11 @@ pub(super) fn hit_test_shape_body(
                 ctx.timestamp_to_x(anchor.timestamp),
                 ctx.value_to_y(anchor.price),
             ) {
-                return bounds_contains(callout_box_bounds(x, y, text, ctx), pt);
+                let callout_fs = entity
+                    .style
+                    .label_font_size
+                    .unwrap_or(ctx.style().label_font_size);
+                return bounds_contains(callout_box_bounds(x, y, text, callout_fs, ctx), pt);
             }
             false
         }
@@ -1328,7 +1691,7 @@ pub(super) fn hit_test_shape_body(
                     *show_duration,
                 );
                 if !lines.is_empty() {
-                    let card_fs = (ctx.style().label_font_size - 1.0).max(9.0);
+                    let card_fs = resolved_label_font_size(&entity.style, ctx);
                     let card = price_date_range_card_bounds(
                         left,
                         right,
@@ -1341,6 +1704,109 @@ pub(super) fn hit_test_shape_body(
                     );
                     return bounds_contains(card, pt);
                 }
+            }
+            false
+        }
+        ShapeKind::RiskReward {
+            entry,
+            stop_loss,
+            take_profit,
+            is_long,
+            ..
+        } => {
+            if let (Some(x_entry), Some(y_entry), Some(y_sl), Some(x_tp), Some(y_tp)) = (
+                ctx.timestamp_to_x(entry.timestamp),
+                ctx.value_to_y(entry.price),
+                ctx.value_to_y(stop_loss.price),
+                ctx.timestamp_to_x(take_profit.timestamp),
+                ctx.value_to_y(take_profit.price),
+            ) {
+                let left = x_entry.min(x_tp);
+                let right = x_entry.max(x_tp).max(left + 1.0);
+                let top = y_entry.min(y_sl).min(y_tp);
+                let bottom = y_entry.max(y_sl).max(y_tp);
+                if pt.0 >= left - LINE_HIT_TOLERANCE
+                    && pt.0 <= right + LINE_HIT_TOLERANCE
+                    && pt.1 >= top - LINE_HIT_TOLERANCE
+                    && pt.1 <= bottom + LINE_HIT_TOLERANCE
+                {
+                    return true;
+                }
+                let font_size = resolved_label_font_size(&entity.style, ctx);
+                let badge_text = {
+                    let core = format_risk_reward_badge(
+                        entry.price,
+                        stop_loss.price,
+                        take_profit.price,
+                        *is_long,
+                    );
+                    if let Some(ref label) = entity.style.label
+                        && !label.is_empty()
+                    {
+                        format!("{label} · {core}")
+                    } else {
+                        core
+                    }
+                };
+                let pill_w = ctx.measure_text_width(&badge_text, font_size) + 12.0;
+                let pill_h = f64::from(font_size * 1.25) + 4.0;
+                let max_x = (plot_x1 - pill_w - 4.0).max(plot_x0 + 4.0);
+                let max_y = (plot_y1 - pill_h - 4.0).max(plot_y0 + 4.0);
+                let badge_x = ((left + right) * 0.5 - pill_w * 0.5).clamp(plot_x0 + 4.0, max_x);
+                let badge_y = (y_entry - pill_h * 0.5).clamp(plot_y0 + 4.0, max_y);
+                let badge_bounds = Bounds::new(
+                    point(px(badge_x as f32), px(badge_y as f32)),
+                    size(px(pill_w as f32), px(pill_h as f32)),
+                );
+                return bounds_contains(badge_bounds, pt);
+            }
+            false
+        }
+        ShapeKind::Arrow {
+            start,
+            end,
+            head_length,
+        } => {
+            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                ctx.timestamp_to_x(start.timestamp),
+                ctx.value_to_y(start.price),
+                ctx.timestamp_to_x(end.timestamp),
+                ctx.value_to_y(end.price),
+            ) {
+                if (x1 - x0).hypot(y1 - y0) <= 1e-6 {
+                    return false;
+                }
+                let tol = LINE_HIT_TOLERANCE.max(f64::from(*head_length) * 0.35);
+                return distance_point_to_segment(pt, (x0, y0), (x1, y1)) <= tol;
+            }
+            false
+        }
+        ShapeKind::Polyline { points, closed } => {
+            if points.len() < 2 {
+                return false;
+            }
+            for pair in points.windows(2) {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                    ctx.timestamp_to_x(pair[0].timestamp),
+                    ctx.value_to_y(pair[0].price),
+                    ctx.timestamp_to_x(pair[1].timestamp),
+                    ctx.value_to_y(pair[1].price),
+                ) && distance_point_to_segment(pt, (x0, y0), (x1, y1)) <= LINE_HIT_TOLERANCE
+                {
+                    return true;
+                }
+            }
+            if *closed
+                && points.len() >= 3
+                && let (Some(first), Some(last)) = (points.first(), points.last())
+                && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                    ctx.timestamp_to_x(last.timestamp),
+                    ctx.value_to_y(last.price),
+                    ctx.timestamp_to_x(first.timestamp),
+                    ctx.value_to_y(first.price),
+                )
+            {
+                return distance_point_to_segment(pt, (x0, y0), (x1, y1)) <= LINE_HIT_TOLERANCE;
             }
             false
         }

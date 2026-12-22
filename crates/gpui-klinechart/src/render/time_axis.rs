@@ -7,10 +7,12 @@ use gpui_kit::{App, Bounds, ContentMask, FontWeight, TextAlign, Window, fill, po
 use gpui_klinechart_core::{ChartModel, TimeProjection, TimeTickWeight, civil_time_parts};
 
 use crate::layout::infer_view_edge_steps;
+use std::sync::{Arc, Weak};
+
 use crate::style::{ChartStyle, format_time_tick_label};
 
 use super::context::RenderContext;
-use super::draw::paint_text_aligned;
+use super::draw::{paint_styled_line, paint_text_aligned};
 
 const MAX_TIME_TICKS: usize = 128;
 const CALENDAR_SLOT_COUNT: usize = 3;
@@ -58,6 +60,7 @@ struct TimeTicksCacheKey {
     right_offset_bits: u64,
     max_label_width_bits: u64,
     tz_offset_seconds: i64,
+    has_tz_resolver: bool,
 }
 
 /// Reusable time-tick selection scratch buffers and viewport-keyed cache owned
@@ -71,6 +74,7 @@ pub(crate) struct TimeTickScratch {
     marks: Vec<(i64, TimeTickWeight)>,
     next_marks: Vec<(i64, TimeTickWeight)>,
     cache_key: Option<TimeTicksCacheKey>,
+    tz_resolver_weak: Option<Weak<dyn Fn(i64) -> i64 + Send + Sync>>,
     pub(super) cached_ticks: [SelectedTimeTick; MAX_TIME_TICKS],
     cached_count: usize,
     pub(super) cached_max_label_width: f64,
@@ -90,6 +94,7 @@ impl Default for TimeTickScratch {
             marks: Vec::new(),
             next_marks: Vec::new(),
             cache_key: None,
+            tz_resolver_weak: None,
             cached_ticks: [(0i64, TimeTickWeight::Second, 0.0_f64); MAX_TIME_TICKS],
             cached_count: 0,
             cached_max_label_width: 0.0,
@@ -215,41 +220,160 @@ fn choose_intraday_period(nominal_step_ms: Option<i64>, max_indexes_per_mark: i6
         .find(|&p| i128::from(p) >= min_tick_ms)
 }
 
+fn intraday_weight_from_local_ms(prev_ms: u32, cur_ms: u32) -> TimeTickWeight {
+    if prev_ms / 43_200_000 != cur_ms / 43_200_000 {
+        TimeTickWeight::Hour12
+    } else if prev_ms / 21_600_000 != cur_ms / 21_600_000 {
+        TimeTickWeight::Hour6
+    } else if prev_ms / 10_800_000 != cur_ms / 10_800_000 {
+        TimeTickWeight::Hour3
+    } else if prev_ms / 3_600_000 != cur_ms / 3_600_000 {
+        TimeTickWeight::Hour1
+    } else if prev_ms / 1_800_000 != cur_ms / 1_800_000 {
+        TimeTickWeight::Minute30
+    } else if prev_ms / 300_000 != cur_ms / 300_000 {
+        TimeTickWeight::Minute5
+    } else if prev_ms / 60_000 != cur_ms / 60_000 {
+        TimeTickWeight::Minute1
+    } else if prev_ms / 30_000 != cur_ms / 30_000 {
+        TimeTickWeight::Second30
+    } else if prev_ms / 15_000 != cur_ms / 15_000 {
+        TimeTickWeight::Second15
+    } else if prev_ms / 5_000 != cur_ms / 5_000 {
+        TimeTickWeight::Second5
+    } else if prev_ms / 1_000 != cur_ms / 1_000 {
+        TimeTickWeight::Second
+    } else if prev_ms / 500 != cur_ms / 500 {
+        TimeTickWeight::Millisecond500
+    } else if prev_ms / 100 != cur_ms / 100 {
+        TimeTickWeight::Millisecond100
+    } else if prev_ms / 10 != cur_ms / 10 {
+        TimeTickWeight::Millisecond10
+    } else {
+        TimeTickWeight::Millisecond1
+    }
+}
+
+fn intraday_weight(
+    prev: i64,
+    cur: i64,
+    prev_tz: i64,
+    cur_tz: i64,
+    prev_ms: u32,
+    cur_ms: u32,
+) -> Option<TimeTickWeight> {
+    if prev_tz == cur_tz {
+        TimeTickWeight::between(prev, cur, cur_tz)
+    } else {
+        Some(intraday_weight_from_local_ms(prev_ms, cur_ms))
+    }
+}
+
+fn resolve_local_boundary_utc(
+    local_ms: i128,
+    hint_tz_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
+) -> i128 {
+    let clamp_i64 = |v: i128| v.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
+    let local_at = |utc: i128| -> i128 {
+        utc.saturating_add(i128::from(tz_offset_at(clamp_i64(utc))) * 1_000)
+    };
+    let approx = local_ms.saturating_sub(i128::from(hint_tz_seconds) * 1_000);
+    let tz1 = tz_offset_at(clamp_i64(approx));
+    let refined1 = local_ms.saturating_sub(i128::from(tz1) * 1_000);
+    let tz2 = tz_offset_at(clamp_i64(refined1));
+    let tz_prev = tz_offset_at(clamp_i64(approx.saturating_sub(MS_PER_DAY)));
+    let tz_next = tz_offset_at(clamp_i64(approx.saturating_add(MS_PER_DAY)));
+
+    let mut best_valid: Option<i128> = None;
+    let mut best_invalid: Option<i128> = None;
+    for off in [hint_tz_seconds, tz1, tz2, tz_prev, tz_next] {
+        let cand = local_ms.saturating_sub(i128::from(off) * 1_000);
+        if local_at(cand) >= local_ms {
+            best_valid = Some(best_valid.map_or(cand, |b| b.min(cand)));
+        } else {
+            best_invalid = Some(best_invalid.map_or(cand, |b| b.max(cand)));
+        }
+    }
+
+    if let Some(mut hi) = best_valid {
+        if local_at(hi.saturating_sub(1)) < local_ms {
+            return hi;
+        }
+        if let Some(mut lo) = best_invalid
+            && lo < hi
+        {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if local_at(mid) >= local_ms {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        return hi;
+    }
+
+    let mut lo = best_invalid.unwrap_or(approx);
+    let mut hi = lo;
+    for _ in 0..4 {
+        hi = hi.saturating_add(MS_PER_DAY);
+        if local_at(hi) >= local_ms {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if local_at(mid) >= local_ms {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        lo = hi;
+    }
+    approx
+}
+
 fn classify_and_push_candidate(
     index: i64,
     prev: i64,
     cur: i64,
     chosen_period: Option<i64>,
-    tz_offset_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
     calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
     intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
     if cur <= prev {
         return;
     }
-    let tz_ms = i128::from(tz_offset_seconds) * 1_000;
-    let prev_local = i128::from(prev) + tz_ms;
-    let cur_local = i128::from(cur) + tz_ms;
+    let prev_tz = tz_offset_at(prev);
+    let cur_tz = tz_offset_at(cur);
+    let prev_local = i128::from(prev) + i128::from(prev_tz) * 1_000;
+    let cur_local = i128::from(cur) + i128::from(cur_tz) * 1_000;
     let prev_day = prev_local.div_euclid(MS_PER_DAY);
     let cur_day = cur_local.div_euclid(MS_PER_DAY);
-    if cur_day != prev_day {
-        let (prev_year, prev_month, ..) = civil_time_parts(prev, tz_offset_seconds);
-        let (year, month, ..) = civil_time_parts(cur, tz_offset_seconds);
-        if year != prev_year {
+    if cur_day > prev_day {
+        let (prev_year, prev_month, ..) = civil_time_parts(prev, prev_tz);
+        let (year, month, ..) = civil_time_parts(cur, cur_tz);
+        if year > prev_year {
             calendar_buckets[CALENDAR_SLOT_YEAR].push((index, TimeTickWeight::Year));
-        } else if month != prev_month {
+        } else if year == prev_year && month > prev_month {
             calendar_buckets[CALENDAR_SLOT_MONTH].push((index, TimeTickWeight::Month));
         } else {
             calendar_buckets[CALENDAR_SLOT_DAY].push((index, TimeTickWeight::Day));
         }
         return;
     }
-    if let Some(period) = chosen_period {
+    if cur_day == prev_day
+        && let Some(period) = chosen_period
+    {
         let period = period as u32;
         let prev_ms = (prev_local - prev_day * MS_PER_DAY) as u32;
         let cur_ms = (cur_local - cur_day * MS_PER_DAY) as u32;
         if prev_ms / period != cur_ms / period
-            && let Some(weight) = TimeTickWeight::between(prev, cur, tz_offset_seconds)
+            && let Some(weight) = intraday_weight(prev, cur, prev_tz, cur_tz, prev_ms, cur_ms)
         {
             intraday_cands.push((index, weight));
         }
@@ -263,7 +387,7 @@ fn push_extrapolated_candidate(
     anchor_ts: i64,
     step: i64,
     chosen_period: Option<i64>,
-    tz_offset_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
     calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
     intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
@@ -278,7 +402,7 @@ fn push_extrapolated_candidate(
         prev,
         timestamp,
         chosen_period,
-        tz_offset_seconds,
+        tz_offset_at,
         calendar_buckets,
         intraday_cands,
     );
@@ -293,7 +417,7 @@ fn populate_extrapolated_candidates(
     step: i64,
     max_indexes_per_mark: i64,
     chosen_period: Option<i64>,
-    tz_offset_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
     calendar_buckets: &mut [Vec<(i64, TimeTickWeight)>; CALENDAR_SLOT_COUNT],
     intraday_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
@@ -308,7 +432,7 @@ fn populate_extrapolated_candidates(
                 anchor_ts,
                 step,
                 chosen_period,
-                tz_offset_seconds,
+                tz_offset_at,
                 calendar_buckets,
                 intraday_cands,
             );
@@ -319,13 +443,15 @@ fn populate_extrapolated_candidates(
     let step_128 = step as i128;
     let anchor_idx_128 = anchor_idx as i128;
     let anchor_ts_128 = anchor_ts as i128;
-    let tz_ms_128 = i128::from(tz_offset_seconds) * 1_000;
     let ts_start =
         anchor_ts_128.saturating_add((seg_lo as i128 - anchor_idx_128).saturating_mul(step_128));
     let ts_end =
         anchor_ts_128.saturating_add((seg_hi as i128 - anchor_idx_128).saturating_mul(step_128));
     let ts_prev_start = ts_start.saturating_sub(step_128);
     let min_tick_ms = (max_indexes_per_mark.max(1) as i128).saturating_mul(step_128);
+    let clamp_i64 = |v: i128| v.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
+    let start_i64 = clamp_i64(ts_prev_start);
+    let mut hint_tz = tz_offset_at(start_i64);
 
     let mut last_pushed: Option<i64> = None;
     let mut emit_for_boundary = |boundary_utc: i128| -> Option<i128> {
@@ -342,14 +468,14 @@ fn populate_extrapolated_candidates(
         }
         let cur_ts =
             anchor_ts_128.saturating_add((idx_128 - anchor_idx_128).saturating_mul(step_128));
-        if last_pushed != Some(idx) {
+        if last_pushed.is_none_or(|prev| idx > prev) {
             push_extrapolated_candidate(
                 idx,
                 anchor_idx,
                 anchor_ts,
                 step,
                 chosen_period,
-                tz_offset_seconds,
+                tz_offset_at,
                 calendar_buckets,
                 intraday_cands,
             );
@@ -359,8 +485,7 @@ fn populate_extrapolated_candidates(
     };
 
     if min_tick_ms >= 366 * MS_PER_DAY {
-        let start_i64 = ts_prev_start.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
-        let (mut year, ..) = civil_time_parts(start_i64, tz_offset_seconds);
+        let (mut year, ..) = civil_time_parts(start_i64, hint_tz);
         let raw_stride = (min_tick_ms / (366 * MS_PER_DAY)).max(1);
         let year_stride = if raw_stride > 16 {
             i64::try_from((raw_stride / 4).max(1)).unwrap_or(i64::MAX)
@@ -369,7 +494,11 @@ fn populate_extrapolated_candidates(
         };
         year = year.saturating_add(1);
         for _ in 0..MAX_FAST_BOUNDARY_ITERS {
-            let boundary_utc = days_from_civil(year, 1, 1) * MS_PER_DAY - tz_ms_128;
+            let boundary_utc = resolve_local_boundary_utc(
+                days_from_civil(year, 1, 1) * MS_PER_DAY,
+                hint_tz,
+                tz_offset_at,
+            );
             if boundary_utc > ts_end {
                 break;
             }
@@ -377,11 +506,13 @@ fn populate_extrapolated_candidates(
                 if cur_ts > ts_end {
                     break;
                 }
-                let next_i64 = cur_ts.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
-                let (cur_year, ..) = civil_time_parts(next_i64, tz_offset_seconds);
+                let next_i64 = clamp_i64(cur_ts);
+                hint_tz = tz_offset_at(next_i64);
+                let (cur_year, ..) = civil_time_parts(next_i64, hint_tz);
                 let advanced = cur_year.saturating_add(year_stride);
                 year = advanced.max(year.saturating_add(1));
             } else {
+                hint_tz = tz_offset_at(clamp_i64(boundary_utc));
                 year = year.saturating_add(year_stride);
             }
         }
@@ -389,15 +520,18 @@ fn populate_extrapolated_candidates(
     }
 
     if min_tick_ms >= 31 * MS_PER_DAY {
-        let start_i64 = ts_prev_start.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
-        let (mut year, mut month, ..) = civil_time_parts(start_i64, tz_offset_seconds);
+        let (mut year, mut month, ..) = civil_time_parts(start_i64, hint_tz);
         month += 1;
         if month > 12 {
             month = 1;
             year = year.saturating_add(1);
         }
         for _ in 0..MAX_FAST_BOUNDARY_ITERS {
-            let boundary_utc = days_from_civil(year, month, 1) * MS_PER_DAY - tz_ms_128;
+            let boundary_utc = resolve_local_boundary_utc(
+                days_from_civil(year, month, 1) * MS_PER_DAY,
+                hint_tz,
+                tz_offset_at,
+            );
             if boundary_utc > ts_end {
                 break;
             }
@@ -405,8 +539,9 @@ fn populate_extrapolated_candidates(
                 if cur_ts > ts_end {
                     break;
                 }
-                let next_i64 = cur_ts.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
-                let (cy, cm, ..) = civil_time_parts(next_i64, tz_offset_seconds);
+                let next_i64 = clamp_i64(cur_ts);
+                hint_tz = tz_offset_at(next_i64);
+                let (cy, cm, ..) = civil_time_parts(next_i64, hint_tz);
                 let (mut ny, mut nm) = (cy, cm + 1);
                 if nm > 12 {
                     nm = 1;
@@ -423,6 +558,7 @@ fn populate_extrapolated_candidates(
                     }
                 }
             } else {
+                hint_tz = tz_offset_at(clamp_i64(boundary_utc));
                 month += 1;
                 if month > 12 {
                     month = 1;
@@ -437,9 +573,12 @@ fn populate_extrapolated_candidates(
         Some(p) if p > 0 && MS_PER_DAY % i128::from(p) == 0 => i128::from(p),
         _ => MS_PER_DAY,
     };
-    let mut k = ts_prev_start.saturating_add(tz_ms_128).div_euclid(d) + 1;
+    let mut k = ts_prev_start
+        .saturating_add(i128::from(hint_tz) * 1_000)
+        .div_euclid(d)
+        + 1;
     for _ in 0..MAX_FAST_BOUNDARY_ITERS {
-        let boundary_utc = k.saturating_mul(d).saturating_sub(tz_ms_128);
+        let boundary_utc = resolve_local_boundary_utc(k.saturating_mul(d), hint_tz, tz_offset_at);
         if boundary_utc > ts_end {
             break;
         }
@@ -447,9 +586,14 @@ fn populate_extrapolated_candidates(
             if cur_ts > ts_end {
                 break;
             }
-            let next_k = cur_ts.saturating_add(tz_ms_128).div_euclid(d) + 1;
+            hint_tz = tz_offset_at(clamp_i64(cur_ts));
+            let next_k = cur_ts
+                .saturating_add(i128::from(hint_tz) * 1_000)
+                .div_euclid(d)
+                + 1;
             k = next_k.max(k + 1);
         } else {
+            hint_tz = tz_offset_at(clamp_i64(boundary_utc));
             k += 1;
         }
     }
@@ -497,6 +641,15 @@ pub(super) fn prepare_time_ticks(
         style.time_formatter.is_some(),
         finer_step(head_step, tail_step),
     );
+    let has_tz_resolver = style.time_zone_offset_resolver.is_some();
+    let resolver_matches = match (&style.time_zone_offset_resolver, &scratch.tz_resolver_weak) {
+        (None, None) => true,
+        (Some(r), Some(weak)) => {
+            weak.strong_count() > 0
+                && std::ptr::eq(weak.as_ptr().cast::<()>(), Arc::as_ptr(r).cast::<()>())
+        }
+        _ => false,
+    };
     let key = TimeTicksCacheKey {
         store_id: model.store().id(),
         is_scalar_main: model.is_scalar_main(),
@@ -513,8 +666,9 @@ pub(super) fn prepare_time_ticks(
         right_offset_bits: canonical_bits(model.time_scale().right_offset()),
         max_label_width_bits: canonical_bits(max_label_width),
         tz_offset_seconds: style.time_zone_offset_seconds,
+        has_tz_resolver,
     };
-    if scratch.cache_key == Some(key) {
+    if scratch.cache_key == Some(key) && resolver_matches {
         #[cfg(test)]
         {
             scratch.cache_hits = scratch.cache_hits.saturating_add(1);
@@ -525,6 +679,7 @@ pub(super) fn prepare_time_ticks(
     {
         scratch.cache_misses = scratch.cache_misses.saturating_add(1);
     }
+    let tz_offset_at = |ts: i64| style.resolve_time_zone_offset_seconds(ts);
     let count = select_time_ticks_with_scratch(
         (vis_start, vis_end_inclusive),
         view_len,
@@ -534,10 +689,11 @@ pub(super) fn prepare_time_ticks(
         max_label_width,
         |index| model.view_timestamp(index),
         |index| time_projection.logical_to_x(index as f64),
-        style.time_zone_offset_seconds,
+        &tz_offset_at,
         scratch,
     );
     scratch.cache_key = Some(key);
+    scratch.tz_resolver_weak = style.time_zone_offset_resolver.as_ref().map(Arc::downgrade);
     scratch.cached_count = count;
     scratch.cached_max_label_width = max_label_width;
     count
@@ -586,13 +742,15 @@ pub(super) fn paint_vertical_grid(
                     continue;
                 }
                 let snapped_x = ctx.snap(center_x);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(snapped_x as f32), px(ctx.layout.plot_y as f32)),
-                        size(px(ctx.hairline as f32), px(stack_height as f32)),
-                    ),
+                paint_styled_line(
+                    window,
+                    (snapped_x, ctx.layout.plot_y),
+                    (snapped_x, ctx.stack_bottom),
+                    1.0,
+                    ctx.style.grid_line_pattern,
                     ctx.palette.grid_line,
-                ));
+                    ctx.hairline,
+                );
             }
         },
     );
@@ -676,7 +834,7 @@ fn select_time_ticks(
         max_label_width,
         timestamp_at,
         |index| usize::try_from(index).ok().and_then(&x_at),
-        tz_offset_seconds,
+        &|_| tz_offset_seconds,
         &mut scratch,
     );
     let len = count.min(selected.len());
@@ -943,7 +1101,7 @@ fn collect_mixed_gap_candidates(
     max_indexes_per_mark: i64,
     chosen_period: Option<i64>,
     timestamp_at: &impl Fn(usize) -> Option<i64>,
-    tz_offset_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
     fallback_cands: &mut Vec<(i64, TimeTickWeight)>,
 ) {
     let min_open_gap = 3_i64.saturating_mul(max_indexes_per_mark);
@@ -972,7 +1130,6 @@ fn collect_mixed_gap_candidates(
     if cand_lo > cand_hi {
         return;
     }
-    let tz_ms = i128::from(tz_offset_seconds) * 1_000;
     let period_u32 = local_period as u32;
     let start_u = cand_lo as usize;
     let end_u = cand_hi as usize;
@@ -990,8 +1147,10 @@ fn collect_mixed_gap_candidates(
         if let Some(prev) = previous
             && timestamp > prev
         {
-            let prev_local = i128::from(prev) + tz_ms;
-            let cur_local = i128::from(timestamp) + tz_ms;
+            let prev_tz = tz_offset_at(prev);
+            let cur_tz = tz_offset_at(timestamp);
+            let prev_local = i128::from(prev) + i128::from(prev_tz) * 1_000;
+            let cur_local = i128::from(timestamp) + i128::from(cur_tz) * 1_000;
             let prev_day = prev_local.div_euclid(MS_PER_DAY);
             let cur_day = cur_local.div_euclid(MS_PER_DAY);
             if cur_day == prev_day {
@@ -999,7 +1158,7 @@ fn collect_mixed_gap_candidates(
                 let cur_ms = (cur_local - cur_day * MS_PER_DAY) as u32;
                 if prev_ms / period_u32 != cur_ms / period_u32
                     && let Some(weight) =
-                        TimeTickWeight::between(prev, timestamp, tz_offset_seconds)
+                        intraday_weight(prev, timestamp, prev_tz, cur_tz, prev_ms, cur_ms)
                 {
                     fallback_cands.push((index as i64, weight));
                 }
@@ -1019,7 +1178,7 @@ fn select_time_ticks_with_scratch(
     max_label_width: f64,
     timestamp_at: impl Fn(usize) -> Option<i64>,
     x_at: impl Fn(i64) -> Option<f64>,
-    tz_offset_seconds: i64,
+    tz_offset_at: &impl Fn(i64) -> i64,
     scratch: &mut TimeTickScratch,
 ) -> usize {
     let capacity = scratch.cached_ticks.len();
@@ -1099,7 +1258,7 @@ fn select_time_ticks_with_scratch(
             step,
             max_indexes_per_mark,
             chosen_period,
-            tz_offset_seconds,
+            tz_offset_at,
             &mut scratch.calendar_buckets,
             &mut scratch.intraday_cands,
         );
@@ -1132,7 +1291,7 @@ fn select_time_ticks_with_scratch(
                 prev_ts,
                 timestamp,
                 chosen_period,
-                tz_offset_seconds,
+                tz_offset_at,
                 &mut scratch.calendar_buckets,
                 &mut scratch.intraday_cands,
             );
@@ -1152,7 +1311,7 @@ fn select_time_ticks_with_scratch(
             step,
             max_indexes_per_mark,
             chosen_period,
-            tz_offset_seconds,
+            tz_offset_at,
             &mut scratch.calendar_buckets,
             &mut scratch.intraday_cands,
         );
@@ -1214,7 +1373,7 @@ fn select_time_ticks_with_scratch(
                 max_indexes_per_mark,
                 chosen_period,
                 &timestamp_at,
-                tz_offset_seconds,
+                tz_offset_at,
                 &mut scratch.fallback_cands,
             );
         } else {
@@ -1230,7 +1389,7 @@ fn select_time_ticks_with_scratch(
                 max_indexes_per_mark,
                 chosen_period,
                 &timestamp_at,
-                tz_offset_seconds,
+                tz_offset_at,
                 &mut scratch.fallback_cands,
             );
             for pair in scratch.marks.windows(2) {
@@ -1245,7 +1404,7 @@ fn select_time_ticks_with_scratch(
                     max_indexes_per_mark,
                     chosen_period,
                     &timestamp_at,
-                    tz_offset_seconds,
+                    tz_offset_at,
                     &mut scratch.fallback_cands,
                 );
             }
@@ -1261,7 +1420,7 @@ fn select_time_ticks_with_scratch(
                 max_indexes_per_mark,
                 chosen_period,
                 &timestamp_at,
-                tz_offset_seconds,
+                tz_offset_at,
                 &mut scratch.fallback_cands,
             );
         }
@@ -1328,7 +1487,11 @@ fn format_weighted_time_label(
 ) -> String {
     match &style.time_formatter {
         Some(formatter) => formatter(timestamp),
-        None => format_time_tick_label(timestamp, weight, style.time_zone_offset_seconds),
+        None => format_time_tick_label(
+            timestamp,
+            weight,
+            style.resolve_time_zone_offset_seconds(timestamp),
+        ),
     }
 }
 
@@ -1795,7 +1958,7 @@ mod tests {
             max_label_width,
             |index| timestamps.get(index).copied(),
             |index| Some(index as f64 * bar_spacing),
-            0,
+            &|_| 0,
             &mut scratch,
         );
         let begin_scratch = Instant::now();
@@ -1809,7 +1972,7 @@ mod tests {
                 max_label_width,
                 |index| timestamps.get(index).copied(),
                 |index| Some(index as f64 * bar_spacing),
-                0,
+                &|_| 0,
                 &mut scratch,
             );
         }
@@ -2071,7 +2234,7 @@ mod tests {
                 step,
                 max_indexes_per_mark,
                 chosen_period,
-                tz,
+                &|_| tz,
                 &mut fast_cal,
                 &mut fast_intraday,
             );
@@ -2082,7 +2245,7 @@ mod tests {
                     start,
                     step,
                     chosen_period,
-                    tz,
+                    &|_| tz,
                     &mut direct_cal,
                     &mut direct_intraday,
                 );
@@ -2405,5 +2568,351 @@ mod tests {
             ticks.iter().any(|&(t, _, _)| t >= minute_start),
             "expected ticks inside the 1m segment, got {ticks:?}"
         );
+    }
+
+    #[test]
+    fn dst_resolver_handles_us_eastern_spring_forward_fall_back_and_cache_invalidation() {
+        use std::sync::Arc;
+
+        use gpui_klinechart_core::{Bar, ChartModel};
+
+        // 2026-03-08 07:00:00 UTC: US Eastern springs forward EST (-5h) -> EDT (-4h).
+        let spring_utc =
+            (super::days_from_civil(2026, 3, 8) * super::MS_PER_DAY) as i64 + 7 * 3_600_000;
+        // 2026-11-01 06:00:00 UTC: US Eastern falls back EDT (-4h) -> EST (-5h).
+        let fall_utc =
+            (super::days_from_civil(2026, 11, 1) * super::MS_PER_DAY) as i64 + 6 * 3_600_000;
+        let us_eastern: crate::style::TimeZoneOffsetResolver = Arc::new(move |ts| {
+            if ts >= spring_utc && ts < fall_utc {
+                -4 * 3_600
+            } else {
+                -5 * 3_600
+            }
+        });
+        let tz_at = |ts: i64| us_eastern(ts);
+
+        // Spring-forward: 48 hourly bars starting 2026-03-07 12:00 UTC.
+        let sp_start = spring_utc - 19 * 3_600_000;
+        let sp_ts: Vec<i64> = (0..48).map(|i| sp_start + i * 3_600_000).collect();
+        let w = max_tick_label_width(11.5, false, Some(3_600_000));
+        let mut scratch = super::TimeTickScratch::default();
+        let spacing = 120.0; // M = 1 so every hourly bar is eligible.
+        let count = super::select_time_ticks_with_scratch(
+            (0, (sp_ts.len() - 1) as i64),
+            sp_ts.len(),
+            (None, Some(sp_ts[0])),
+            (None, Some(*sp_ts.last().unwrap())),
+            spacing,
+            w,
+            |i| sp_ts.get(i).copied(),
+            |i| Some(i as f64 * spacing),
+            &tz_at,
+            &mut scratch,
+        );
+        let sp_ticks: Vec<(i64, TimeTickWeight, String)> = scratch.cached_ticks[..count]
+            .iter()
+            .map(|&(ts, wt, _)| (ts, wt, format_time_tick_label(ts, wt, tz_at(ts))))
+            .collect();
+        // Midnight EST on Mar 8 = 05:00 UTC; midnight EDT on Mar 9 = 04:00 UTC (23h apart!).
+        let mar8_midnight = spring_utc - 2 * 3_600_000;
+        let mar9_midnight = mar8_midnight + 23 * 3_600_000;
+        assert!(
+            sp_ticks
+                .iter()
+                .any(|(ts, wt, _)| *ts == mar8_midnight && *wt == TimeTickWeight::Day)
+        );
+        assert!(
+            sp_ticks
+                .iter()
+                .any(|(ts, wt, _)| *ts == mar9_midnight && *wt == TimeTickWeight::Day)
+        );
+        // 06:00 UTC = 01:00 EST; 07:00 UTC = 03:00 EDT (02:00 never appears).
+        let sp_06 = sp_ticks
+            .iter()
+            .find(|(ts, _, _)| *ts == spring_utc - 3_600_000)
+            .unwrap();
+        let sp_07 = sp_ticks
+            .iter()
+            .find(|(ts, _, _)| *ts == spring_utc)
+            .unwrap();
+        assert_eq!(sp_06.2, "01:00");
+        assert_eq!(sp_07.2, "03:00");
+
+        // Fall-back: 48 hourly bars starting 2026-10-31 12:00 UTC.
+        let fb_start = fall_utc - 18 * 3_600_000;
+        let fb_ts: Vec<i64> = (0..48).map(|i| fb_start + i * 3_600_000).collect();
+        let fb_count = super::select_time_ticks_with_scratch(
+            (0, (fb_ts.len() - 1) as i64),
+            fb_ts.len(),
+            (None, Some(fb_ts[0])),
+            (None, Some(*fb_ts.last().unwrap())),
+            spacing,
+            w,
+            |i| fb_ts.get(i).copied(),
+            |i| Some(i as f64 * spacing),
+            &tz_at,
+            &mut scratch,
+        );
+        let fb_ticks: Vec<(i64, TimeTickWeight, String)> = scratch.cached_ticks[..fb_count]
+            .iter()
+            .map(|&(ts, wt, _)| (ts, wt, format_time_tick_label(ts, wt, tz_at(ts))))
+            .collect();
+        // Midnight EDT on Nov 1 = 04:00 UTC (Month boundary Oct 31 -> Nov 1);
+        // midnight EST on Nov 2 = 05:00 UTC (Day boundary, 25h later!).
+        let nov1_midnight = fall_utc - 2 * 3_600_000;
+        let nov2_midnight = nov1_midnight + 25 * 3_600_000;
+        assert!(
+            fb_ticks
+                .iter()
+                .any(|(ts, wt, _)| *ts == nov1_midnight && *wt == TimeTickWeight::Month)
+        );
+        assert!(
+            fb_ticks
+                .iter()
+                .any(|(ts, wt, _)| *ts == nov2_midnight && *wt == TimeTickWeight::Day)
+        );
+        assert_eq!(
+            format_time_tick_label(
+                fall_utc - 3_600_000,
+                TimeTickWeight::Hour1,
+                tz_at(fall_utc - 3_600_000)
+            ),
+            "01:00"
+        );
+        assert_eq!(
+            format_time_tick_label(fall_utc, TimeTickWeight::Hour1, tz_at(fall_utc)),
+            "01:00"
+        );
+        assert_eq!(
+            format_time_tick_label(
+                fall_utc + 3_600_000,
+                TimeTickWeight::Hour1,
+                tz_at(fall_utc + 3_600_000)
+            ),
+            "02:00"
+        );
+        assert!(fb_ticks.windows(2).all(|p| p[0].0 < p[1].0));
+
+        // Fast extrapolated boundary scan (> MAX_DIRECT_EXTRAPOLATED_SCAN) crossing spring-forward
+        // and fall-back must terminate cleanly and match direct scan on calendar boundaries.
+        for start in [spring_utc - 24 * 3_600_000, fall_utc - 24 * 3_600_000] {
+            let step = 3_600_000_i64;
+            let seg_len = 6_000_i64;
+            let max_w = max_tick_label_width(11.5, false, Some(step));
+            let m = (max_w / 1.0).ceil().max(1.0) as i64;
+            let period = super::choose_intraday_period(Some(step), m);
+            let mut fast_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut fast_intra = Vec::new();
+            let mut direct_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut direct_intra = Vec::new();
+            super::populate_extrapolated_candidates(
+                1,
+                seg_len,
+                0,
+                start,
+                step,
+                m,
+                period,
+                &tz_at,
+                &mut fast_cal,
+                &mut fast_intra,
+            );
+            for idx in 1..=seg_len {
+                super::push_extrapolated_candidate(
+                    idx,
+                    0,
+                    start,
+                    step,
+                    period,
+                    &tz_at,
+                    &mut direct_cal,
+                    &mut direct_intra,
+                );
+            }
+            assert_eq!(fast_cal, direct_cal);
+            assert!(fast_intra.windows(2).all(|p| p[0].0 < p[1].0));
+        }
+
+        // Cache invalidation when swapping time_zone_offset_resolver uses Weak identity
+        // (ABA-safe even without bumping style_revision).
+        let bars: Vec<Bar> = sp_ts
+            .iter()
+            .map(|&ts| Bar::new(ts, 100.0, 101.0, 99.0, 100.5, 10.0).unwrap())
+            .collect();
+        let mut model = ChartModel::default();
+        model.store_mut().try_replace_all(&bars).unwrap();
+        let proj = model.time_projection(0.0, 800.0).unwrap();
+        let mut style = ChartStyle::dark();
+        let mut cache_scratch = super::TimeTickScratch::default();
+
+        style.time_zone_offset_resolver = Some(us_eastern.clone());
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
+        assert_eq!(cache_scratch.cache_misses, 1);
+        assert_eq!(cache_scratch.cache_hits, 0);
+
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
+        assert_eq!(cache_scratch.cache_misses, 1);
+        assert_eq!(cache_scratch.cache_hits, 1);
+
+        let utc_resolver: crate::style::TimeZoneOffsetResolver = Arc::new(|_| 0);
+        style.time_zone_offset_resolver = Some(utc_resolver);
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
+        assert_eq!(cache_scratch.cache_misses, 2);
+
+        style.time_zone_offset_resolver = None;
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
+        assert_eq!(cache_scratch.cache_misses, 3);
+        assert!(cache_scratch.tz_resolver_weak.is_none());
+    }
+
+    #[test]
+    fn midnight_dst_fast_extrapolation_matches_direct_scan() {
+        // America/Havana midnight spring-forward: 2026-03-08 05:00 UTC jumps -05:00 -> -04:00
+        // (23:59:59.999 -05:00 -> 01:00:00.000 -04:00; 00:00 never occurs locally).
+        let havana_spring =
+            (super::days_from_civil(2026, 3, 8) * super::MS_PER_DAY) as i64 + 5 * 3_600_000;
+        let havana_tz = move |ts: i64| {
+            if ts >= havana_spring {
+                -4 * 3_600
+            } else {
+                -5 * 3_600
+            }
+        };
+        // Repeated midnight fall-back (e.g. Brazil): before 2026-02-15 03:00 UTC offset is -02:00
+        // (02:00 UTC = 00:00 -02:00); at/after 03:00 UTC offset is -03:00 (03:00 UTC = 00:00 -03:00).
+        let brazil_fall =
+            (super::days_from_civil(2026, 2, 15) * super::MS_PER_DAY) as i64 + 3 * 3_600_000;
+        let brazil_tz = move |ts: i64| {
+            if ts >= brazil_fall {
+                -3 * 3_600
+            } else {
+                -2 * 3_600
+            }
+        };
+
+        // Direct boundary helper checks.
+        let mar8_local = super::days_from_civil(2026, 3, 8) * super::MS_PER_DAY;
+        assert_eq!(
+            super::resolve_local_boundary_utc(mar8_local, -5 * 3_600, &havana_tz),
+            havana_spring as i128
+        );
+        assert_eq!(
+            super::resolve_local_boundary_utc(mar8_local, -4 * 3_600, &havana_tz),
+            havana_spring as i128
+        );
+        let feb15_local = super::days_from_civil(2026, 2, 15) * super::MS_PER_DAY;
+        let feb15_first = feb15_local + 2 * 3_600_000;
+        assert_eq!(
+            super::resolve_local_boundary_utc(feb15_local, -2 * 3_600, &brazil_tz),
+            feb15_first
+        );
+        assert_eq!(
+            super::resolve_local_boundary_utc(feb15_local, -3 * 3_600, &brazil_tz),
+            feb15_first
+        );
+
+        type TzFn<'a> = &'a dyn Fn(i64) -> i64;
+        // Fast vs direct scan parity for intraday (d < MS_PER_DAY), Day, Month, and Year paths.
+        let cases: &[(i64, i64, f64, i64, TzFn<'_>)] = &[
+            (
+                havana_spring - 48 * 3_600_000,
+                3_600_000,
+                1.0,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                havana_spring - 48 * 3_600_000,
+                3_600_000,
+                10.0,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                brazil_fall - 48 * 3_600_000,
+                3_600_000,
+                1.0,
+                6_000,
+                &brazil_tz,
+            ),
+            (
+                brazil_fall - 48 * 3_600_000,
+                3_600_000,
+                10.0,
+                6_000,
+                &brazil_tz,
+            ),
+            (
+                havana_spring - 30 * 86_400_000,
+                86_400_000,
+                0.8,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                brazil_fall - 30 * 86_400_000,
+                7 * 86_400_000,
+                0.8,
+                6_000,
+                &brazil_tz,
+            ),
+        ];
+        for &(start, step, spacing, seg_len, tz_fn) in cases {
+            let max_w = max_tick_label_width(11.5, false, Some(step));
+            let m = (max_w / spacing).ceil().max(1.0) as i64;
+            let period = super::choose_intraday_period(Some(step), m);
+            let mut fast_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut fast_intra = Vec::new();
+            let mut direct_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut direct_intra = Vec::new();
+            super::populate_extrapolated_candidates(
+                1,
+                seg_len,
+                0,
+                start,
+                step,
+                m,
+                period,
+                &|ts| tz_fn(ts),
+                &mut fast_cal,
+                &mut fast_intra,
+            );
+            for idx in 1..=seg_len {
+                super::push_extrapolated_candidate(
+                    idx,
+                    0,
+                    start,
+                    step,
+                    period,
+                    &|ts| tz_fn(ts),
+                    &mut direct_cal,
+                    &mut direct_intra,
+                );
+            }
+            let min_tick_ms = (m as i128) * (step as i128);
+            let check_from = if min_tick_ms >= 366 * super::MS_PER_DAY {
+                super::CALENDAR_SLOT_YEAR
+            } else if min_tick_ms >= 31 * super::MS_PER_DAY {
+                super::CALENDAR_SLOT_MONTH
+            } else {
+                super::CALENDAR_SLOT_DAY
+            };
+            for slot in check_from..super::CALENDAR_SLOT_COUNT {
+                assert_eq!(
+                    fast_cal[slot], direct_cal[slot],
+                    "calendar mismatch for start={start}, step={step}, spacing={spacing}, slot={slot}"
+                );
+            }
+            if min_tick_ms < 31 * super::MS_PER_DAY {
+                assert_eq!(
+                    fast_intra, direct_intra,
+                    "intraday mismatch for start={start}, step={step}, spacing={spacing}"
+                );
+            }
+        }
     }
 }

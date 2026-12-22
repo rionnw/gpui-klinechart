@@ -6,10 +6,15 @@ mod paint;
 #[cfg(test)]
 mod tests;
 
-pub use controller::{DrawingTool, ShapesInteractionHelper};
+pub use controller::{
+    DrawingTool, MagnetMode, ShapeInteractionOutcome, ShapesInteractionHelper,
+    snap_anchor_to_store, snap_anchor_to_store_weak,
+};
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::{App, Bounds, CursorStyle, Hsla, Pixels, Point, Window, fill, point, px, size};
 use gpui_klinechart::core::ChartModel;
@@ -20,7 +25,8 @@ use gpui_klinechart::{
 
 use crate::color::contrasting_text_color_over;
 use crate::error::{
-    OverlayError, ShapeId, validate_finite, validate_line_pattern, validate_pane, validate_positive,
+    OverlayError, ShapeId, validate_count, validate_finite, validate_line_pattern, validate_pane,
+    validate_positive, validate_range,
 };
 use crate::stroke::bounds_contains;
 
@@ -30,11 +36,43 @@ use paint::{
 };
 
 pub(super) const SHAPE_HIT_PREFIX: &str = "shape:";
-pub(super) const HANDLE_RADIUS: f64 = 4.5;
+pub(super) const HANDLE_RADIUS: f32 = 4.5;
 pub(super) const HANDLE_HIT_RADIUS: f64 = 7.0;
+pub(super) const MIN_HANDLE_RADIUS: f32 = 1.0;
+pub(super) const MAX_HANDLE_RADIUS: f32 = 24.0;
+pub(super) const MAX_SHAPE_FONT_SIZE: f32 = 64.0;
+pub(super) const MAX_POLYLINE_POINTS: usize = 10_000;
+pub(super) const DEFAULT_ARROW_HEAD_LENGTH: f32 = 10.0;
 pub(super) const LINE_HIT_TOLERANCE: f64 = 6.0;
 pub(super) const DEFAULT_AXIS_HIGHLIGHT_ALPHA: u8 = 56;
 pub(super) const TIME_AXIS_TAG_GAP: f64 = 2.0;
+pub(super) const RECT_DEFAULT_FILL_ALPHA: f32 = 0.18;
+pub(super) const CHANNEL_DEFAULT_FILL_ALPHA: f32 = 0.14;
+pub(super) const PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA: f32 = 0.16;
+pub(super) const RISK_REWARD_DEFAULT_FILL_ALPHA: f32 = 0.18;
+
+fn resolve_zone_fill_color(
+    explicit: Option<Color>,
+    fallback: Color,
+    fill_alpha: Option<u8>,
+    default_alpha: f32,
+    multiply_default: bool,
+) -> Color {
+    match explicit {
+        Some(c) => match fill_alpha {
+            Some(a) => c.with_alpha(a),
+            None => c,
+        },
+        None => {
+            let alpha = match fill_alpha {
+                Some(a) => a,
+                None if multiply_default => (f32::from(fallback.a()) * default_alpha).round() as u8,
+                None => (default_alpha * 255.0).round() as u8,
+            };
+            fallback.with_alpha(alpha)
+        }
+    }
+}
 
 /// Domain-anchored coordinate `(timestamp, price)` that survives panning,
 /// zooming, resizing, and history prepends with zero drift.
@@ -62,6 +100,8 @@ impl ShapeAnchor {
 /// Visual style shared across drawing shape kinds.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
 pub struct ShapeStyle {
     /// Optional explicit stroke color; `None` falls back to `ctx.palette().text`.
     pub color: Option<Color>,
@@ -71,6 +111,14 @@ pub struct ShapeStyle {
     pub pattern: LinePattern,
     /// Optional inline text label.
     pub label: Option<String>,
+    /// Optional label/callout font size in logical pixels (`0 < size <= 64.0`);
+    /// `None` derives from `ChartStyle::label_font_size`.
+    pub label_font_size: Option<f32>,
+    /// Optional explicit label text color; `None` picks a contrasting or theme color.
+    pub label_color: Option<Color>,
+    /// Optional fill alpha override (`0..=255`); `None` uses each shape's default
+    /// translucent opacity.
+    pub fill_alpha: Option<u8>,
 }
 
 impl Default for ShapeStyle {
@@ -80,6 +128,9 @@ impl Default for ShapeStyle {
             width: 1.5,
             pattern: LinePattern::Solid,
             label: None,
+            label_font_size: None,
+            label_color: None,
+            fill_alpha: None,
         }
     }
 }
@@ -113,9 +164,46 @@ impl ShapeStyle {
         self
     }
 
-    pub(super) fn validate(&self) -> Result<(), OverlayError> {
+    /// Sets [`Self::label_font_size`] and returns `self`.
+    #[must_use]
+    pub fn with_label_font_size(mut self, size: f32) -> Self {
+        self.label_font_size = Some(size);
+        self
+    }
+
+    /// Sets [`Self::label_color`] and returns `self`.
+    #[must_use]
+    pub fn with_label_color(mut self, color: Color) -> Self {
+        self.label_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::fill_alpha`] and returns `self`.
+    #[must_use]
+    pub fn with_fill_alpha(mut self, alpha: u8) -> Self {
+        self.fill_alpha = Some(alpha);
+        self
+    }
+
+    /// Validates stroke width, dash pattern, and optional label font size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if any field is non-finite or out of range.
+    pub fn validate(&self) -> Result<(), OverlayError> {
         validate_positive("shape.width", self.width)?;
         validate_line_pattern(self.pattern)?;
+        if let Some(fs) = self.label_font_size {
+            validate_positive("shape.label_font_size", fs)?;
+            if fs > MAX_SHAPE_FONT_SIZE {
+                return Err(OverlayError::InvalidRange {
+                    field: "shape.label_font_size",
+                    value: fs,
+                    min: 0.0,
+                    max: MAX_SHAPE_FONT_SIZE,
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -123,6 +211,7 @@ impl ShapeStyle {
 /// Geometry variant for a drawing shape in [`ShapesPrimitive`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum ShapeKind {
     /// Straight trend segment with optional left/right infinite ray extensions.
     TrendLine {
@@ -227,6 +316,38 @@ pub enum ShapeKind {
         /// Whether to display elapsed wall-clock duration.
         show_duration: bool,
     },
+    /// Long or short risk/reward position sizing box displaying translucent
+    /// profit/loss zones, entry line, and inline R:R ratio badge.
+    RiskReward {
+        /// Entry price and left timestamp anchor (handle `0`).
+        entry: ShapeAnchor,
+        /// Stop-loss price anchor (handle `1`).
+        stop_loss: ShapeAnchor,
+        /// Take-profit price anchor and right timestamp boundary (handle `2`).
+        take_profit: ShapeAnchor,
+        /// `true` for long positions, `false` for short positions.
+        is_long: bool,
+        /// Optional explicit profit zone fill (`None` uses theme `up_candle`).
+        profit_fill_color: Option<Color>,
+        /// Optional explicit loss zone fill (`None` uses theme `down_candle`).
+        loss_fill_color: Option<Color>,
+    },
+    /// Directed straight segment with a filled triangular arrowhead at `end`.
+    Arrow {
+        /// Tail anchor point (handle `0`).
+        start: ShapeAnchor,
+        /// Tip anchor point where the arrowhead points (handle `1`).
+        end: ShapeAnchor,
+        /// Arrowhead length in logical pixels (must be finite and `> 0`).
+        head_length: f32,
+    },
+    /// Multi-segment polygonal path connecting two or more domain anchors.
+    Polyline {
+        /// Ordered vertex anchors (must contain `2..=10_000` vertices).
+        points: Vec<ShapeAnchor>,
+        /// When `true`, connects the last vertex back to `points[0]`.
+        closed: bool,
+    },
 }
 
 impl ShapeKind {
@@ -310,6 +431,62 @@ impl ShapeKind {
             show_duration: true,
         }
     }
+
+    /// Creates a long [`ShapeKind::RiskReward`] position box with default
+    /// theme-derived profit/loss fills.
+    #[must_use]
+    pub const fn long_position(
+        entry: ShapeAnchor,
+        stop_loss: ShapeAnchor,
+        take_profit: ShapeAnchor,
+    ) -> Self {
+        Self::RiskReward {
+            entry,
+            stop_loss,
+            take_profit,
+            is_long: true,
+            profit_fill_color: None,
+            loss_fill_color: None,
+        }
+    }
+
+    /// Creates a short [`ShapeKind::RiskReward`] position box with default
+    /// theme-derived profit/loss fills.
+    #[must_use]
+    pub const fn short_position(
+        entry: ShapeAnchor,
+        stop_loss: ShapeAnchor,
+        take_profit: ShapeAnchor,
+    ) -> Self {
+        Self::RiskReward {
+            entry,
+            stop_loss,
+            take_profit,
+            is_long: false,
+            profit_fill_color: None,
+            loss_fill_color: None,
+        }
+    }
+
+    /// Creates a [`ShapeKind::Arrow`] with the default `10.0`px arrowhead length.
+    #[must_use]
+    pub const fn arrow(start: ShapeAnchor, end: ShapeAnchor) -> Self {
+        Self::Arrow {
+            start,
+            end,
+            head_length: DEFAULT_ARROW_HEAD_LENGTH,
+        }
+    }
+
+    /// Creates an open [`ShapeKind::Polyline`] connecting `points`.
+    #[must_use]
+    pub fn polyline(points: Vec<ShapeAnchor>) -> Self {
+        Self::Polyline {
+            points,
+            closed: false,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), OverlayError> {
         match self {
             Self::TrendLine { start, end, .. } => {
@@ -373,15 +550,115 @@ impl ShapeKind {
                 start.validate("price_date_range.start.price")?;
                 end.validate("price_date_range.end.price")?;
             }
+            Self::RiskReward {
+                entry,
+                stop_loss,
+                take_profit,
+                ..
+            } => {
+                entry.validate("risk_reward.entry.price")?;
+                stop_loss.validate("risk_reward.stop_loss.price")?;
+                take_profit.validate("risk_reward.take_profit.price")?;
+            }
+            Self::Arrow {
+                start,
+                end,
+                head_length,
+            } => {
+                start.validate("arrow.start.price")?;
+                end.validate("arrow.end.price")?;
+                validate_positive("arrow.head_length", *head_length)?;
+            }
+            Self::Polyline { points, .. } => {
+                validate_count("polyline.points", points.len(), 2, MAX_POLYLINE_POINTS)?;
+                for pt in points {
+                    pt.validate("polyline.point.price")?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn price_bounds(&self) -> Option<(f64, f64)> {
+    /// Returns `true` when this variant supports an explicit `fill_color` via
+    /// [`ShapeEntity::fill_color`] and [`ShapeEntity::set_fill_color`] (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`).
+    #[must_use]
+    pub fn supports_fill(&self) -> bool {
+        match self {
+            Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::TextCallout { .. }
+            | Self::PriceDateRange { .. } => true,
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::RiskReward { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => false,
+        }
+    }
+
+    /// Returns `true` when this variant applies [`ShapeStyle::fill_alpha`]
+    /// during rendering (`Rect`, `ParallelChannel`, `FibRetracement`,
+    /// `FibExtension`, `PriceDateRange`, `RiskReward`).
+    ///
+    /// Note that [`Self::TextCallout`] uses an opaque background fill by
+    /// default and ignores [`ShapeStyle::fill_alpha`].
+    #[must_use]
+    pub fn supports_fill_alpha(&self) -> bool {
+        match self {
+            Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::PriceDateRange { .. }
+            | Self::RiskReward { .. } => true,
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::TextCallout { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => false,
+        }
+    }
+
+    /// Returns `true` when the renderer displays this shape's label text
+    /// ([`ShapeEntity::label_text`]).
+    ///
+    /// Returns `false` for `FibRetracement`, `FibExtension`, and
+    /// `PriceDateRange`, which render computed level or metric text instead of
+    /// `ShapeStyle::label`.
+    #[must_use]
+    pub fn supports_label(&self) -> bool {
+        match self {
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::TextCallout { .. }
+            | Self::RiskReward { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => true,
+            Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::PriceDateRange { .. } => false,
+        }
+    }
+
+    /// Returns the raw `(min, max)` price span covered by this shape, if any.
+    #[must_use]
+    pub fn price_bounds(&self) -> Option<(f64, f64)> {
         match self {
             Self::TrendLine { start, end, .. }
             | Self::Rect { start, end, .. }
-            | Self::PriceDateRange { start, end, .. } => {
+            | Self::PriceDateRange { start, end, .. }
+            | Self::Arrow { start, end, .. } => {
                 Some((start.price.min(end.price), start.price.max(end.price)))
             }
             Self::HorizontalRay { anchor } | Self::TextCallout { anchor, .. } => {
@@ -430,10 +707,83 @@ impl ShapeKind {
                 end.price - start.price,
                 levels,
             ),
+            Self::RiskReward {
+                entry,
+                stop_loss,
+                take_profit,
+                ..
+            } => {
+                let lo = entry.price.min(stop_loss.price).min(take_profit.price);
+                let hi = entry.price.max(stop_loss.price).max(take_profit.price);
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            }
+            Self::Polyline { points, .. } => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for pt in points {
+                    if pt.price.is_finite() {
+                        lo = lo.min(pt.price);
+                        hi = hi.max(pt.price);
+                    }
+                }
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            }
         }
     }
 
-    fn handle_points(&self, ctx: &PrimitivePaintContext<'_>) -> Vec<(f64, f64)> {
+    /// Returns the inclusive `(min, max)` timestamp span covered by this shape, if any.
+    #[must_use]
+    pub fn time_bounds(&self) -> Option<(i64, i64)> {
+        match self {
+            Self::HorizontalLine { .. } => None,
+            Self::VerticalLine { timestamp } => Some((*timestamp, *timestamp)),
+            Self::HorizontalRay { anchor } | Self::TextCallout { anchor, .. } => {
+                Some((anchor.timestamp, anchor.timestamp))
+            }
+            Self::TrendLine { start, end, .. }
+            | Self::Rect { start, end, .. }
+            | Self::ParallelChannel { start, end, .. }
+            | Self::FibRetracement { start, end, .. }
+            | Self::PriceDateRange { start, end, .. }
+            | Self::Arrow { start, end, .. } => Some((
+                start.timestamp.min(end.timestamp),
+                start.timestamp.max(end.timestamp),
+            )),
+            Self::FibExtension {
+                start,
+                end,
+                retracement,
+                ..
+            } => Some((
+                start
+                    .timestamp
+                    .min(end.timestamp)
+                    .min(retracement.timestamp),
+                start
+                    .timestamp
+                    .max(end.timestamp)
+                    .max(retracement.timestamp),
+            )),
+            Self::RiskReward {
+                entry, take_profit, ..
+            } => Some((
+                entry.timestamp.min(take_profit.timestamp),
+                entry.timestamp.max(take_profit.timestamp),
+            )),
+            Self::Polyline { points, .. } => {
+                let first = points.first()?;
+                let mut lo = first.timestamp;
+                let mut hi = first.timestamp;
+                for pt in &points[1..] {
+                    lo = lo.min(pt.timestamp);
+                    hi = hi.max(pt.timestamp);
+                }
+                Some((lo, hi))
+            }
+        }
+    }
+
+    fn handle_points(&self, ctx: &PrimitivePaintContext<'_>) -> Vec<(usize, (f64, f64))> {
         let mut pts = Vec::with_capacity(3);
         let plot = ctx.plot_bounds();
         let mid_x = f32::from(plot.origin.x) as f64 + f32::from(plot.size.width) as f64 * 0.5;
@@ -442,17 +792,18 @@ impl ShapeKind {
             Self::TrendLine { start, end, .. }
             | Self::Rect { start, end, .. }
             | Self::FibRetracement { start, end, .. }
-            | Self::PriceDateRange { start, end, .. } => {
+            | Self::PriceDateRange { start, end, .. }
+            | Self::Arrow { start, end, .. } => {
                 if let (Some(x), Some(y)) = (
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
                 if let (Some(x), Some(y)) =
                     (ctx.timestamp_to_x(end.timestamp), ctx.value_to_y(end.price))
                 {
-                    pts.push((x, y));
+                    pts.push((1, (x, y)));
                 }
             }
             Self::HorizontalRay { anchor } | Self::TextCallout { anchor, .. } => {
@@ -460,17 +811,17 @@ impl ShapeKind {
                     ctx.timestamp_to_x(anchor.timestamp),
                     ctx.value_to_y(anchor.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
             }
             Self::HorizontalLine { price } => {
                 if let Some(y) = ctx.value_to_y(*price) {
-                    pts.push((mid_x, y));
+                    pts.push((0, (mid_x, y)));
                 }
             }
             Self::VerticalLine { timestamp } => {
                 if let Some(x) = ctx.timestamp_to_x(*timestamp) {
-                    pts.push((x, mid_y));
+                    pts.push((0, (x, mid_y)));
                 }
             }
             Self::ParallelChannel {
@@ -483,18 +834,18 @@ impl ShapeKind {
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((0, (x, y)));
                 }
                 if let (Some(x), Some(y)) =
                     (ctx.timestamp_to_x(end.timestamp), ctx.value_to_y(end.price))
                 {
-                    pts.push((x, y));
+                    pts.push((1, (x, y)));
                 }
                 if let (Some(x), Some(y)) = (
                     ctx.timestamp_to_x(start.timestamp),
                     ctx.value_to_y(start.price + *offset_price),
                 ) {
-                    pts.push((x, y));
+                    pts.push((2, (x, y)));
                 }
             }
             Self::FibExtension {
@@ -503,12 +854,39 @@ impl ShapeKind {
                 retracement,
                 ..
             } => {
-                for anchor in [start, end, retracement] {
+                for (idx, anchor) in [start, end, retracement].into_iter().enumerate() {
                     if let (Some(x), Some(y)) = (
                         ctx.timestamp_to_x(anchor.timestamp),
                         ctx.value_to_y(anchor.price),
                     ) {
-                        pts.push((x, y));
+                        pts.push((idx, (x, y)));
+                    }
+                }
+            }
+            Self::RiskReward {
+                entry,
+                stop_loss,
+                take_profit,
+                ..
+            } => {
+                for (idx, ts, price) in [
+                    (0, entry.timestamp, entry.price),
+                    (1, entry.timestamp, stop_loss.price),
+                    (2, take_profit.timestamp, take_profit.price),
+                ] {
+                    if let (Some(x), Some(y)) = (ctx.timestamp_to_x(ts), ctx.value_to_y(price)) {
+                        pts.push((idx, (x, y)));
+                    }
+                }
+            }
+            Self::Polyline { points, .. } => {
+                pts.reserve(points.len().saturating_sub(3));
+                for (idx, anchor) in points.iter().enumerate() {
+                    if let (Some(x), Some(y)) = (
+                        ctx.timestamp_to_x(anchor.timestamp),
+                        ctx.value_to_y(anchor.price),
+                    ) {
+                        pts.push((idx, (x, y)));
                     }
                 }
             }
@@ -591,6 +969,170 @@ impl ShapeEntity {
         self
     }
 
+    /// Returns `true` when this shape supports an explicit `fill_color` via
+    /// [`Self::fill_color`] and [`Self::set_fill_color`].
+    #[must_use]
+    pub fn supports_fill(&self) -> bool {
+        self.kind.supports_fill()
+    }
+
+    /// Returns `true` when this shape applies [`ShapeStyle::fill_alpha`] during
+    /// rendering.
+    #[must_use]
+    pub fn supports_fill_alpha(&self) -> bool {
+        self.kind.supports_fill_alpha()
+    }
+
+    /// Returns `true` when the renderer displays this shape's label text.
+    #[must_use]
+    pub fn supports_label(&self) -> bool {
+        self.kind.supports_label()
+    }
+
+    /// Returns the effective fill color rendered for fill-bearing shape kinds
+    /// (`Rect`, `ParallelChannel`, `TextCallout`, `PriceDateRange`) under
+    /// `style`, matching the renderer's fallback and `fill_alpha` rules.
+    ///
+    /// Returns `None` for variants where [`ShapeKind::supports_fill`] is
+    /// `false`. Alpha overrides and default opacity multipliers are rounded to
+    /// the nearest 8-bit `Color` alpha channel (`0..=255`).
+    #[must_use]
+    pub fn effective_fill_color(&self, style: &ChartStyle) -> Option<Color> {
+        match &self.kind {
+            ShapeKind::Rect { fill_color, .. } => {
+                let fallback = self.style.color.unwrap_or(style.text);
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    RECT_DEFAULT_FILL_ALPHA,
+                    true,
+                ))
+            }
+            ShapeKind::ParallelChannel { fill_color, .. } => {
+                let fallback = self.style.color.unwrap_or(style.text);
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    CHANNEL_DEFAULT_FILL_ALPHA,
+                    true,
+                ))
+            }
+            ShapeKind::TextCallout { fill_color, .. } => {
+                Some(fill_color.unwrap_or(style.panel_background))
+            }
+            ShapeKind::PriceDateRange {
+                start,
+                end,
+                fill_color,
+                ..
+            } => {
+                let fallback = self.style.color.unwrap_or(if end.price >= start.price {
+                    style.up_candle
+                } else {
+                    style.down_candle
+                });
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
+                    false,
+                ))
+            }
+            ShapeKind::TrendLine { .. }
+            | ShapeKind::HorizontalRay { .. }
+            | ShapeKind::HorizontalLine { .. }
+            | ShapeKind::VerticalLine { .. }
+            | ShapeKind::FibRetracement { .. }
+            | ShapeKind::FibExtension { .. }
+            | ShapeKind::RiskReward { .. }
+            | ShapeKind::Arrow { .. }
+            | ShapeKind::Polyline { .. } => None,
+        }
+    }
+
+    /// Returns the explicit fill color for fill-bearing shape kinds (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`), or `None` if unset
+    /// or not applicable.
+    #[must_use]
+    pub fn fill_color(&self) -> Option<Color> {
+        match &self.kind {
+            ShapeKind::Rect { fill_color, .. }
+            | ShapeKind::ParallelChannel { fill_color, .. }
+            | ShapeKind::TextCallout { fill_color, .. }
+            | ShapeKind::PriceDateRange { fill_color, .. } => *fill_color,
+            _ => None,
+        }
+    }
+
+    /// Sets the explicit fill color for fill-bearing shape kinds (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`), returning `true` if
+    /// the variant supports a fill color.
+    pub fn set_fill_color(&mut self, color: Option<Color>) -> bool {
+        match &mut self.kind {
+            ShapeKind::Rect { fill_color, .. }
+            | ShapeKind::ParallelChannel { fill_color, .. }
+            | ShapeKind::TextCallout { fill_color, .. }
+            | ShapeKind::PriceDateRange { fill_color, .. } => {
+                *fill_color = color;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the displayed text for this shape (`TextCallout::text` or
+    /// `style.label` for all other variants).
+    #[must_use]
+    pub fn label_text(&self) -> Option<&str> {
+        match &self.kind {
+            ShapeKind::TextCallout { text, .. } => Some(text.as_str()),
+            _ => self.style.label.as_deref(),
+        }
+    }
+
+    /// Sets the displayed text for this shape (`TextCallout::text` using `""`
+    /// for `None`, or `style.label` for all other variants).
+    pub fn set_label_text(&mut self, text: Option<String>) {
+        match &mut self.kind {
+            ShapeKind::TextCallout { text: dst, .. } => *dst = text.unwrap_or_default(),
+            _ => self.style.label = text,
+        }
+    }
+
+    /// Returns the price level for horizontal shape variants
+    /// (`HorizontalLine` and `HorizontalRay`), or `None` otherwise.
+    #[must_use]
+    pub fn horizontal_price(&self) -> Option<f64> {
+        match &self.kind {
+            ShapeKind::HorizontalLine { price } => Some(*price),
+            ShapeKind::HorizontalRay { anchor } => Some(anchor.price),
+            _ => None,
+        }
+    }
+
+    /// Updates the price level for horizontal shape variants (`HorizontalLine`
+    /// and `HorizontalRay`), returning `false` without mutating if `price` is
+    /// non-finite or the shape is not horizontal.
+    pub fn set_horizontal_price(&mut self, price: f64) -> bool {
+        if !price.is_finite() {
+            return false;
+        }
+        match &mut self.kind {
+            ShapeKind::HorizontalLine { price: dst } => {
+                *dst = price;
+                true
+            }
+            ShapeKind::HorizontalRay { anchor } => {
+                anchor.price = price;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), OverlayError> {
         self.kind.validate()?;
         self.style.validate()?;
@@ -641,16 +1183,42 @@ struct ShapeRecord {
     entity: ShapeEntity,
 }
 
+type ShapeVisibilityFilter = Arc<dyn Fn(ShapeId, &ShapeEntity) -> bool + Send + Sync>;
+
 /// Pane-scoped `AboveSeries` primitive managing interactive drawing tools.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ShapesPrimitive {
     pane: PaneId,
+    visible: bool,
+    visibility_filter: Option<ShapeVisibilityFilter>,
     next_id: u64,
     entries: Vec<ShapeRecord>,
     selected: Option<ShapeId>,
     show_axis_labels: bool,
     show_axis_highlights: bool,
     axis_highlight_alpha: u8,
+    handle_radius: f32,
+    handle_fill_color: Option<Color>,
+    handle_border_color: Option<Color>,
+}
+
+impl fmt::Debug for ShapesPrimitive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShapesPrimitive")
+            .field("pane", &self.pane)
+            .field("visible", &self.visible)
+            .field("has_visibility_filter", &self.visibility_filter.is_some())
+            .field("next_id", &self.next_id)
+            .field("entries", &self.entries)
+            .field("selected", &self.selected)
+            .field("show_axis_labels", &self.show_axis_labels)
+            .field("show_axis_highlights", &self.show_axis_highlights)
+            .field("axis_highlight_alpha", &self.axis_highlight_alpha)
+            .field("handle_radius", &self.handle_radius)
+            .field("handle_fill_color", &self.handle_fill_color)
+            .field("handle_border_color", &self.handle_border_color)
+            .finish()
+    }
 }
 
 impl ShapesPrimitive {
@@ -663,13 +1231,112 @@ impl ShapesPrimitive {
         validate_pane(&pane)?;
         Ok(Self {
             pane,
+            visible: true,
+            visibility_filter: None,
             next_id: 0,
             entries: Vec::new(),
             selected: None,
             show_axis_labels: false,
             show_axis_highlights: true,
             axis_highlight_alpha: DEFAULT_AXIS_HIGHLIGHT_ALPHA,
+            handle_radius: HANDLE_RADIUS,
+            handle_fill_color: None,
+            handle_border_color: None,
         })
+    }
+
+    /// Returns whether this shapes overlay is visible across plot, axis tags,
+    /// highlights, hit-testing, and autoscale.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides all shapes, handles, tags, highlights, hits, and
+    /// autoscale contributions owned by this primitive.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// Installs or clears a read-only visibility predicate evaluated during
+    /// painting, axis-tag collection, hit-testing, and autoscale without
+    /// mutating each shape's [`ShapeEntity::visible`] flag.
+    #[allow(clippy::type_complexity)]
+    pub fn set_visibility_filter(
+        &mut self,
+        filter: Option<Arc<dyn Fn(ShapeId, &ShapeEntity) -> bool + Send + Sync>>,
+    ) {
+        self.visibility_filter = filter;
+    }
+
+    /// Returns `true` when a read-only visibility filter is currently installed.
+    #[must_use]
+    pub fn has_visibility_filter(&self) -> bool {
+        self.visibility_filter.is_some()
+    }
+
+    /// Returns whether `id` exists and is effectively visible after combining
+    /// [`Self::is_visible`], [`ShapeEntity::visible`], and any installed
+    /// visibility filter.
+    #[must_use]
+    pub fn is_shape_effectively_visible(&self, id: ShapeId) -> bool {
+        self.entries
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|record| self.record_visible(record))
+    }
+
+    fn record_visible(&self, record: &ShapeRecord) -> bool {
+        if !self.visible || !record.entity.visible {
+            return false;
+        }
+        match self.visibility_filter {
+            Some(ref filter) => filter(record.id, &record.entity),
+            None => true,
+        }
+    }
+
+    /// Atomically validates and sets the visual radius (in logical pixels,
+    /// `1.0..=24.0`) of selection anchor handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError::InvalidRange`] if `radius` is non-finite or
+    /// outside `1.0..=24.0`, leaving the previous radius unchanged.
+    pub fn try_set_handle_radius(&mut self, radius: f32) -> Result<(), OverlayError> {
+        validate_range(
+            "handle_radius",
+            radius,
+            MIN_HANDLE_RADIUS,
+            MAX_HANDLE_RADIUS,
+        )?;
+        self.handle_radius = radius;
+        Ok(())
+    }
+
+    /// Returns the selection handle radius in logical pixels.
+    #[must_use]
+    pub fn handle_radius(&self) -> f32 {
+        self.handle_radius
+    }
+
+    /// Overrides the inner fill and outer border colors of selection handles
+    /// (`None` uses the theme background and shape stroke color, respectively).
+    pub fn set_handle_colors(&mut self, fill: Option<Color>, border: Option<Color>) {
+        self.handle_fill_color = fill;
+        self.handle_border_color = border;
+    }
+
+    /// Returns the configured selection handle inner fill color override, if any.
+    #[must_use]
+    pub fn handle_fill_color(&self) -> Option<Color> {
+        self.handle_fill_color
+    }
+
+    /// Returns the configured selection handle outer border color override, if any.
+    #[must_use]
+    pub fn handle_border_color(&self) -> Option<Color> {
+        self.handle_border_color
     }
 
     /// Returns whether right value-axis and bottom time-axis anchor pills are
@@ -759,6 +1426,36 @@ impl ShapesPrimitive {
         Ok(())
     }
 
+    /// Atomically mutates an existing shape in place via a clone-validate-commit
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError::ShapeNotFound`] if `id` is unknown (without
+    /// calling `f`), or a validation error if the mutated entity is invalid
+    /// (leaving the original shape completely untouched).
+    pub fn try_mutate(
+        &mut self,
+        id: ShapeId,
+        f: impl FnOnce(&mut ShapeEntity),
+    ) -> Result<(), OverlayError> {
+        let Some(idx) = self.entries.iter().position(|r| r.id == id) else {
+            return Err(OverlayError::ShapeNotFound { shape_id: id });
+        };
+        let mut candidate = self.entries[idx].entity.clone();
+        f(&mut candidate);
+        candidate.validate()?;
+        self.entries[idx].entity = candidate;
+        Ok(())
+    }
+
+    /// Clones an existing shape under a fresh [`ShapeId`], leaving the original
+    /// shape and current selection untouched.
+    pub fn duplicate(&mut self, id: ShapeId) -> Option<ShapeId> {
+        let entity = self.get(id)?.clone();
+        self.try_add(entity).ok()
+    }
+
     pub(super) fn try_update_draft_geometry(
         &mut self,
         id: ShapeId,
@@ -786,9 +1483,25 @@ impl ShapesPrimitive {
             }
             | ShapeKind::PriceDateRange {
                 start: s, end: e, ..
+            }
+            | ShapeKind::Arrow {
+                start: s, end: e, ..
             } => {
                 *s = start;
                 *e = end;
+            }
+            ShapeKind::RiskReward {
+                entry,
+                stop_loss,
+                take_profit,
+                ..
+            } => {
+                *entry = start;
+                *take_profit = end;
+                *stop_loss = controller::default_risk_reward_stop_loss(start, end);
+            }
+            ShapeKind::Polyline { points, .. } => {
+                *points = vec![start, end];
             }
             ShapeKind::ParallelChannel {
                 start: s,
@@ -821,6 +1534,37 @@ impl ShapesPrimitive {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn try_update_polyline_draft(
+        &mut self,
+        id: ShapeId,
+        points: Vec<ShapeAnchor>,
+    ) -> Result<(), OverlayError> {
+        validate_count("polyline.points", points.len(), 2, MAX_POLYLINE_POINTS)?;
+        for pt in &points {
+            pt.validate("polyline.point.price")?;
+        }
+        let Some(record) = self.entries.iter_mut().find(|r| r.id == id) else {
+            return Err(OverlayError::ShapeNotFound { shape_id: id });
+        };
+        if let ShapeKind::Polyline { points: dst, .. } = &mut record.entity.kind {
+            *dst = points;
+        }
+        Ok(())
+    }
+
+    /// Re-inserts `entity` under its exact previous `id` so undo/redo preserves
+    /// stable [`ShapeId`] references, advancing `next_id` past `id` if needed.
+    pub(super) fn restore_with_id(&mut self, id: ShapeId, entity: ShapeEntity) {
+        if let Some(record) = self.entries.iter_mut().find(|r| r.id == id) {
+            record.entity = entity;
+        } else {
+            self.entries.push(ShapeRecord { id, entity });
+        }
+        if self.next_id <= id.0 {
+            self.next_id = id.0.saturating_add(1);
+        }
     }
 
     /// Removes the shape with `id`, clearing selection if it was selected.
@@ -889,7 +1633,7 @@ impl ShapesPrimitive {
         let y1 = y0 + f32::from(plot.size.height) as f64;
         let mut prices: [f64; 3] = [0.0; 3];
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             let is_selected = self.selected == Some(record.id);
@@ -906,11 +1650,32 @@ impl ShapesPrimitive {
                 | ShapeKind::Rect { start, end, .. }
                 | ShapeKind::FibRetracement { start, end, .. }
                 | ShapeKind::PriceDateRange { start, end, .. }
+                | ShapeKind::Arrow { start, end, .. }
                     if is_selected =>
                 {
                     prices[0] = start.price;
                     prices[1] = end.price;
                     2
+                }
+                ShapeKind::RiskReward {
+                    entry,
+                    stop_loss,
+                    take_profit,
+                    ..
+                } if is_selected => {
+                    prices[0] = entry.price;
+                    prices[1] = stop_loss.price;
+                    prices[2] = take_profit.price;
+                    3
+                }
+                ShapeKind::Polyline { .. } if is_selected => {
+                    if let Some((min_price, max_price)) = record.entity.kind.price_bounds() {
+                        prices[0] = min_price;
+                        prices[1] = max_price;
+                        2
+                    } else {
+                        0
+                    }
                 }
                 ShapeKind::ParallelChannel {
                     start,
@@ -973,17 +1738,29 @@ impl ShapesPrimitive {
         }
         let sel_id = self.selected?;
         let record = self.entries.iter().find(|r| r.id == sel_id)?;
-        if !record.entity.visible {
+        if !self.record_visible(record) {
             return None;
         }
         let (lo_price, hi_price) = match &record.entity.kind {
             ShapeKind::TrendLine { start, end, .. }
             | ShapeKind::Rect { start, end, .. }
             | ShapeKind::FibRetracement { start, end, .. }
-            | ShapeKind::PriceDateRange { start, end, .. } => {
+            | ShapeKind::PriceDateRange { start, end, .. }
+            | ShapeKind::Arrow { start, end, .. } => {
                 (start.price.min(end.price), start.price.max(end.price))
             }
-            ShapeKind::ParallelChannel { .. } => record.entity.kind.price_bounds()?,
+            ShapeKind::ParallelChannel { .. } | ShapeKind::Polyline { .. } => {
+                record.entity.kind.price_bounds()?
+            }
+            ShapeKind::RiskReward {
+                entry,
+                stop_loss,
+                take_profit,
+                ..
+            } => (
+                entry.price.min(stop_loss.price).min(take_profit.price),
+                entry.price.max(stop_loss.price).max(take_profit.price),
+            ),
             ShapeKind::FibExtension {
                 start,
                 end,
@@ -1032,7 +1809,7 @@ impl ShapesPrimitive {
         }
         let sel_id = self.selected?;
         let record = self.entries.iter().find(|r| r.id == sel_id)?;
-        if !record.entity.visible {
+        if !self.record_visible(record) {
             return None;
         }
         let (ts_a, ts_b) = match &record.entity.kind {
@@ -1040,7 +1817,11 @@ impl ShapesPrimitive {
             | ShapeKind::Rect { start, end, .. }
             | ShapeKind::ParallelChannel { start, end, .. }
             | ShapeKind::FibRetracement { start, end, .. }
-            | ShapeKind::PriceDateRange { start, end, .. } => (start.timestamp, end.timestamp),
+            | ShapeKind::PriceDateRange { start, end, .. }
+            | ShapeKind::Arrow { start, end, .. } => (start.timestamp, end.timestamp),
+            ShapeKind::RiskReward { .. } | ShapeKind::Polyline { .. } => {
+                record.entity.kind.time_bounds()?
+            }
             ShapeKind::FibExtension {
                 start,
                 end,
@@ -1103,7 +1884,7 @@ impl ShapesPrimitive {
         }
         let time_right = time_x + time_w;
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             let accent = shape_accent_color(&record.entity, ctx);
@@ -1132,6 +1913,7 @@ impl ShapesPrimitive {
                 | ShapeKind::ParallelChannel { start, end, .. }
                 | ShapeKind::FibRetracement { start, end, .. }
                 | ShapeKind::PriceDateRange { start, end, .. }
+                | ShapeKind::Arrow { start, end, .. }
                     if is_selected =>
                 {
                     push_time_axis_pair(
@@ -1143,6 +1925,19 @@ impl ShapesPrimitive {
                         ctx,
                         out,
                     );
+                }
+                ShapeKind::RiskReward { .. } | ShapeKind::Polyline { .. } if is_selected => {
+                    if let Some((min_ts, max_ts)) = record.entity.kind.time_bounds() {
+                        push_time_axis_pair(
+                            record.id,
+                            min_ts,
+                            max_ts,
+                            (time_x, time_right),
+                            accent,
+                            ctx,
+                            out,
+                        );
+                    }
                 }
                 ShapeKind::FibExtension {
                     start,
@@ -1188,10 +1983,13 @@ impl Primitive for ShapesPrimitive {
         _model: &ChartModel,
         _visible_range: Range<usize>,
     ) -> Option<(f64, f64)> {
+        if !self.visible {
+            return None;
+        }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for record in &self.entries {
-            if !record.entity.visible || !record.entity.include_in_autoscale {
+            if !self.record_visible(record) || !record.entity.include_in_autoscale {
                 continue;
             }
             if let Some((a, b)) = record.entity.kind.price_bounds()
@@ -1216,17 +2014,25 @@ impl Primitive for ShapesPrimitive {
         style: &ChartStyle,
         inverted: bool,
     ) -> (f64, f64) {
+        if !self.visible {
+            return (0.0, 0.0);
+        }
         let mut top_px = 0.0_f64;
         let mut bottom_px = 0.0_f64;
         for record in &self.entries {
-            if !record.entity.visible || !record.entity.include_in_autoscale {
+            if !self.record_visible(record) || !record.entity.include_in_autoscale {
                 continue;
             }
             top_px = top_px.max(6.0);
             bottom_px = bottom_px.max(6.0);
             match &record.entity.kind {
                 ShapeKind::TextCallout { .. } => {
-                    let half = f64::from(style.label_font_size * 1.25) * 0.5 + 4.0;
+                    let fs = record
+                        .entity
+                        .style
+                        .label_font_size
+                        .unwrap_or(style.label_font_size);
+                    let half = f64::from(fs * 1.25) * 0.5 + 4.0;
                     top_px = top_px.max(half);
                     bottom_px = bottom_px.max(half);
                 }
@@ -1242,7 +2048,11 @@ impl Primitive for ShapesPrimitive {
                     let line_count = usize::from(*show_price_delta || *show_percent)
                         + usize::from(*show_bars || *show_duration);
                     if line_count > 0 {
-                        let card_fs = (style.label_font_size - 1.0).max(9.0);
+                        let card_fs = record
+                            .entity
+                            .style
+                            .label_font_size
+                            .unwrap_or_else(|| (style.label_font_size - 1.0).max(9.0));
                         let card_h = f64::from(card_fs * 1.25) * line_count as f64 + 8.0;
                         let overhang = (card_h + 10.0).ceil();
                         let place_below = if inverted {
@@ -1264,9 +2074,12 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         // Pass 1: paint all visible shape bodies in insertion order.
         for record in &self.entries {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             paint_shape(&record.entity, ctx, window, cx);
@@ -1274,7 +2087,7 @@ impl Primitive for ShapesPrimitive {
         // Pass 2: paint selected shape handles topmost so hit_test priority matches visibility.
         if let Some(sel_id) = self.selected
             && let Some(record) = self.entries.iter().find(|r| r.id == sel_id)
-            && record.entity.visible
+            && self.record_visible(record)
         {
             let stroke_color = record
                 .entity
@@ -1282,13 +2095,33 @@ impl Primitive for ShapesPrimitive {
                 .color
                 .map(|c| ctx.resolve_color(c))
                 .unwrap_or(ctx.palette().text);
-            let handles = record.entity.kind.handle_points(ctx);
-            paint_handles(window, &handles, stroke_color, ctx.palette().background);
+            let border = self
+                .handle_border_color
+                .map(|c| ctx.resolve_color(c))
+                .unwrap_or(stroke_color);
+            let fill_inner = self
+                .handle_fill_color
+                .map(|c| ctx.resolve_color(c))
+                .unwrap_or(ctx.palette().background);
+            let handles: Vec<(f64, f64)> = record
+                .entity
+                .kind
+                .handle_points(ctx)
+                .into_iter()
+                .map(|(_, coords)| coords)
+                .collect();
+            paint_handles(
+                window,
+                &handles,
+                f64::from(self.handle_radius),
+                border,
+                fill_inner,
+            );
         }
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if !self.show_axis_labels {
+        if !self.visible || !self.show_axis_labels {
             return;
         }
         let mut entries = Vec::new();
@@ -1299,7 +2132,7 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.show_axis_highlights && !self.show_axis_labels {
+        if !self.visible || (!self.show_axis_highlights && !self.show_axis_labels) {
             return;
         }
         if let Some((band_bounds, tint)) = self.selected_value_highlight_band(ctx) {
@@ -1323,7 +2156,7 @@ impl Primitive for ShapesPrimitive {
     }
 
     fn paint_time_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.show_axis_highlights && !self.show_axis_labels {
+        if !self.visible || (!self.show_axis_highlights && !self.show_axis_labels) {
             return;
         }
         if let Some((band_bounds, tint)) = self.selected_time_highlight_band(ctx) {
@@ -1347,6 +2180,9 @@ impl Primitive for ShapesPrimitive {
         pass: PrimitiveHitPass,
         ctx: &PrimitivePaintContext<'_>,
     ) -> Option<PrimitiveHit> {
+        if !self.visible {
+            return None;
+        }
         let pt = (f32::from(point.x) as f64, f32::from(point.y) as f64);
         if pass == PrimitiveHitPass::TimeAxis {
             if !self.show_axis_labels {
@@ -1396,17 +2232,11 @@ impl Primitive for ShapesPrimitive {
         // Priority 1: handles of the currently selected shape.
         if let Some(sel_id) = self.selected
             && let Some(record) = self.entries.iter().find(|r| r.id == sel_id)
-            && record.entity.visible
+            && self.record_visible(record)
         {
-            for (idx, (hx, hy)) in record
-                .entity
-                .kind
-                .handle_points(ctx)
-                .into_iter()
-                .enumerate()
-                .rev()
-            {
-                if (pt.0 - hx).hypot(pt.1 - hy) <= HANDLE_HIT_RADIUS {
+            let hit_radius = f64::from(self.handle_radius).max(HANDLE_HIT_RADIUS);
+            for (idx, (hx, hy)) in record.entity.kind.handle_points(ctx).into_iter().rev() {
+                if (pt.0 - hx).hypot(pt.1 - hy) <= hit_radius {
                     return Some(PrimitiveHit::new(
                         Cow::Owned(format!(
                             "{SHAPE_HIT_PREFIX}{}:handle:{idx}",
@@ -1420,7 +2250,7 @@ impl Primitive for ShapesPrimitive {
 
         // Priority 2: shape bodies in reverse draw order.
         for record in self.entries.iter().rev() {
-            if !record.entity.visible {
+            if !self.record_visible(record) {
                 continue;
             }
             if hit_test_shape_body(&record.entity, pt, ctx) {

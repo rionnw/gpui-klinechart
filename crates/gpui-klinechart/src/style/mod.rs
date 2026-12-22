@@ -15,6 +15,7 @@ mod series;
 pub use chart::{ChartStyle, ChartStyleOverrides, TimeFormatter, ValueFormatter};
 pub use color::Color;
 pub use error::StyleError;
+pub use format::TimeZoneOffsetResolver;
 pub(crate) use format::{
     format_pane_label, format_time_label, format_time_tick_label, value_tick_metrics,
 };
@@ -31,6 +32,14 @@ pub(super) fn check_positive(field: &'static str, value: f32) -> Result<(), Styl
         Ok(())
     } else {
         Err(StyleError::InvalidPositiveValue { field, value })
+    }
+}
+
+pub(super) fn check_non_negative(field: &'static str, value: f32) -> Result<(), StyleError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(StyleError::InvalidNonNegativeValue { field, value })
     }
 }
 

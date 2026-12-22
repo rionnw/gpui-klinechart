@@ -4,16 +4,18 @@
 
 use gpui_klinechart_core::{ChartModel, TimeProjection, ValueProjection};
 
+use crate::error::ChartError;
 use crate::layout::{PaneRect, pane_effective_height, pane_index_at_y, pane_rects_into};
-use crate::options::CrosshairMode;
+use crate::options::{CrosshairMode, PinnedCrosshair};
 use crate::pane::{PaneAxis, PaneId};
 use crate::style::MainSeriesStyle;
 
 use super::ChartRuntime;
 
-/// Computes the `shift_magnet` target state for `mouse_up_out`, or `None` when
-/// no drag is active on this chart so sibling charts never clobber `Shift`.
-pub(crate) fn mouse_up_out_shift_magnet(active_drag: bool) -> Option<bool> {
+/// Computes the `temporary_magnet` target state for `mouse_up_out`, or `None`
+/// when no drag is active on this chart so sibling charts never clobber the
+/// platform secondary-key magnet state (`Cmd` on macOS, `Ctrl` on Windows/Linux).
+pub(crate) fn mouse_up_out_temporary_magnet(active_drag: bool) -> Option<bool> {
     active_drag.then_some(false)
 }
 
@@ -132,7 +134,9 @@ pub(crate) fn resolve_crosshair(
 
         if is_primary && main_series_visible {
             match main_series_style {
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+                MainSeriesStyle::Candlestick
+                | MainSeriesStyle::HollowCandlestick
+                | MainSeriesStyle::OhlcBar => {
                     if !model.is_scalar_main()
                         && let Some(bar) = model.view_bar(view_idx)
                     {
@@ -258,6 +262,77 @@ pub(crate) fn resolve_external_crosshair(
     })
 }
 
+/// Resolves a programmatically pinned crosshair onto pane/time coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_pinned_crosshair(
+    pinned: &PinnedCrosshair,
+    mode: CrosshairMode,
+    plot_x: f64,
+    plot_w: f64,
+    model: &ChartModel,
+    time_projection: Option<&TimeProjection>,
+    panes: &[PaneAxis],
+    rects: &[PaneRect],
+    main_series_style: MainSeriesStyle,
+    main_series_visible: bool,
+    label_font_size: f32,
+    mut projection_at: impl FnMut(usize) -> Option<(ValueProjection, bool)>,
+) -> Option<ResolvedCrosshair> {
+    if mode == CrosshairMode::Hidden || panes.is_empty() {
+        return None;
+    }
+    let pane_index = panes.iter().position(|axis| axis.id == pinned.pane)?;
+    let pane_rect = *rects.get(pane_index)?;
+    let axis = panes.get(pane_index)?;
+    let (proj, non_negative) = projection_at(pane_index).or_else(|| {
+        let non_neg = axis.is_non_negative(model, main_series_style, main_series_visible);
+        let (proj_h, _) = pane_effective_height(
+            pane_rect.height,
+            non_neg,
+            axis.scale.is_inverted(),
+            axis.scale.mode(),
+            axis.scale.min(),
+            label_font_size,
+        );
+        axis.scale
+            .projection(pane_rect.top, proj_h)
+            .map(|p| (p, non_neg))
+    })?;
+    let y_opt = proj.value_to_y(pinned.value);
+    let show_horizontal =
+        y_opt.is_some_and(|y| y.is_finite() && y >= pane_rect.top && y <= pane_rect.bottom());
+    let y = y_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+
+    let (in_plot_x, x, nearest_index, timestamp) = match pinned.timestamp {
+        Some(ts) => {
+            match resolve_external_crosshair(ts, mode, plot_x, plot_w, model, time_projection) {
+                Some(ext) => (true, ext.x, ext.nearest_index, ext.timestamp),
+                None => (false, 0.0, None, None),
+            }
+        }
+        None => (false, 0.0, None, None),
+    };
+    if !show_horizontal && !in_plot_x {
+        return None;
+    }
+    let value = show_horizontal.then_some(if non_negative {
+        pinned.value.max(0.0)
+    } else {
+        pinned.value
+    });
+    Some(ResolvedCrosshair {
+        pane_index,
+        in_plot_x,
+        show_horizontal,
+        x,
+        y,
+        nearest_index,
+        timestamp,
+        value,
+        snapped: false,
+    })
+}
+
 impl ChartRuntime {
     pub(crate) fn crosshair_mode(&self) -> CrosshairMode {
         self.options.crosshair_mode
@@ -266,11 +341,11 @@ impl ChartRuntime {
     pub(crate) fn effective_crosshair_mode(&self) -> CrosshairMode {
         self.options
             .crosshair_mode
-            .resolve_with_shift(self.shift_magnet_active)
+            .resolve_with_temporary_magnet(self.temporary_magnet_active)
     }
 
-    pub(crate) fn shift_magnet_active(&self) -> bool {
-        self.shift_magnet_active
+    pub(crate) fn temporary_magnet_active(&self) -> bool {
+        self.temporary_magnet_active
     }
 
     pub(crate) fn set_crosshair_mode(&mut self, mode: CrosshairMode) -> bool {
@@ -281,11 +356,11 @@ impl ChartRuntime {
         true
     }
 
-    pub(crate) fn set_shift_magnet(&mut self, held: bool) -> bool {
-        if self.shift_magnet_active == held {
+    pub(crate) fn set_temporary_magnet(&mut self, held: bool) -> bool {
+        if self.temporary_magnet_active == held {
             return false;
         }
-        self.shift_magnet_active = held;
+        self.temporary_magnet_active = held;
         true
     }
 
@@ -301,10 +376,36 @@ impl ChartRuntime {
         true
     }
 
-    pub(crate) fn resolve_crosshair_at(
+    pub(crate) fn pinned_crosshair(&self) -> Option<PinnedCrosshair> {
+        self.pinned_crosshair.clone()
+    }
+
+    pub(crate) fn try_set_pinned_crosshair(
+        &mut self,
+        pinned: Option<PinnedCrosshair>,
+    ) -> Result<bool, ChartError> {
+        if let Some(ref p) = pinned {
+            Self::validate_pane(&p.pane)?;
+            if !p.value.is_finite() {
+                return Err(ChartError::InvalidOption {
+                    field: "pinned_crosshair.value",
+                    value: p.value,
+                });
+            }
+        }
+        if self.pinned_crosshair == pinned {
+            return Ok(false);
+        }
+        self.pinned_crosshair = pinned;
+        Ok(true)
+    }
+
+    pub(crate) fn resolve_crosshair_with_rects(
         &self,
         cursor_local: (f64, f64),
         mode: CrosshairMode,
+        rects: &[PaneRect],
+        time_projection: Option<&TimeProjection>,
     ) -> Option<ResolvedCrosshair> {
         if mode == CrosshairMode::Hidden || self.panes.is_empty() {
             return None;
@@ -317,9 +418,6 @@ impl ChartRuntime {
         let plot_y = y0 + local_plot_y;
         let stack_bottom = plot_y + stack_height;
         let local_cursor = (cursor_local.0 - local_plot_x, cursor_local.1 - local_plot_y);
-        let mut rects = self.hit_rects_scratch.borrow_mut();
-        pane_rects_into(plot_y, stack_height, &self.panes, &mut rects);
-        let time_projection = self.model.time_projection(plot_x, plot_w);
         let external_series = &self.external_series;
 
         resolve_crosshair(
@@ -330,9 +428,9 @@ impl ChartRuntime {
             plot_w,
             stack_bottom,
             &self.model,
-            time_projection.as_ref(),
+            time_projection,
             &self.panes,
-            &rects,
+            rects,
             Some(self.main_pane_slot),
             self.main_series_style,
             self.main_series_visible,
@@ -340,7 +438,10 @@ impl ChartRuntime {
             |_| None,
             |pane_slot, source_index, visit| {
                 for entry in external_series {
-                    if !entry.visible || entry.pane_slot != pane_slot {
+                    if !entry.visible
+                        || entry.pane_slot != pane_slot
+                        || !entry.value_scale.is_right()
+                    {
                         continue;
                     }
                     if let Some(series_index) = entry.index_map.get(source_index).copied().flatten()
@@ -351,6 +452,24 @@ impl ChartRuntime {
                 }
             },
         )
+    }
+
+    pub(crate) fn resolve_crosshair_at(
+        &self,
+        cursor_local: (f64, f64),
+        mode: CrosshairMode,
+    ) -> Option<ResolvedCrosshair> {
+        if mode == CrosshairMode::Hidden || self.panes.is_empty() {
+            return None;
+        }
+        let bounds = self.bounds?;
+        let (local_plot_x, local_plot_y, plot_w, stack_height) = self.plot_area()?;
+        let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
+        let plot_y = f32::from(bounds.origin.y) as f64 + local_plot_y;
+        let mut rects = self.hit_rects_scratch.borrow_mut();
+        pane_rects_into(plot_y, stack_height, &self.panes, &mut rects);
+        let time_projection = self.model.time_projection(plot_x, plot_w);
+        self.resolve_crosshair_with_rects(cursor_local, mode, &rects, time_projection.as_ref())
     }
 
     /// Returns `(pane, timestamp, value)` for the LOCAL crosshair under the
@@ -379,7 +498,7 @@ mod tests {
     use gpui_klinechart_core::{Bar, ValueConstraint, ValueSeries};
 
     use super::{
-        MAGNET_WEAK_THRESHOLD_PX, mouse_up_out_shift_magnet, resolve_crosshair,
+        MAGNET_WEAK_THRESHOLD_PX, mouse_up_out_temporary_magnet, resolve_crosshair,
         resolve_external_crosshair,
     };
     use crate::callbacks::{ChartHitRegion, PointerEventKind};
@@ -396,42 +515,42 @@ mod tests {
     }
 
     #[test]
-    fn crosshair_mode_shift_resolution_matches_lwc_semantics() {
+    fn crosshair_mode_temporary_magnet_resolution_matches_lwc_semantics() {
         assert!(!CrosshairMode::Normal.is_magnet());
         assert!(CrosshairMode::Magnet.is_magnet());
         assert!(CrosshairMode::MagnetWeak.is_magnet());
         assert!(!CrosshairMode::Hidden.is_magnet());
 
         assert_eq!(
-            CrosshairMode::Normal.resolve_with_shift(false),
+            CrosshairMode::Normal.resolve_with_temporary_magnet(false),
             CrosshairMode::Normal
         );
         assert_eq!(
-            CrosshairMode::Normal.resolve_with_shift(true),
+            CrosshairMode::Normal.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Magnet.resolve_with_shift(false),
+            CrosshairMode::Magnet.resolve_with_temporary_magnet(false),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Magnet.resolve_with_shift(true),
+            CrosshairMode::Magnet.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::MagnetWeak.resolve_with_shift(false),
+            CrosshairMode::MagnetWeak.resolve_with_temporary_magnet(false),
             CrosshairMode::MagnetWeak
         );
         assert_eq!(
-            CrosshairMode::MagnetWeak.resolve_with_shift(true),
+            CrosshairMode::MagnetWeak.resolve_with_temporary_magnet(true),
             CrosshairMode::Magnet
         );
         assert_eq!(
-            CrosshairMode::Hidden.resolve_with_shift(false),
+            CrosshairMode::Hidden.resolve_with_temporary_magnet(false),
             CrosshairMode::Hidden
         );
         assert_eq!(
-            CrosshairMode::Hidden.resolve_with_shift(true),
+            CrosshairMode::Hidden.resolve_with_temporary_magnet(true),
             CrosshairMode::Hidden
         );
     }
@@ -775,8 +894,81 @@ mod tests {
     }
 
     #[test]
-    fn mouse_up_out_shift_magnet_preserves_idle_and_clears_on_drag_release() {
-        assert_eq!(mouse_up_out_shift_magnet(false), None);
-        assert_eq!(mouse_up_out_shift_magnet(true), Some(false));
+    fn mouse_up_out_temporary_magnet_preserves_idle_and_clears_on_drag_release() {
+        assert_eq!(mouse_up_out_temporary_magnet(false), None);
+        assert_eq!(mouse_up_out_temporary_magnet(true), Some(false));
+    }
+
+    #[test]
+    fn magnet_ignores_left_and_overlay_series_on_right_scale() {
+        use crate::pane::ValueScaleId;
+        use crate::style::LineStyleOverrides;
+
+        let mut runtime = ChartRuntime::new();
+        runtime.set_bounds(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(600.0)),
+        ));
+        let bars: Vec<Bar> = (0..10)
+            .map(|i| ohlc_bar(i * 60, 100.0, 110.0, 90.0, 100.0))
+            .collect();
+        runtime.try_set_bars(&bars, 0.1).unwrap();
+        runtime.fit_content();
+
+        // Add visible Left and Overlay series whose raw values sit right inside the Right range.
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> =
+            bars.iter().map(|b| (b.timestamp, Some(104.0))).collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+        runtime
+            .try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 0,
+                    overrides: LineStyleOverrides::default(),
+                },
+            )
+            .unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> =
+            bars.iter().map(|b| (b.timestamp, Some(105.0))).collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+        runtime
+            .try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::overlay("ovr"),
+                ovr_series,
+                SeriesAppearance::ThemeLine {
+                    palette_slot: 1,
+                    overrides: LineStyleOverrides::default(),
+                },
+            )
+            .unwrap();
+
+        let (plot_x, plot_y, plot_w, stack_h) = runtime.plot_area().unwrap();
+        let rects = pane_rects(plot_y, stack_h, &runtime.panes);
+        let main_proj = runtime.panes[0]
+            .scale
+            .projection(rects[0].top, rects[0].height)
+            .unwrap();
+        let bar_x = runtime
+            .model
+            .time_projection(plot_x, plot_w)
+            .unwrap()
+            .bar_center_x(5)
+            .unwrap();
+        let probe_y = main_proj.value_to_y(104.5).unwrap();
+        let snapped = runtime
+            .resolve_crosshair_at((bar_x, probe_y), CrosshairMode::Magnet)
+            .unwrap();
+        assert!(snapped.snapped);
+        assert!(
+            matches!(snapped.value, Some(v) if v == 100.0 || v == 110.0),
+            "magnet must snap only to Right-scale targets, got {:?}",
+            snapped.value
+        );
     }
 }

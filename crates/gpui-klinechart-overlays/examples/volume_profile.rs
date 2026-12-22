@@ -17,9 +17,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueScaleMode};
-use gpui_klinechart::{ChartStyle, KLineChart, PaneId};
+use gpui_klinechart::{ChartStyle, KLineChart, LinePattern, PaneId};
 use gpui_klinechart_overlays::{
     LegendPrimitive, VolumeProfilePlacement, VolumeProfilePrimitive, VolumeProfileScope,
 };
@@ -63,6 +64,7 @@ struct VolumeProfileView {
     fine_rows: bool,
     wide_va: bool,
     show_poc: bool,
+    alt_line_styles: bool,
     log_scale: bool,
     inverted: bool,
     playing: bool,
@@ -126,6 +128,7 @@ impl VolumeProfileView {
             fine_rows: false,
             wide_va: false,
             show_poc: true,
+            alt_line_styles: false,
             log_scale: false,
             inverted: false,
             playing: true,
@@ -251,6 +254,7 @@ impl Render for VolumeProfileView {
         let btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(4.0))
@@ -371,6 +375,44 @@ impl Render for VolumeProfileView {
                                     this.invalidate(cx);
                                 }),
                             ))
+                            .child(
+                                btn(
+                                    "line-styles",
+                                    if self.alt_line_styles {
+                                        "Lines: Dashed POC / Solid VA"
+                                    } else {
+                                        "Lines: Solid POC / Dashed VA"
+                                    },
+                                    self.alt_line_styles,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.alt_line_styles = !this.alt_line_styles;
+                                        let alt = this.alt_line_styles;
+                                        this.toggle_style_field(|s| {
+                                            if alt {
+                                                s.poc_line_width = 2.5;
+                                                s.poc_line_pattern = LinePattern::Dashed {
+                                                    dash: 6.0,
+                                                    gap: 3.0,
+                                                };
+                                                s.value_area_line_width = 2.0;
+                                                s.value_area_line_pattern = LinePattern::Solid;
+                                            } else {
+                                                s.poc_line_width = 1.5;
+                                                s.poc_line_pattern = LinePattern::Solid;
+                                                s.value_area_line_width = 1.0;
+                                                s.value_area_line_pattern = LinePattern::Dashed {
+                                                    dash: 4.0,
+                                                    gap: 4.0,
+                                                };
+                                            }
+                                        });
+                                        this.invalidate(cx);
+                                    }),
+                                ),
+                            )
                             .child(btn("log", "Log Scale", self.log_scale).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -426,7 +468,15 @@ impl Render for VolumeProfileView {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h_0().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

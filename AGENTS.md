@@ -13,14 +13,15 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `LineStyle`, `LineStyleOverrides`, `SeriesAppearance`, and `Primitive`.
 - `gpui-klinechart-indicators`: pure `Send` incremental `Indicator`
   implementations (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`,
-  `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`), `IndicatorManager`,
-  and optional `chart`-gated `IndicatorOverlayController`.
+  `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`, `StochRsi`,
+  `Adx`, `ParabolicSar`, `KeltnerChannel`, `WilliamsR`), `DerivedIndicator`,
+  `IndicatorManager`, and optional `chart`-gated `IndicatorOverlayController`.
 - `gpui-klinechart-overlays`: official `Primitive` overlays built exclusively
   on `gpui-klinechart`'s public extension surface (`BackgroundBandsPrimitive`,
   `WatermarkPrimitive`, `LegendPrimitive`, `PriceLinePrimitive`,
   `MarksPrimitive`, `ExtremesPrimitive`, `BandFillPrimitive`,
-  `VolumeProfilePrimitive`, plus `ShapesPrimitive` / `DrawingTool` /
-  `ShapesInteractionHelper` and `TradingPrimitive`).
+  `VolumeProfilePrimitive`, `CrosshairActionPrimitive`, plus `ShapesPrimitive` /
+  `DrawingTool` / `ShapesInteractionHelper` and `TradingPrimitive`).
 - `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
   walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
   error semantics), `ValueSeries`, `align_timestamps_to_base`,
@@ -49,14 +50,15 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   watchlist thumbnail grid rendered with `ChartFrame` + `paint_chart_frame`
   (Candlestick, Hollow Candles, Area, Baseline).
 - `crates/gpui-klinechart-indicators/examples/headless_indicators.rs`: zero-UI
-  (`--no-default-features`) background-thread example running all 14 built-in
-  indicators plus a custom incremental `Indicator` implementation.
+  (`--no-default-features`) background-thread example running all 19 built-in
+  indicators plus `DerivedIndicator` and a custom incremental `Indicator`
+  implementation.
 - `crates/gpui-klinechart-indicators/examples/chart_indicators_gallery.rs`:
   interactive `IndicatorOverlayController` gallery (`--features chart`, zero
-  overlays dep) toggling all 14 built-in indicators with live ticks and theme
-  switching.
+  overlays dep) toggling all 19 built-in indicators plus `DerivedIndicator`
+  with live ticks and theme switching.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
-  showcase combining indicators, 7 of the 10 overlay primitives, interactive
+  showcase combining indicators, 7 of the 11 overlay primitives, interactive
   shapes, trading lines, and dark/light theme switching.
 - `crates/gpui-klinechart-overlays/examples/pane_legend.rs`: interactive
   multi-pane legend demo (`LegendPrimitive` / `LegendLayout`, live updates,
@@ -68,14 +70,15 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
 - `crates/gpui-klinechart-overlays/examples/drawing_tools.rs`: interactive
-  `ShapesPrimitive` + `ShapesInteractionHelper` workbench pre-seeding 11 shapes
-  covering all 10 `ShapeKind` variants, `DrawingTool` toolbar (including
-  `ExtendedLine`), `Stay Drawing`, axis tags/highlights, `Esc`, and `Delete`.
+  `ShapesPrimitive` + `ShapesInteractionHelper` workbench covering all 13
+  `ShapeKind` variants, `DrawingTool` toolbar (including `ExtendedLine`),
+  Undo/Redo, `Magnet`, `Stay Drawing`, axis tags/highlights, `Esc`, and
+  `Delete`.
 - `crates/gpui-klinechart-overlays/examples/trading_orders.rs`: interactive
   `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
   Cancel, `Esc` drag restore, executions, category toggles) and
   `PriceLinePrimitive` (`PriceLineSpec.visible` + right-axis tag collision
-  avoidance).
+  avoidance), and `CrosshairActionPrimitive` (pin/unpin crosshair `+` button).
 - `crates/gpui-klinechart-overlays/examples/annotations_and_bands.rs`:
   `BackgroundBandsPrimitive`, `WatermarkPrimitive` anchor cycling,
   `MarksPrimitive` (`BarMark`, `TimescaleMark`, hover tooltips, sub-toggles),
@@ -161,7 +164,7 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
   - `gpui-klinechart-overlays`: official optional `Primitive` plugins built
     solely on `gpui-klinechart`'s public API (`background`, `watermark`,
     `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`,
-    `band-fill`, `volume-profile`).
+    `band-fill`, `volume-profile`, `crosshair-action`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
@@ -252,8 +255,9 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 - Avoid per-frame `Vec` clones and repeated color conversions; parsed GPUI
   style caches should be keyed by style revision once a renderer exists.
 - Headless entity interaction tests live in `src/chart_entity_tests.rs` and use
-  the dev-only `gpui-kit` `test-support` feature; keep `test-support` out of
-  normal dependencies and never enable `component`.
+  the dev-only `gpui-kit` `test-support` feature (and `driver` for real-window
+  example verification); keep both out of normal dependencies and never enable
+  `component`.
 - Performance smoke tests are `#[ignore]` and run in release:
 
 ```bash
@@ -273,12 +277,14 @@ cargo test -p gpui-klinechart-indicators --no-default-features
 cargo check -p gpui-klinechart-indicators --no-default-features --example headless_indicators
 RUSTDOCFLAGS="-D warnings" cargo doc -p gpui-klinechart-indicators --no-default-features --no-deps
 cargo test -p gpui-klinechart-overlays --no-default-features
-for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile serde; do
+for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py
+python3 scripts/verify-examples.py              # 7 core interactive GUI examples + GPU screenshots
+python3 scripts/verify-examples.py --suite all  # all 18 examples (16 GUI + 2 CLI; screenshots skipped on Windows)
 ```
 
 - Add unit tests for new behavior, error paths, and incremental-vs-rebuild

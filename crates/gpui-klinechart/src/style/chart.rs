@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use super::{
     AreaStyle, BaselineStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides,
-    LinePattern, LineStyle, LineStyleOverrides, StyleError, check_positive,
+    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver,
+    check_non_negative, check_positive,
 };
 
 /// Shared time-label formatter callback; may capture host state such as a
@@ -82,10 +83,34 @@ pub struct ChartStyle {
     pub show_horizontal_grid: bool,
     /// Whether vertical time-axis grid lines are painted (default `true`).
     pub show_vertical_grid: bool,
+    /// Solid or dashed stroke pattern for horizontal and vertical grid lines
+    /// (default [`LinePattern::Solid`]).
+    pub grid_line_pattern: LinePattern,
+    /// Optional inter-pane separator color; `None` falls back to
+    /// [`ChartStyle::border`].
+    pub pane_separator_color: Option<Color>,
+    /// Logical thickness of inter-pane separator bars (default `3.0`, finite
+    /// and positive).
+    pub pane_separator_thickness: f32,
+    /// Optional candle/OHLC color used when `close == open` (doji/flat bars);
+    /// `None` falls back to [`ChartStyle::up_candle`].
+    pub flat_candle: Option<Color>,
     /// Optional crosshair line color; `None` uses `muted_text` at alpha `160`.
     pub crosshair_color: Option<Color>,
+    /// Stroke width of crosshair lines in logical pixels (default `1.0`,
+    /// finite and positive).
+    pub crosshair_width: f32,
     /// Solid or dashed stroke pattern for crosshair lines (default `Solid`).
     pub crosshair_pattern: LinePattern,
+    /// Optional background color for crosshair axis badges; `None` falls back
+    /// to [`ChartStyle::border`].
+    pub crosshair_label_background: Option<Color>,
+    /// Optional text color for crosshair axis badges; `None` falls back to
+    /// [`ChartStyle::text`].
+    pub crosshair_label_text: Option<Color>,
+    /// Corner radius in logical pixels for crosshair axis badges (default
+    /// `0.0`, finite and non-negative).
+    pub crosshair_label_corner_radius: f32,
     /// Whether the horizontal crosshair line and right-axis badge are shown
     /// (default `true`).
     pub show_crosshair_horizontal: bool,
@@ -95,6 +120,16 @@ pub struct ChartStyle {
     /// Whether the latest-price horizontal line is shown on the main pane
     /// (default `true`).
     pub show_last_price_line: bool,
+    /// Optional color override for the latest-price horizontal line; `None`
+    /// uses the last bar direction color with
+    /// [`ChartStyle::last_price_line_alpha`].
+    pub last_price_line_color: Option<Color>,
+    /// Stroke width of the latest-price horizontal line in logical pixels
+    /// (default `1.0`, finite and positive).
+    pub last_price_line_width: f32,
+    /// Solid or dashed stroke pattern for the latest-price horizontal line
+    /// (default [`LinePattern::Solid`]).
+    pub last_price_line_pattern: LinePattern,
     /// Whether the latest-price right-axis badge is shown on the main pane
     /// (default `true`).
     pub show_last_price_label: bool,
@@ -120,6 +155,10 @@ pub struct ChartStyle {
     /// is GPUI's cross-platform system-font sentinel; hosts may override it
     /// with an explicit family name.
     pub font_family: String,
+    /// When `true`, enables OpenType tabular lining numerals (`tnum=1`) when
+    /// shaping axis, price, crosshair, and primitive text labels so live
+    /// updates do not jitter horizontally (default `true`).
+    pub tabular_nums: bool,
     /// Optional custom time label formatter; default labels Unix millisecond
     /// timestamps (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.mmm`, or weight-based labels
     /// on the time axis). Skipped during `serde` serialization/deserialization.
@@ -129,6 +168,13 @@ pub struct ChartStyle {
     /// time-axis boundary weights and labels; custom
     /// [`ChartStyle::time_formatter`] callbacks receive raw timestamps.
     pub time_zone_offset_seconds: i64,
+    /// Optional per-timestamp timezone offset resolver (returns offset in
+    /// seconds for Unix millisecond `timestamp`). When set, overrides
+    /// [`ChartStyle::time_zone_offset_seconds`] for built-in time-axis
+    /// boundaries and labels (supporting DST transitions). Skipped during
+    /// `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub time_zone_offset_resolver: Option<TimeZoneOffsetResolver>,
     /// Optional custom value-axis/crosshair formatter applied to all panes
     /// unless overridden by [`crate::PaneAxis::value_format`]; `None` uses
     /// built-in mode-aware formatting. Skipped during `serde`
@@ -167,11 +213,28 @@ impl fmt::Debug for ChartStyle {
             .field("down_border", &self.down_border)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
+            .field("grid_line_pattern", &self.grid_line_pattern)
+            .field("pane_separator_color", &self.pane_separator_color)
+            .field("pane_separator_thickness", &self.pane_separator_thickness)
+            .field("flat_candle", &self.flat_candle)
             .field("crosshair_color", &self.crosshair_color)
+            .field("crosshair_width", &self.crosshair_width)
             .field("crosshair_pattern", &self.crosshair_pattern)
+            .field(
+                "crosshair_label_background",
+                &self.crosshair_label_background,
+            )
+            .field("crosshair_label_text", &self.crosshair_label_text)
+            .field(
+                "crosshair_label_corner_radius",
+                &self.crosshair_label_corner_radius,
+            )
             .field("show_crosshair_horizontal", &self.show_crosshair_horizontal)
             .field("show_crosshair_vertical", &self.show_crosshair_vertical)
             .field("show_last_price_line", &self.show_last_price_line)
+            .field("last_price_line_color", &self.last_price_line_color)
+            .field("last_price_line_width", &self.last_price_line_width)
+            .field("last_price_line_pattern", &self.last_price_line_pattern)
             .field("show_last_price_label", &self.show_last_price_label)
             .field("show_value_axis", &self.show_value_axis)
             .field("show_time_axis", &self.show_time_axis)
@@ -182,11 +245,19 @@ impl fmt::Debug for ChartStyle {
             .field("label_font_size", &self.label_font_size)
             .field("small_font_size", &self.small_font_size)
             .field("font_family", &self.font_family)
+            .field("tabular_nums", &self.tabular_nums)
             .field(
                 "time_formatter",
                 &self.time_formatter.as_ref().map(|_| "<formatter>"),
             )
             .field("time_zone_offset_seconds", &self.time_zone_offset_seconds)
+            .field(
+                "time_zone_offset_resolver",
+                &self
+                    .time_zone_offset_resolver
+                    .as_ref()
+                    .map(|_| "<resolver>"),
+            )
             .field(
                 "value_formatter",
                 &self.value_formatter.as_ref().map(|_| "<formatter>"),
@@ -215,11 +286,22 @@ impl PartialEq for ChartStyle {
             && self.down_border == other.down_border
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
+            && self.grid_line_pattern == other.grid_line_pattern
+            && self.pane_separator_color == other.pane_separator_color
+            && self.pane_separator_thickness == other.pane_separator_thickness
+            && self.flat_candle == other.flat_candle
             && self.crosshair_color == other.crosshair_color
+            && self.crosshair_width == other.crosshair_width
             && self.crosshair_pattern == other.crosshair_pattern
+            && self.crosshair_label_background == other.crosshair_label_background
+            && self.crosshair_label_text == other.crosshair_label_text
+            && self.crosshair_label_corner_radius == other.crosshair_label_corner_radius
             && self.show_crosshair_horizontal == other.show_crosshair_horizontal
             && self.show_crosshair_vertical == other.show_crosshair_vertical
             && self.show_last_price_line == other.show_last_price_line
+            && self.last_price_line_color == other.last_price_line_color
+            && self.last_price_line_width == other.last_price_line_width
+            && self.last_price_line_pattern == other.last_price_line_pattern
             && self.show_last_price_label == other.show_last_price_label
             && self.show_value_axis == other.show_value_axis
             && self.show_time_axis == other.show_time_axis
@@ -230,8 +312,13 @@ impl PartialEq for ChartStyle {
             && self.label_font_size == other.label_font_size
             && self.small_font_size == other.small_font_size
             && self.font_family == other.font_family
+            && self.tabular_nums == other.tabular_nums
             && formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
+            && formatter_eq(
+                &self.time_zone_offset_resolver,
+                &other.time_zone_offset_resolver,
+            )
             && formatter_eq(&self.value_formatter, &other.value_formatter)
             && self.tick_mark_density == other.tick_mark_density
             && self.entire_text_only == other.entire_text_only
@@ -277,11 +364,22 @@ impl ChartStyle {
             down_border: None,
             show_horizontal_grid: true,
             show_vertical_grid: true,
+            grid_line_pattern: LinePattern::Solid,
+            pane_separator_color: None,
+            pane_separator_thickness: 3.0,
+            flat_candle: None,
             crosshair_color: None,
+            crosshair_width: 1.0,
             crosshair_pattern: LinePattern::Solid,
+            crosshair_label_background: None,
+            crosshair_label_text: None,
+            crosshair_label_corner_radius: 0.0,
             show_crosshair_horizontal: true,
             show_crosshair_vertical: true,
             show_last_price_line: true,
+            last_price_line_color: None,
+            last_price_line_width: 1.0,
+            last_price_line_pattern: LinePattern::Solid,
             show_last_price_label: true,
             show_value_axis: true,
             show_time_axis: true,
@@ -299,8 +397,10 @@ impl ChartStyle {
             label_font_size: 12.0,
             small_font_size: 11.5,
             font_family: ".SystemUIFont".to_owned(),
+            tabular_nums: true,
             time_formatter: None,
             time_zone_offset_seconds: 0,
+            time_zone_offset_resolver: None,
             value_formatter: None,
             tick_mark_density: 3.0,
             entire_text_only: true,
@@ -339,11 +439,22 @@ impl ChartStyle {
             down_border: None,
             show_horizontal_grid: true,
             show_vertical_grid: true,
+            grid_line_pattern: LinePattern::Solid,
+            pane_separator_color: None,
+            pane_separator_thickness: 3.0,
+            flat_candle: None,
             crosshair_color: None,
+            crosshair_width: 1.0,
             crosshair_pattern: LinePattern::Solid,
+            crosshair_label_background: None,
+            crosshair_label_text: None,
+            crosshair_label_corner_radius: 0.0,
             show_crosshair_horizontal: true,
             show_crosshair_vertical: true,
             show_last_price_line: true,
+            last_price_line_color: None,
+            last_price_line_width: 1.0,
+            last_price_line_pattern: LinePattern::Solid,
             show_last_price_label: true,
             show_value_axis: true,
             show_time_axis: true,
@@ -361,12 +472,25 @@ impl ChartStyle {
             label_font_size: 12.0,
             small_font_size: 11.5,
             font_family: ".SystemUIFont".to_owned(),
+            tabular_nums: true,
             time_formatter: None,
             time_zone_offset_seconds: 0,
+            time_zone_offset_resolver: None,
             value_formatter: None,
             tick_mark_density: 3.0,
             entire_text_only: true,
             value_min_move: 0.01,
+        }
+    }
+
+    /// Resolves the effective timezone offset in seconds for Unix millisecond
+    /// `timestamp`, invoking [`ChartStyle::time_zone_offset_resolver`] when
+    /// configured and falling back to [`ChartStyle::time_zone_offset_seconds`].
+    #[must_use]
+    pub fn resolve_time_zone_offset_seconds(&self, timestamp: i64) -> i64 {
+        match &self.time_zone_offset_resolver {
+            Some(resolver) => resolver(timestamp),
+            None => self.time_zone_offset_seconds,
         }
     }
 
@@ -378,9 +502,24 @@ impl ChartStyle {
     pub fn validate(&self) -> Result<(), StyleError> {
         self.default_line.validate()?;
         self.default_histogram.validate()?;
+        if let LinePattern::Dashed { dash, gap } = self.grid_line_pattern {
+            check_positive("grid_line_dash", dash)?;
+            check_positive("grid_line_gap", gap)?;
+        }
+        check_positive("pane_separator_thickness", self.pane_separator_thickness)?;
+        check_positive("crosshair_width", self.crosshair_width)?;
         if let LinePattern::Dashed { dash, gap } = self.crosshair_pattern {
             check_positive("crosshair_dash", dash)?;
             check_positive("crosshair_gap", gap)?;
+        }
+        check_non_negative(
+            "crosshair_label_corner_radius",
+            self.crosshair_label_corner_radius,
+        )?;
+        check_positive("last_price_line_width", self.last_price_line_width)?;
+        if let LinePattern::Dashed { dash, gap } = self.last_price_line_pattern {
+            check_positive("last_price_line_dash", dash)?;
+            check_positive("last_price_line_gap", gap)?;
         }
         if self.font_family.trim().is_empty() {
             return Err(StyleError::EmptyFontFamily);
@@ -606,6 +745,30 @@ pub struct ChartStyleOverrides {
     pub show_horizontal_grid: Option<bool>,
     /// Optional replacement for vertical grid visibility.
     pub show_vertical_grid: Option<bool>,
+    /// Optional replacement grid stroke pattern.
+    pub grid_line_pattern: Option<LinePattern>,
+    /// Optional override for inter-pane separator color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
+    pub pane_separator_color: Option<Option<Color>>,
+    /// Optional replacement inter-pane separator thickness.
+    pub pane_separator_thickness: Option<f32>,
+    /// Optional override for flat candle (`close == open`) color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
+    pub flat_candle: Option<Option<Color>>,
     /// Optional override for crosshair line color; `Some(None)` clears it.
     #[cfg_attr(
         feature = "serde",
@@ -616,14 +779,52 @@ pub struct ChartStyleOverrides {
         )
     )]
     pub crosshair_color: Option<Option<Color>>,
+    /// Optional replacement crosshair stroke width in logical pixels.
+    pub crosshair_width: Option<f32>,
     /// Optional replacement crosshair stroke pattern.
     pub crosshair_pattern: Option<LinePattern>,
+    /// Optional override for crosshair badge background; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
+    pub crosshair_label_background: Option<Option<Color>>,
+    /// Optional override for crosshair badge text color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
+    pub crosshair_label_text: Option<Option<Color>>,
+    /// Optional replacement corner radius for crosshair axis badges.
+    pub crosshair_label_corner_radius: Option<f32>,
     /// Optional replacement for horizontal crosshair line visibility.
     pub show_crosshair_horizontal: Option<bool>,
     /// Optional replacement for vertical crosshair line visibility.
     pub show_crosshair_vertical: Option<bool>,
     /// Optional replacement for latest-price line visibility.
     pub show_last_price_line: Option<bool>,
+    /// Optional override for latest-price line color; `Some(None)` clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "super::double_option"
+        )
+    )]
+    pub last_price_line_color: Option<Option<Color>>,
+    /// Optional replacement latest-price line width in logical pixels.
+    pub last_price_line_width: Option<f32>,
+    /// Optional replacement latest-price line stroke pattern.
+    pub last_price_line_pattern: Option<LinePattern>,
     /// Optional replacement for latest-price axis label visibility.
     pub show_last_price_label: Option<bool>,
     /// Optional replacement for right value-axis visibility.
@@ -644,12 +845,19 @@ pub struct ChartStyleOverrides {
     pub small_font_size: Option<f32>,
     /// Optional replacement font family name.
     pub font_family: Option<String>,
+    /// Optional replacement for OpenType tabular lining numerals (`tnum=1`).
+    pub tabular_nums: Option<bool>,
     /// Optional override for the time formatter; `Some(None)` clears it.
     /// Skipped during `serde` serialization/deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub time_formatter: Option<Option<TimeFormatter>>,
     /// Optional replacement fixed time-zone offset in seconds.
     pub time_zone_offset_seconds: Option<i64>,
+    /// Optional override for the per-timestamp timezone offset resolver;
+    /// `Some(None)` clears it back to [`ChartStyle::time_zone_offset_seconds`].
+    /// Skipped during `serde` serialization/deserialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub time_zone_offset_resolver: Option<Option<TimeZoneOffsetResolver>>,
     /// Optional override for the value formatter; `Some(None)` clears it.
     /// Skipped during `serde` serialization/deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -681,11 +889,28 @@ impl fmt::Debug for ChartStyleOverrides {
             .field("down_border", &self.down_border)
             .field("show_horizontal_grid", &self.show_horizontal_grid)
             .field("show_vertical_grid", &self.show_vertical_grid)
+            .field("grid_line_pattern", &self.grid_line_pattern)
+            .field("pane_separator_color", &self.pane_separator_color)
+            .field("pane_separator_thickness", &self.pane_separator_thickness)
+            .field("flat_candle", &self.flat_candle)
             .field("crosshair_color", &self.crosshair_color)
+            .field("crosshair_width", &self.crosshair_width)
             .field("crosshair_pattern", &self.crosshair_pattern)
+            .field(
+                "crosshair_label_background",
+                &self.crosshair_label_background,
+            )
+            .field("crosshair_label_text", &self.crosshair_label_text)
+            .field(
+                "crosshair_label_corner_radius",
+                &self.crosshair_label_corner_radius,
+            )
             .field("show_crosshair_horizontal", &self.show_crosshair_horizontal)
             .field("show_crosshair_vertical", &self.show_crosshair_vertical)
             .field("show_last_price_line", &self.show_last_price_line)
+            .field("last_price_line_color", &self.last_price_line_color)
+            .field("last_price_line_width", &self.last_price_line_width)
+            .field("last_price_line_pattern", &self.last_price_line_pattern)
             .field("show_last_price_label", &self.show_last_price_label)
             .field("show_value_axis", &self.show_value_axis)
             .field("show_time_axis", &self.show_time_axis)
@@ -696,6 +921,7 @@ impl fmt::Debug for ChartStyleOverrides {
             .field("label_font_size", &self.label_font_size)
             .field("small_font_size", &self.small_font_size)
             .field("font_family", &self.font_family)
+            .field("tabular_nums", &self.tabular_nums)
             .field(
                 "time_formatter",
                 &self
@@ -704,6 +930,13 @@ impl fmt::Debug for ChartStyleOverrides {
                     .map(|inner| inner.as_ref().map(|_| "<formatter>")),
             )
             .field("time_zone_offset_seconds", &self.time_zone_offset_seconds)
+            .field(
+                "time_zone_offset_resolver",
+                &self
+                    .time_zone_offset_resolver
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "<resolver>")),
+            )
             .field(
                 "value_formatter",
                 &self
@@ -735,11 +968,22 @@ impl PartialEq for ChartStyleOverrides {
             && self.down_border == other.down_border
             && self.show_horizontal_grid == other.show_horizontal_grid
             && self.show_vertical_grid == other.show_vertical_grid
+            && self.grid_line_pattern == other.grid_line_pattern
+            && self.pane_separator_color == other.pane_separator_color
+            && self.pane_separator_thickness == other.pane_separator_thickness
+            && self.flat_candle == other.flat_candle
             && self.crosshair_color == other.crosshair_color
+            && self.crosshair_width == other.crosshair_width
             && self.crosshair_pattern == other.crosshair_pattern
+            && self.crosshair_label_background == other.crosshair_label_background
+            && self.crosshair_label_text == other.crosshair_label_text
+            && self.crosshair_label_corner_radius == other.crosshair_label_corner_radius
             && self.show_crosshair_horizontal == other.show_crosshair_horizontal
             && self.show_crosshair_vertical == other.show_crosshair_vertical
             && self.show_last_price_line == other.show_last_price_line
+            && self.last_price_line_color == other.last_price_line_color
+            && self.last_price_line_width == other.last_price_line_width
+            && self.last_price_line_pattern == other.last_price_line_pattern
             && self.show_last_price_label == other.show_last_price_label
             && self.show_value_axis == other.show_value_axis
             && self.show_time_axis == other.show_time_axis
@@ -750,8 +994,13 @@ impl PartialEq for ChartStyleOverrides {
             && self.label_font_size == other.label_font_size
             && self.small_font_size == other.small_font_size
             && self.font_family == other.font_family
+            && self.tabular_nums == other.tabular_nums
             && optional_formatter_eq(&self.time_formatter, &other.time_formatter)
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
+            && optional_formatter_eq(
+                &self.time_zone_offset_resolver,
+                &other.time_zone_offset_resolver,
+            )
             && optional_formatter_eq(&self.value_formatter, &other.value_formatter)
             && self.tick_mark_density == other.tick_mark_density
             && self.entire_text_only == other.entire_text_only
@@ -853,10 +1102,104 @@ impl ChartStyleOverrides {
         self
     }
 
+    /// Sets [`Self::grid_line_pattern`] and returns `self`.
+    #[must_use]
+    pub fn with_grid_line_pattern(mut self, pattern: LinePattern) -> Self {
+        self.grid_line_pattern = Some(pattern);
+        self
+    }
+
+    /// Sets [`Self::pane_separator_color`] (`Some(c)` sets it; `None` clears it)
+    /// and returns `self`.
+    #[must_use]
+    pub fn with_pane_separator_color(mut self, color: Option<Color>) -> Self {
+        self.pane_separator_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::pane_separator_thickness`] and returns `self`.
+    #[must_use]
+    pub fn with_pane_separator_thickness(mut self, thickness: f32) -> Self {
+        self.pane_separator_thickness = Some(thickness);
+        self
+    }
+
+    /// Sets [`Self::flat_candle`] (`Some(c)` sets it; `None` clears it) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_flat_candle(mut self, color: Option<Color>) -> Self {
+        self.flat_candle = Some(color);
+        self
+    }
+
+    /// Sets [`Self::crosshair_width`] and returns `self`.
+    #[must_use]
+    pub fn with_crosshair_width(mut self, width: f32) -> Self {
+        self.crosshair_width = Some(width);
+        self
+    }
+
+    /// Sets [`Self::crosshair_label_background`] (`Some(c)` sets it; `None`
+    /// clears it) and returns `self`.
+    #[must_use]
+    pub fn with_crosshair_label_background(mut self, color: Option<Color>) -> Self {
+        self.crosshair_label_background = Some(color);
+        self
+    }
+
+    /// Sets [`Self::crosshair_label_text`] (`Some(c)` sets it; `None` clears
+    /// it) and returns `self`.
+    #[must_use]
+    pub fn with_crosshair_label_text(mut self, color: Option<Color>) -> Self {
+        self.crosshair_label_text = Some(color);
+        self
+    }
+
+    /// Sets [`Self::crosshair_label_corner_radius`] and returns `self`.
+    #[must_use]
+    pub fn with_crosshair_label_corner_radius(mut self, radius: f32) -> Self {
+        self.crosshair_label_corner_radius = Some(radius);
+        self
+    }
+
+    /// Sets [`Self::last_price_line_color`] (`Some(c)` sets it; `None` clears
+    /// it) and returns `self`.
+    #[must_use]
+    pub fn with_last_price_line_color(mut self, color: Option<Color>) -> Self {
+        self.last_price_line_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::last_price_line_width`] and returns `self`.
+    #[must_use]
+    pub fn with_last_price_line_width(mut self, width: f32) -> Self {
+        self.last_price_line_width = Some(width);
+        self
+    }
+
+    /// Sets [`Self::last_price_line_pattern`] and returns `self`.
+    #[must_use]
+    pub fn with_last_price_line_pattern(mut self, pattern: LinePattern) -> Self {
+        self.last_price_line_pattern = Some(pattern);
+        self
+    }
+
     /// Sets [`Self::time_zone_offset_seconds`] and returns `self`.
     #[must_use]
     pub fn with_time_zone_offset_seconds(mut self, offset_seconds: i64) -> Self {
         self.time_zone_offset_seconds = Some(offset_seconds);
+        self
+    }
+
+    /// Sets [`Self::time_zone_offset_resolver`] (`Some(r)` installs a resolver;
+    /// `None` clears it back to [`ChartStyle::time_zone_offset_seconds`]) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_time_zone_offset_resolver(
+        mut self,
+        resolver: Option<TimeZoneOffsetResolver>,
+    ) -> Self {
+        self.time_zone_offset_resolver = Some(resolver);
         self
     }
 
@@ -880,6 +1223,13 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
         self.font_family = Some(font_family.into());
+        self
+    }
+
+    /// Sets [`Self::tabular_nums`] and returns `self`.
+    #[must_use]
+    pub fn with_tabular_nums(mut self, enabled: bool) -> Self {
+        self.tabular_nums = Some(enabled);
         self
     }
 
@@ -950,11 +1300,35 @@ impl ChartStyleOverrides {
         if let Some(value) = self.show_vertical_grid {
             style.show_vertical_grid = value;
         }
+        if let Some(value) = self.grid_line_pattern {
+            style.grid_line_pattern = value;
+        }
+        if let Some(value) = self.pane_separator_color {
+            style.pane_separator_color = value;
+        }
+        if let Some(value) = self.pane_separator_thickness {
+            style.pane_separator_thickness = value;
+        }
+        if let Some(value) = self.flat_candle {
+            style.flat_candle = value;
+        }
         if let Some(value) = self.crosshair_color {
             style.crosshair_color = value;
         }
+        if let Some(value) = self.crosshair_width {
+            style.crosshair_width = value;
+        }
         if let Some(value) = self.crosshair_pattern {
             style.crosshair_pattern = value;
+        }
+        if let Some(value) = self.crosshair_label_background {
+            style.crosshair_label_background = value;
+        }
+        if let Some(value) = self.crosshair_label_text {
+            style.crosshair_label_text = value;
+        }
+        if let Some(value) = self.crosshair_label_corner_radius {
+            style.crosshair_label_corner_radius = value;
         }
         if let Some(value) = self.show_crosshair_horizontal {
             style.show_crosshair_horizontal = value;
@@ -964,6 +1338,15 @@ impl ChartStyleOverrides {
         }
         if let Some(value) = self.show_last_price_line {
             style.show_last_price_line = value;
+        }
+        if let Some(value) = self.last_price_line_color {
+            style.last_price_line_color = value;
+        }
+        if let Some(value) = self.last_price_line_width {
+            style.last_price_line_width = value;
+        }
+        if let Some(value) = self.last_price_line_pattern {
+            style.last_price_line_pattern = value;
         }
         if let Some(value) = self.show_last_price_label {
             style.show_last_price_label = value;
@@ -995,11 +1378,17 @@ impl ChartStyleOverrides {
         if let Some(value) = &self.font_family {
             style.font_family = value.clone();
         }
+        if let Some(value) = self.tabular_nums {
+            style.tabular_nums = value;
+        }
         if let Some(value) = &self.time_formatter {
             style.time_formatter = value.clone();
         }
         if let Some(value) = self.time_zone_offset_seconds {
             style.time_zone_offset_seconds = value;
+        }
+        if let Some(value) = &self.time_zone_offset_resolver {
+            style.time_zone_offset_resolver = value.clone();
         }
         if let Some(value) = &self.value_formatter {
             style.value_formatter = value.clone();

@@ -25,7 +25,7 @@ fn public_chart_options_and_style_surface_work() {
     assert_eq!(chart.options().crosshair_mode, CrosshairMode::Normal);
     assert_eq!(chart.crosshair_mode(), CrosshairMode::Normal);
     assert_eq!(chart.effective_crosshair_mode(), CrosshairMode::Normal);
-    assert!(!chart.shift_magnet_active());
+    assert!(!chart.temporary_magnet_active());
     assert!(chart.style().validate().is_ok());
 
     let mut options = ChartOptions::default();
@@ -330,6 +330,24 @@ fn public_histogram_surface_works() {
     let _ = KLineChart::value_to_y;
     let _ = KLineChart::y_to_value;
     let _ = KLineChart::pane_at_y;
+    let _ = KLineChart::layout_metrics;
+    let _ = KLineChart::window_to_local;
+    let _ = KLineChart::local_to_window;
+    let _ = KLineChart::time_to_local_x;
+    let _ = KLineChart::logical_to_local_x;
+    let _ = KLineChart::local_x_to_logical;
+    let _ = KLineChart::local_x_to_time;
+    let _ = KLineChart::value_to_local_y;
+    let _ = KLineChart::local_y_to_value;
+    let _ = KLineChart::value_to_local_y_for;
+    let _ = KLineChart::local_y_to_value_for;
+    let _ = KLineChart::pane_at_local_y;
+    let _ = KLineChart::pinned_crosshair;
+    let _ = KLineChart::try_set_pinned_crosshair;
+    let _ = KLineChart::clear_pinned_crosshair;
+    let _ = MainSeriesStyle::HollowCandlestick;
+    let _ = MainSeriesAppearance::HollowCandlestick;
+    let _tz_res: Option<gpui_klinechart::TimeZoneOffsetResolver> = None;
     let _ = KLineChart::try_zoom_by;
     let _ = KLineChart::pane_scale_base;
     let _ = KLineChart::is_pane_scale_base_explicit;
@@ -381,11 +399,14 @@ fn prelude_exports_expected_core_and_chart_types() {
     assert_exists::<ValueSeries>();
     assert_exists::<BarColorOverride>();
     assert_exists::<ChartError>();
+    assert_exists::<ChartEvent>();
+    assert_exists::<ChartLayoutMetrics>();
     assert_exists::<ChartOptions>();
     assert_exists::<ChartStyle>();
     assert_exists::<ChartStyleOverrides>();
     assert_exists::<Color>();
     assert_exists::<CrosshairMode>();
+    assert_exists::<PinnedCrosshair>();
     assert_exists::<HistogramStyle>();
     assert_exists::<HistogramStyleOverrides>();
     assert_exists::<KLineChart>();

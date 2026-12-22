@@ -61,6 +61,7 @@ pub(crate) enum ActiveDrag {
     },
     ScaleValue {
         pane: usize,
+        is_left: bool,
         snapshot: AxisDragSnapshot,
     },
     ScaleTime {

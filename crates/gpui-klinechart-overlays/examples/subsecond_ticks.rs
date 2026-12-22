@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, KLineChart};
@@ -170,6 +171,7 @@ impl Render for SubsecondTicksView {
         let btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(3.0))
                 .rounded(px(4.0))
@@ -258,7 +260,15 @@ impl Render for SubsecondTicksView {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h_0().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

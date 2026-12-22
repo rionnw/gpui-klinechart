@@ -7,7 +7,10 @@ use super::controller::{
     DrawingTool, ShapesInteractionHelper, apply_body_shift, apply_handle_drag,
     parallel_channel_offset,
 };
-use super::paint::{callout_box_dimensions, format_elapsed_duration, resolve_horizontal_pill_pair};
+use super::paint::{
+    callout_box_dimensions, format_elapsed_duration, format_risk_reward_badge,
+    resolve_horizontal_pill_pair,
+};
 use super::{
     DEFAULT_AXIS_HIGHLIGHT_ALPHA, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapesPrimitive,
 };
@@ -57,13 +60,72 @@ fn shapes_crud_validation_hit_parsing_and_drag_math() {
         })
     );
 
-    // Shift constraint snaps near-horizontal handle drag to reference price.
+    // Shift constraint snaps near-horizontal handle drag to reference price
+    // for line-like tools (TrendLine, Arrow, Polyline).
     let mut kind = trend.kind.clone();
     apply_handle_drag(&mut kind, 1, 260, 50.5, true);
     let ShapeKind::TrendLine { end, .. } = kind else {
         panic!("expected trendline");
     };
     assert_eq!(end, ShapeAnchor::new(260, 50.0));
+
+    let mut arrow = ShapeKind::arrow(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 50.0));
+    apply_handle_drag(&mut arrow, 1, 260, 50.5, true);
+    let ShapeKind::Arrow { end, .. } = arrow else {
+        panic!("expected arrow");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.0));
+
+    let mut poly = ShapeKind::polyline(vec![
+        ShapeAnchor::new(100, 50.0),
+        ShapeAnchor::new(200, 52.0),
+    ]);
+    apply_handle_drag(&mut poly, 1, 260, 50.5, true);
+    let ShapeKind::Polyline { points, .. } = poly else {
+        panic!("expected polyline");
+    };
+    assert_eq!(points[1], ShapeAnchor::new(260, 50.0));
+
+    // 2D area/range/retracement tools ignore Shift so they never flatten to a line.
+    let mut rect = ShapeKind::Rect {
+        start: ShapeAnchor::new(100, 50.0),
+        end: ShapeAnchor::new(200, 60.0),
+        fill_color: None,
+        border_color: None,
+        border_width: 1.5,
+    };
+    apply_handle_drag(&mut rect, 1, 260, 50.5, true);
+    let ShapeKind::Rect { end, .. } = rect else {
+        panic!("expected rect");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut range =
+        ShapeKind::price_date_range(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 60.0));
+    apply_handle_drag(&mut range, 1, 260, 50.5, true);
+    let ShapeKind::PriceDateRange { end, .. } = range else {
+        panic!("expected range");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut fib =
+        ShapeKind::fib_retracement(ShapeAnchor::new(100, 50.0), ShapeAnchor::new(200, 60.0));
+    apply_handle_drag(&mut fib, 1, 260, 50.5, true);
+    let ShapeKind::FibRetracement { end, .. } = fib else {
+        panic!("expected fib");
+    };
+    assert_eq!(end, ShapeAnchor::new(260, 50.5));
+
+    let mut rr = ShapeKind::long_position(
+        ShapeAnchor::new(100, 50.0),
+        ShapeAnchor::new(100, 45.0),
+        ShapeAnchor::new(200, 60.0),
+    );
+    apply_handle_drag(&mut rr, 2, 260, 50.5, true);
+    let ShapeKind::RiskReward { take_profit, .. } = rr else {
+        panic!("expected risk reward");
+    };
+    assert_eq!(take_profit, ShapeAnchor::new(260, 50.5));
 
     // Body shift translates both anchors equally.
     apply_body_shift(&mut kind, 10, 5.0);
@@ -344,7 +406,7 @@ fn fib_extension_constructors_validation_bounds_handles_and_shift() {
     let mut kind = ext;
     apply_handle_drag(&mut kind, 0, 110, 105.0, false);
     apply_handle_drag(&mut kind, 1, 210, 125.0, false);
-    apply_handle_drag(&mut kind, 2, 310, 126.0, true); // within 5% of 125 -> snaps price to 125.0
+    apply_handle_drag(&mut kind, 2, 310, 126.0, true); // 2D fib extension ignores Shift axis lock
     apply_body_shift(&mut kind, 50, -5.0);
     let ShapeKind::FibExtension {
         start,
@@ -357,7 +419,7 @@ fn fib_extension_constructors_validation_bounds_handles_and_shift() {
     };
     assert_eq!(start, ShapeAnchor::new(160, 100.0));
     assert_eq!(end, ShapeAnchor::new(260, 120.0));
-    assert_eq!(retracement, ShapeAnchor::new(360, 120.0));
+    assert_eq!(retracement, ShapeAnchor::new(360, 121.0));
 }
 
 #[test]
@@ -411,4 +473,128 @@ fn shapes_interaction_helper_style_validation_and_cancel_active() {
     assert!(helper.cancel_active(&mut shapes));
     assert_eq!(helper.tool(), DrawingTool::Select);
     assert!(!helper.cancel_active(&mut shapes));
+}
+
+#[test]
+fn risk_reward_arrow_and_polyline_badge_drag_and_shift() {
+    // Long 1:2 R:R.
+    assert_eq!(
+        format_risk_reward_badge(100.0, 95.0, 110.0, true),
+        "R:R 2.00 · T +10.00% · S 5.00%"
+    );
+    // Short 1:2 R:R.
+    assert_eq!(
+        format_risk_reward_badge(100.0, 105.0, 90.0, false),
+        "R:R 2.00 · T +10.00% · S 5.00%"
+    );
+    // Zero risk produces no NaN or Inf.
+    let zero_risk = format_risk_reward_badge(100.0, 100.0, 110.0, true);
+    assert!(zero_risk.contains("R:R —"));
+    assert!(!zero_risk.contains("NaN") && !zero_risk.contains("inf"));
+    // Zero entry price omits percentage division cleanly.
+    assert_eq!(format_risk_reward_badge(0.0, -5.0, 10.0, true), "R:R 2.00");
+
+    // RiskReward handles 0/1/2 and body shift.
+    let mut rr = ShapeKind::long_position(
+        ShapeAnchor::new(100, 100.0),
+        ShapeAnchor::new(100, 95.0),
+        ShapeAnchor::new(200, 110.0),
+    );
+    assert_eq!(rr.price_bounds(), Some((95.0, 110.0)));
+    assert_eq!(rr.time_bounds(), Some((100, 200)));
+    apply_handle_drag(&mut rr, 1, 110, 94.0, false);
+    apply_handle_drag(&mut rr, 2, 220, 112.0, false);
+    apply_body_shift(&mut rr, 10, 5.0);
+    let ShapeKind::RiskReward {
+        entry,
+        stop_loss,
+        take_profit,
+        ..
+    } = rr
+    else {
+        panic!("expected RiskReward");
+    };
+    assert_eq!(entry, ShapeAnchor::new(110, 105.0));
+    assert_eq!(stop_loss, ShapeAnchor::new(110, 99.0));
+    assert_eq!(take_profit, ShapeAnchor::new(230, 117.0));
+
+    // Arrow handles 0/1 and body shift.
+    let mut arrow = ShapeKind::arrow(ShapeAnchor::new(10, 20.0), ShapeAnchor::new(30, 40.0));
+    apply_handle_drag(&mut arrow, 0, 15, 25.0, false);
+    apply_handle_drag(&mut arrow, 1, 35, 45.0, false);
+    apply_body_shift(&mut arrow, 5, -5.0);
+    let ShapeKind::Arrow { start, end, .. } = arrow else {
+        panic!("expected Arrow");
+    };
+    assert_eq!(start, ShapeAnchor::new(20, 20.0));
+    assert_eq!(end, ShapeAnchor::new(40, 40.0));
+
+    // Polyline handle drag and body shift.
+    let mut poly = ShapeKind::polyline(vec![
+        ShapeAnchor::new(0, 10.0),
+        ShapeAnchor::new(10, 20.0),
+        ShapeAnchor::new(20, 15.0),
+    ]);
+    assert_eq!(poly.price_bounds(), Some((10.0, 20.0)));
+    assert_eq!(poly.time_bounds(), Some((0, 20)));
+    apply_handle_drag(&mut poly, 1, 12, 25.0, false);
+    apply_body_shift(&mut poly, 100, 1.0);
+    let ShapeKind::Polyline { points, closed } = poly else {
+        panic!("expected Polyline");
+    };
+    assert!(!closed);
+    assert_eq!(
+        points,
+        vec![
+            ShapeAnchor::new(100, 11.0),
+            ShapeAnchor::new(112, 26.0),
+            ShapeAnchor::new(120, 16.0),
+        ]
+    );
+}
+
+#[test]
+fn polyline_respects_max_point_limit_and_overflow_safe_risk_reward_sl() {
+    use super::MAX_POLYLINE_POINTS;
+    use super::controller::default_risk_reward_stop_loss;
+
+    let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+    let too_many: Vec<ShapeAnchor> = (0..=MAX_POLYLINE_POINTS)
+        .map(|i| ShapeAnchor::new(i as i64, 100.0))
+        .collect();
+    assert!(matches!(
+        shapes.try_add(ShapeEntity::new(ShapeKind::polyline(too_many))),
+        Err(OverlayError::InvalidCount {
+            field: "polyline.points",
+            value,
+            min: 2,
+            max: MAX_POLYLINE_POINTS,
+        }) if value == MAX_POLYLINE_POINTS + 1
+    ));
+
+    let ok_points: Vec<ShapeAnchor> = (0..MAX_POLYLINE_POINTS)
+        .map(|i| ShapeAnchor::new(i as i64, 100.0))
+        .collect();
+    let poly_id = shapes
+        .try_add(ShapeEntity::new(ShapeKind::polyline(ok_points)))
+        .unwrap();
+    let mut over_cap = Vec::with_capacity(MAX_POLYLINE_POINTS + 1);
+    for i in 0..=MAX_POLYLINE_POINTS {
+        over_cap.push(ShapeAnchor::new(i as i64, 101.0));
+    }
+    assert!(matches!(
+        shapes.try_update_polyline_draft(poly_id, over_cap),
+        Err(OverlayError::InvalidCount {
+            field: "polyline.points",
+            ..
+        })
+    ));
+
+    // Extreme finite prices must never produce NaN/Inf stop-loss.
+    let sl = default_risk_reward_stop_loss(
+        ShapeAnchor::new(10, -f64::MAX * 0.6),
+        ShapeAnchor::new(20, f64::MAX * 0.6),
+    );
+    assert!(sl.price.is_finite());
+    assert_eq!(sl.timestamp, 10);
 }

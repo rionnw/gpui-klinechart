@@ -13,7 +13,10 @@ use gpui_klinechart::{
 };
 
 use crate::color::contrasting_text_color_over;
-use crate::error::{OverlayError, validate_count, validate_pane, validate_range};
+use crate::error::{
+    OverlayError, validate_count, validate_line_pattern, validate_pane, validate_positive,
+    validate_range,
+};
 use crate::stroke::{clamp_horizontal_span, paint_horizontal_line, visible_time_window};
 
 const MIN_ROW_COUNT: usize = 1;
@@ -67,11 +70,11 @@ pub struct VolumeProfileStyle {
     pub value_area_percent: f32,
     /// Split each row into bullish (`close >= open`) and bearish (`close < open`) segments.
     pub show_up_down_split: bool,
-    /// Draw a solid horizontal line at the Point of Control (POC).
+    /// Draw a horizontal line at the Point of Control (POC).
     pub show_poc_line: bool,
     /// Highlight Value Area rows with [`Self::value_area_alpha`] vs [`Self::outside_area_alpha`].
     pub show_value_area: bool,
-    /// Draw dashed horizontal boundary lines at Value Area High (VAH) and Low (VAL).
+    /// Draw horizontal boundary lines at Value Area High (VAH) and Low (VAL).
     pub show_value_area_lines: bool,
     /// Emit a right value-axis pill tag for the POC price (`VisibleRange` and `Range` scopes).
     ///
@@ -86,6 +89,14 @@ pub struct VolumeProfileStyle {
     pub poc_color: Option<Color>,
     /// Optional explicit VAH/VAL boundary color (`None` uses `ctx.palette().muted_text`).
     pub value_area_line_color: Option<Color>,
+    /// Stroke width for the POC line in logical pixels (must be finite and `> 0.0`).
+    pub poc_line_width: f32,
+    /// Stroke pattern for the POC line.
+    pub poc_line_pattern: LinePattern,
+    /// Stroke width for VAH/VAL boundary lines in logical pixels (must be finite and `> 0.0`).
+    pub value_area_line_width: f32,
+    /// Stroke pattern for VAH/VAL boundary lines.
+    pub value_area_line_pattern: LinePattern,
     /// Opacity (`0..=255`) applied to rows inside the Value Area.
     pub value_area_alpha: u8,
     /// Opacity (`0..=255`) applied to rows outside the Value Area.
@@ -109,6 +120,13 @@ impl Default for VolumeProfileStyle {
             down_color: None,
             poc_color: None,
             value_area_line_color: None,
+            poc_line_width: 1.5,
+            poc_line_pattern: LinePattern::Solid,
+            value_area_line_width: 1.0,
+            value_area_line_pattern: LinePattern::Dashed {
+                dash: 4.0,
+                gap: 4.0,
+            },
             value_area_alpha: 135,
             outside_area_alpha: 55,
             row_gap: 1.0,
@@ -194,6 +212,41 @@ impl VolumeProfileStyle {
         self
     }
 
+    /// Sets [`Self::value_area_line_color`] and returns `self`.
+    #[must_use]
+    pub const fn with_value_area_line_color(mut self, color: Color) -> Self {
+        self.value_area_line_color = Some(color);
+        self
+    }
+
+    /// Sets [`Self::poc_line_width`] and returns `self`.
+    #[must_use]
+    pub const fn with_poc_line_width(mut self, width: f32) -> Self {
+        self.poc_line_width = width;
+        self
+    }
+
+    /// Sets [`Self::poc_line_pattern`] and returns `self`.
+    #[must_use]
+    pub const fn with_poc_line_pattern(mut self, pattern: LinePattern) -> Self {
+        self.poc_line_pattern = pattern;
+        self
+    }
+
+    /// Sets [`Self::value_area_line_width`] and returns `self`.
+    #[must_use]
+    pub const fn with_value_area_line_width(mut self, width: f32) -> Self {
+        self.value_area_line_width = width;
+        self
+    }
+
+    /// Sets [`Self::value_area_line_pattern`] and returns `self`.
+    #[must_use]
+    pub const fn with_value_area_line_pattern(mut self, pattern: LinePattern) -> Self {
+        self.value_area_line_pattern = pattern;
+        self
+    }
+
     /// Sets [`Self::row_gap`] and returns `self`.
     #[must_use]
     pub const fn with_row_gap(mut self, gap: f32) -> Self {
@@ -201,7 +254,13 @@ impl VolumeProfileStyle {
         self
     }
 
-    fn validate(&self) -> Result<(), OverlayError> {
+    /// Validates all numeric style fields and line patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if any count, ratio, percentage, gap, line
+    /// width, or dash pattern is invalid.
+    pub fn validate(&self) -> Result<(), OverlayError> {
         validate_count(
             "volume_profile.row_count",
             self.row_count,
@@ -220,6 +279,13 @@ impl VolumeProfileStyle {
             0.0,
             100.0,
         )?;
+        validate_positive("volume_profile.poc_line_width", self.poc_line_width)?;
+        validate_line_pattern(self.poc_line_pattern)?;
+        validate_positive(
+            "volume_profile.value_area_line_width",
+            self.value_area_line_width,
+        )?;
+        validate_line_pattern(self.value_area_line_pattern)?;
         validate_range("volume_profile.row_gap", self.row_gap, 0.0, f32::MAX)?;
         Ok(())
     }
@@ -576,6 +642,7 @@ impl VolumeProfileScratch {
 #[derive(Debug, Clone)]
 pub struct VolumeProfilePrimitive {
     pane: PaneId,
+    visible: bool,
     scope: VolumeProfileScope,
     session_prefix_max_end: Vec<i64>,
     placement: VolumeProfilePlacement,
@@ -597,6 +664,7 @@ impl VolumeProfilePrimitive {
     pub fn new() -> Self {
         Self {
             pane: PaneId::Main,
+            visible: true,
             scope: VolumeProfileScope::VisibleRange,
             session_prefix_max_end: Vec::new(),
             placement: VolumeProfilePlacement::Right,
@@ -623,6 +691,18 @@ impl VolumeProfilePrimitive {
     #[must_use]
     pub fn pane(&self) -> &PaneId {
         &self.pane
+    }
+
+    /// Returns whether this volume profile overlay is visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows or hides this volume profile histogram, boundary lines, and POC
+    /// axis tag.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Returns the active aggregation scope.
@@ -981,16 +1061,19 @@ impl VolumeProfilePrimitive {
                 .value_area_line_color
                 .map(|c| ctx.resolve_color(c))
                 .unwrap_or(ctx.palette().muted_text);
-            let pattern = LinePattern::Dashed {
-                dash: 4.0,
-                gap: 4.0,
-            };
             for price in [snapshot.value_area_high, snapshot.value_area_low] {
                 if let Some(y) = ctx.value_to_y(price)
                     && y.is_finite()
                 {
                     paint_horizontal_line(
-                        window, span_left, span_right, y, 1.0, pattern, va_color, ctx,
+                        window,
+                        span_left,
+                        span_right,
+                        y,
+                        self.style.value_area_line_width,
+                        self.style.value_area_line_pattern,
+                        va_color,
+                        ctx,
                     );
                 }
             }
@@ -1005,8 +1088,8 @@ impl VolumeProfilePrimitive {
                 span_left,
                 span_right,
                 poc_y,
-                1.5,
-                LinePattern::Solid,
+                self.style.poc_line_width,
+                self.style.poc_line_pattern,
                 self.poc_color(ctx),
                 ctx,
             );
@@ -1051,6 +1134,9 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, _cx: &mut App) {
+        if !self.visible {
+            return;
+        }
         let model = ctx.model();
         let visible = ctx.visible_range();
         if model.is_scalar_main() || visible.is_empty() {
@@ -1138,7 +1224,7 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        if !self.style.show_poc_axis_tag {
+        if !self.visible || !self.style.show_poc_axis_tag {
             return;
         }
         let Some(snapshot) = self.single_snapshot_for_ctx(ctx) else {
@@ -1156,7 +1242,7 @@ impl Primitive for VolumeProfilePrimitive {
     }
 
     fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        if !self.style.show_poc_axis_tag {
+        if !self.visible || !self.style.show_poc_axis_tag {
             return;
         }
         let Some(snapshot) = self.single_snapshot_for_ctx(ctx) else {

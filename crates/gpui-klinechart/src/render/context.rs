@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 
-use gpui_kit::{Bounds, FontWeight, Hsla, Pixels, ShapedLine, Window};
+use gpui_kit::{Bounds, FontWeight, Hsla, Pixels, Point, ShapedLine, Window};
 use gpui_klinechart_core::{
     ChartModel, TimeProjection, ValueConstraint, ValueProjection, ValueScaleMode,
 };
 
 use crate::layout::PaneRect;
-use crate::pane::{PaneAxis, PaneId};
+use crate::pane::{PaneAxis, PaneId, ValueScaleId};
 pub use crate::primitive::SeriesFrame;
 use crate::primitive::{Primitive, PrimitiveScope, RenderPalette, SeriesList};
+use crate::runtime::crosshair::ResolvedCrosshair;
 use crate::runtime::overlay::PrimitiveEntry;
 use crate::runtime::series::ExternalSeriesEntry;
 use crate::style::{BarColorOverride, ChartStyle, Color, MainSeriesStyle, SeriesStyle};
@@ -76,6 +77,16 @@ impl<'a> PrimitiveFrame<'a> {
     }
 }
 
+/// Precomputed projection and tick metadata for one secondary (`Left` or
+/// `Overlay`) scale in the current paint pass.
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedExtraScale {
+    pub(super) projection: Option<ValueProjection>,
+    pub(super) proj_h: f64,
+    pub(super) bottom_inset: f64,
+    pub(super) value_step: f64,
+}
+
 /// Precomputed per-pane geometry, projection, and formatting metadata for one
 /// paint pass. Eliminates repeated projection/step calculation and eliminates
 /// all `if pane == 0` branches across renderers.
@@ -84,6 +95,7 @@ pub(super) struct ResolvedPane {
     pub(super) rect: PaneRect,
     pub(super) bounds: Bounds<Pixels>,
     pub(super) axis_bounds: Bounds<Pixels>,
+    pub(super) left_axis_bounds: Option<Bounds<Pixels>>,
     pub(super) projection: Option<ValueProjection>,
     pub(super) proj_h: f64,
     pub(super) bottom_inset: f64,
@@ -92,6 +104,7 @@ pub(super) struct ResolvedPane {
     pub(super) value_step: f64,
     pub(super) non_negative: bool,
     pub(super) is_primary: bool,
+    pub(super) extra_scale_start: usize,
 }
 
 /// Zero-allocation borrowed view of external series shared between
@@ -121,7 +134,14 @@ impl<'a> SeriesSource<'a> {
         self,
         pane_slot: usize,
         panes: &[PaneAxis],
-        mut visit: impl FnMut(usize, ValueConstraint, ScalarSlice<'a>, SeriesStyle, &'a [Option<Color>]),
+        mut visit: impl FnMut(
+            usize,
+            &'a ValueScaleId,
+            ValueConstraint,
+            ScalarSlice<'a>,
+            SeriesStyle,
+            &'a [Option<Color>],
+        ),
     ) {
         match self {
             Self::Runtime(entries) => {
@@ -135,6 +155,7 @@ impl<'a> SeriesSource<'a> {
                     };
                     visit(
                         index,
+                        &entry.value_scale,
                         entry.series.constraint(),
                         slice,
                         entry.style,
@@ -157,6 +178,7 @@ impl<'a> SeriesSource<'a> {
                     };
                     visit(
                         index,
+                        frame.value_scale,
                         frame.constraint,
                         slice,
                         frame.style,
@@ -241,10 +263,12 @@ fn resolve_pane_slot(pane: &PaneId, panes: &[PaneAxis]) -> Option<usize> {
 /// value axis.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PlotLayout {
+    pub(super) x0: f64,
     pub(super) plot_x: f64,
     pub(super) plot_y: f64,
     pub(super) plot_w: f64,
     pub(super) plot_right: f64,
+    pub(super) left_axis_w: f64,
     pub(super) axis_w: f64,
 }
 
@@ -256,6 +280,7 @@ pub(super) struct RenderContext<'a> {
     pub(super) series_colors: Option<&'a [ResolvedSeriesColors]>,
     pub(super) pane_axes: &'a [PaneAxis],
     pub(super) panes: &'a [ResolvedPane],
+    pub(super) extra_scales: &'a [ResolvedExtraScale],
     pub(super) main_pane_slot: Option<usize>,
     pub(super) pane_bounds: &'a [Bounds<Pixels>],
     pub(super) stack_bounds: Bounds<Pixels>,
@@ -268,7 +293,12 @@ pub(super) struct RenderContext<'a> {
     pub(super) down_wick: Hsla,
     pub(super) up_border: Option<Hsla>,
     pub(super) down_border: Option<Hsla>,
+    pub(super) pane_separator_color: Hsla,
+    pub(super) flat_candle: Option<Hsla>,
     pub(super) crosshair_color: Hsla,
+    pub(super) crosshair_label_background: Hsla,
+    pub(super) crosshair_label_text: Hsla,
+    pub(super) last_price_line_color: Option<Hsla>,
     pub(super) layout: PlotLayout,
     pub(super) stack_bottom: f64,
     pub(super) sf: f64,
@@ -281,6 +311,9 @@ pub(super) struct RenderContext<'a> {
     pub(super) primitives: PrimitiveSource<'a>,
     pub(super) primitive_series: &'a dyn SeriesList,
     pub(super) crosshair_index: Option<usize>,
+    pub(super) resolved_crosshair: Option<ResolvedCrosshair>,
+    pub(super) crosshair_pinned: bool,
+    pub(super) cursor_position: Option<Point<Pixels>>,
     pub(super) enable_conflation: bool,
 }
 
@@ -308,12 +341,27 @@ impl RenderContext<'_> {
         weight: FontWeight,
         font_family: &str,
     ) -> ShapedLine {
+        let tabular_nums = self.style.tabular_nums;
         if let Some(cache) = self.text_cache {
-            cache
-                .borrow_mut()
-                .shape(window, text, font_size, color, weight, font_family)
+            cache.borrow_mut().shape(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         } else {
-            shape_line_uncached(window, text, font_size, color, weight, font_family)
+            shape_line_uncached(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         }
     }
 }

@@ -27,5 +27,5 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support", "driver"] }
 serde_json.workspace = true

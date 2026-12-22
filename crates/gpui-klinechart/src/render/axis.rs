@@ -3,21 +3,23 @@
 use std::cell::RefCell;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, FontWeight, Hsla, Pixels, TextAlign, Window, fill, point, px, size,
+    App, Bounds, ContentMask, Corners, FontWeight, Hsla, Pixels, TextAlign, Window, fill, point,
+    px, size,
 };
 use gpui_klinechart_core::{ChartModel, ValueConstraint, ValueProjection, ValueSeries};
 
 use crate::layout::{pane_effective_height, pane_rects_into, quantize_value_axis_width};
-use crate::pane::{PaneAxis, main_pane_is_non_negative, main_pane_last_value};
+use crate::pane::{PaneAxis, ValueScaleId, main_pane_is_non_negative, main_pane_last_value};
 use crate::primitive::{last_price_tag_height, value_axis_tag_height};
 use crate::runtime::ChartRuntime;
 use crate::style::{ChartStyle, MainSeriesStyle, format_pane_label, value_tick_metrics};
 
 use super::cache::{TextShapeCache, shape_line_uncached};
 use super::context::{RenderContext, to_hsla};
-use super::draw::{paint_text, paint_text_aligned};
+use super::draw::{paint_styled_line, paint_text, paint_text_aligned};
 use super::frame::ChartFrame;
 
+#[allow(clippy::too_many_arguments)]
 fn measure_label_width(
     window: &mut Window,
     text: &str,
@@ -25,15 +27,28 @@ fn measure_label_width(
     color: Hsla,
     weight: FontWeight,
     font_family: &str,
+    tabular_nums: bool,
     text_cache: Option<&RefCell<TextShapeCache>>,
 ) -> f64 {
     let shaped = match text_cache {
-        Some(cache) => {
-            cache
-                .borrow_mut()
-                .shape(window, text, font_size, color, weight, font_family)
-        }
-        None => shape_line_uncached(window, text, font_size, color, weight, font_family),
+        Some(cache) => cache.borrow_mut().shape(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        ),
+        None => shape_line_uncached(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        ),
     };
     f32::from(shaped.width) as f64
 }
@@ -114,6 +129,7 @@ fn measure_optimal_value_axis_width(
                 text_color,
                 FontWeight::NORMAL,
                 &style.font_family,
+                style.tabular_nums,
                 text_cache,
             ));
         }
@@ -139,6 +155,7 @@ fn measure_optimal_value_axis_width(
                 text_color,
                 FontWeight::BOLD,
                 &style.font_family,
+                style.tabular_nums,
                 text_cache,
             ));
             if let Some(sub) = last_price_subtitle {
@@ -150,6 +167,7 @@ fn measure_optimal_value_axis_width(
                     text_color,
                     FontWeight::MEDIUM,
                     &style.font_family,
+                    style.tabular_nums,
                     text_cache,
                 ));
             }
@@ -198,6 +216,115 @@ pub(super) fn measure_frame_value_axis_width(
     )
 }
 
+fn measure_optimal_left_value_axis_width(
+    style: &ChartStyle,
+    panes: &[PaneAxis],
+    stack_height: f64,
+    text_cache: Option<&RefCell<TextShapeCache>>,
+    window: &mut Window,
+) -> f64 {
+    if !stack_height.is_finite() || stack_height <= 0.0 || panes.is_empty() {
+        return crate::layout::DEFAULT_VALUE_AXIS_WIDTH;
+    }
+    let font_size = style.label_font_size;
+    let text_color = to_hsla(style.muted_text);
+    let (mark_height, edge_margin) = value_tick_metrics(style);
+    let mut rects = Vec::new();
+    pane_rects_into(0.0, stack_height, panes, &mut rects);
+    let mut ticks = Vec::new();
+    let mut max_w = 0.0_f64;
+    let mut digit_buf = String::with_capacity(24);
+
+    for (axis, rect) in panes.iter().zip(rects.iter().copied()) {
+        let Some(sec) = axis.secondary_scale(&ValueScaleId::Left) else {
+            continue;
+        };
+        let (proj_h, bottom_inset) = pane_effective_height(
+            rect.height,
+            sec.all_non_negative,
+            sec.scale.is_inverted(),
+            sec.scale.mode(),
+            sec.scale.min(),
+            font_size,
+        );
+        let bottom_margin = if bottom_inset > 0.0 { 0.0 } else { edge_margin };
+        let min_move = sec.min_move(style.value_min_move);
+        sec.scale.ticks_with_edge_margins_into(
+            proj_h,
+            mark_height,
+            min_move,
+            edge_margin,
+            bottom_margin,
+            &mut ticks,
+        );
+        let step = if ticks.len() >= 2 {
+            tick_step_from(&ticks)
+        } else {
+            sec.scale.tick_step(proj_h, mark_height, min_move)
+        };
+        let mode = sec.scale.mode();
+        let base = sec.scale.base();
+        for &tick in &ticks {
+            let label = format_pane_label(
+                tick,
+                step,
+                mode,
+                base,
+                style.value_min_move,
+                sec.value_format.as_ref(),
+                style.value_formatter.as_ref(),
+            );
+            digit_buf.clear();
+            for ch in label.chars() {
+                digit_buf.push(if ch.is_ascii_digit() { '8' } else { ch });
+            }
+            max_w = max_w.max(measure_label_width(
+                window,
+                &digit_buf,
+                font_size,
+                text_color,
+                FontWeight::NORMAL,
+                &style.font_family,
+                style.tabular_nums,
+                text_cache,
+            ));
+        }
+    }
+
+    quantize_value_axis_width(max_w)
+}
+
+pub(crate) fn measure_runtime_left_value_axis_width(
+    state: &ChartRuntime,
+    text_cache: &RefCell<TextShapeCache>,
+    window: &mut Window,
+) -> f64 {
+    let Some((_, _, _, stack_height)) = state.plot_area() else {
+        return state.left_value_axis_width;
+    };
+    measure_optimal_left_value_axis_width(
+        &state.style,
+        &state.panes,
+        stack_height,
+        Some(text_cache),
+        window,
+    )
+}
+
+pub(super) fn measure_frame_left_value_axis_width(
+    frame: &ChartFrame<'_>,
+    stack_height: f64,
+    window: &mut Window,
+) -> f64 {
+    measure_optimal_left_value_axis_width(
+        frame.style,
+        frame.panes,
+        stack_height,
+        frame.text_cache,
+        window,
+    )
+}
+
 pub(super) fn tick_step_from(ticks: &[f64]) -> f64 {
     let step = ticks
         .windows(2)
@@ -221,8 +348,9 @@ pub(super) fn paint_axes(
 ) {
     let layout = ctx.layout;
     let show_axis = ctx.style.show_value_axis && layout.axis_w > 0.0;
+    let show_left_axis = ctx.style.show_value_axis && layout.left_axis_w > 0.0;
     if show_axis {
-        // Vertical value-axis border line (crisp 1 physical pixel).
+        // Vertical right value-axis border line (crisp 1 physical pixel).
         let border_x = ctx.snap(layout.plot_right);
         let stack_height = (ctx.stack_bottom - layout.plot_y).max(0.0);
         window.paint_quad(fill(
@@ -233,54 +361,107 @@ pub(super) fn paint_axes(
             ctx.palette.border,
         ));
     }
-    if !ctx.style.show_horizontal_grid && !show_axis {
+    if show_left_axis {
+        // Vertical left value-axis border line (crisp 1 physical pixel).
+        let border_x = ctx.snap(layout.plot_x - ctx.hairline);
+        let stack_height = (ctx.stack_bottom - layout.plot_y).max(0.0);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(border_x as f32), px(layout.plot_y as f32)),
+                size(px(ctx.hairline as f32), px(stack_height as f32)),
+            ),
+            ctx.palette.border,
+        ));
+    }
+    if !ctx.style.show_horizontal_grid && !show_axis && !show_left_axis {
         return;
     }
 
     let (mark_height, edge_margin) = value_tick_metrics(ctx.style);
     for (axis, resolved) in ctx.pane_axes.iter().zip(ctx.panes.iter()) {
-        let Some(ref projection) = resolved.projection else {
-            continue;
-        };
-        let bottom_margin = if resolved.bottom_inset > 0.0 {
-            0.0
-        } else {
-            edge_margin
-        };
-        let min_move = axis.min_move(ctx.style.value_min_move);
-        axis.scale.ticks_with_edge_margins_into(
-            resolved.proj_h,
-            mark_height,
-            min_move,
-            edge_margin,
-            bottom_margin,
-            ticks_buf,
-        );
-        let step = if ticks_buf.len() >= 2 {
-            tick_step_from(ticks_buf)
-        } else {
-            resolved.value_step
-        };
-        paint_axis_ticks(
-            window,
-            cx,
-            ticks_buf,
-            resolved.rect.top,
-            resolved.rect.height,
-            projection,
-            ctx,
-            |tick| {
+        if let Some(ref projection) = resolved.projection {
+            let bottom_margin = if resolved.bottom_inset > 0.0 {
+                0.0
+            } else {
+                edge_margin
+            };
+            let min_move = axis.min_move(ctx.style.value_min_move);
+            axis.scale.ticks_with_edge_margins_into(
+                resolved.proj_h,
+                mark_height,
+                min_move,
+                edge_margin,
+                bottom_margin,
+                ticks_buf,
+            );
+            let step = if ticks_buf.len() >= 2 {
+                tick_step_from(ticks_buf)
+            } else {
+                resolved.value_step
+            };
+            paint_axis_ticks(
+                window,
+                cx,
+                ticks_buf,
+                resolved.rect.top,
+                resolved.rect.height,
+                projection,
+                ctx,
+                |tick| {
+                    format_pane_label(
+                        tick,
+                        step,
+                        resolved.scale_mode,
+                        resolved.scale_base,
+                        ctx.style.value_min_move,
+                        axis.value_format.as_ref(),
+                        ctx.style.value_formatter.as_ref(),
+                    )
+                },
+            );
+        }
+
+        if show_left_axis
+            && let Some(left_bounds) = resolved.left_axis_bounds
+            && let Some((sec_idx, sec)) = axis
+                .extra_scales
+                .iter()
+                .enumerate()
+                .find(|(_, sec)| sec.id.is_left())
+            && let Some(extra) = ctx.extra_scales.get(resolved.extra_scale_start + sec_idx)
+            && let Some(ref left_proj) = extra.projection
+        {
+            let bottom_margin = if extra.bottom_inset > 0.0 {
+                0.0
+            } else {
+                edge_margin
+            };
+            let min_move = sec.min_move(ctx.style.value_min_move);
+            sec.scale.ticks_with_edge_margins_into(
+                extra.proj_h,
+                mark_height,
+                min_move,
+                edge_margin,
+                bottom_margin,
+                ticks_buf,
+            );
+            let step = if ticks_buf.len() >= 2 {
+                tick_step_from(ticks_buf)
+            } else {
+                extra.value_step
+            };
+            paint_left_axis_ticks(window, cx, ticks_buf, left_bounds, left_proj, ctx, |tick| {
                 format_pane_label(
                     tick,
                     step,
-                    resolved.scale_mode,
-                    resolved.scale_base,
+                    sec.scale.mode(),
+                    sec.scale.base(),
                     ctx.style.value_min_move,
-                    axis.value_format.as_ref(),
+                    sec.value_format.as_ref(),
                     ctx.style.value_formatter.as_ref(),
                 )
-            },
-        );
+            });
+        }
     }
 }
 
@@ -304,13 +485,15 @@ fn paint_axis_ticks(
                 continue;
             };
             let yy = ctx.snap(y);
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(layout.plot_x as f32), px(yy as f32)),
-                    size(px(layout.plot_w as f32), px(ctx.hairline as f32)),
-                ),
+            paint_styled_line(
+                window,
+                (layout.plot_x, yy),
+                (layout.plot_right, yy),
+                1.0,
+                ctx.style.grid_line_pattern,
                 ctx.palette.grid_line,
-            ));
+                ctx.hairline,
+            );
         }
     }
     if !ctx.style.show_value_axis || layout.axis_w <= 0.0 {
@@ -355,6 +538,59 @@ fn paint_axis_ticks(
     );
 }
 
+fn paint_left_axis_ticks(
+    window: &mut Window,
+    cx: &mut App,
+    ticks: &[f64],
+    axis_bounds: Bounds<Pixels>,
+    projection: &ValueProjection,
+    ctx: &RenderContext<'_>,
+    format: impl Fn(f64) -> String,
+) {
+    let layout = ctx.layout;
+    let font_size = ctx.style.label_font_size;
+    let label_y_offset = f64::from(font_size) * 0.62;
+    let right_edge = (layout.plot_x - 7.0) as f32;
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: axis_bounds,
+        }),
+        |window| {
+            for &tick in ticks {
+                let Some(y) = projection.value_to_y(tick) else {
+                    continue;
+                };
+                let yy = ctx.snap(y);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px((layout.plot_x - 4.0) as f32), px(yy as f32)),
+                        size(px(4.0), px(ctx.hairline as f32)),
+                    ),
+                    ctx.palette.border,
+                ));
+                let label = format(tick);
+                let shaped = ctx.shape_label(
+                    window,
+                    &label,
+                    font_size,
+                    ctx.palette.muted_text,
+                    FontWeight::NORMAL,
+                    &ctx.style.font_family,
+                );
+                let text_x = right_edge - f32::from(shaped.width);
+                let _ = shaped.paint(
+                    point(px(text_x), px((yy - label_y_offset) as f32)),
+                    px(font_size * 1.25),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        },
+    );
+}
+
 pub(super) fn paint_last_price(window: &mut Window, cx: &mut App, ctx: &RenderContext<'_>) {
     if !ctx.main_series_visible {
         return;
@@ -367,11 +603,15 @@ pub(super) fn paint_last_price(window: &mut Window, cx: &mut App, ctx: &RenderCo
     }
     let layout = ctx.layout;
     let (last_value, base_color) = match ctx.main_series_style {
-        MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => {
+        MainSeriesStyle::Candlestick
+        | MainSeriesStyle::HollowCandlestick
+        | MainSeriesStyle::OhlcBar => {
             let Some(last_bar) = ctx.model.view_last_bar() else {
                 return;
             };
-            let color = if last_bar.close >= last_bar.open {
+            let color = if last_bar.close == last_bar.open {
+                ctx.style.flat_candle.unwrap_or(ctx.style.up_candle)
+            } else if last_bar.close > last_bar.open {
                 ctx.style.up_candle
             } else {
                 ctx.style.down_candle
@@ -409,19 +649,23 @@ pub(super) fn paint_last_price(window: &mut Window, cx: &mut App, ctx: &RenderCo
     let color = to_hsla(base_color);
     let yy = ctx.snap(last_y);
     if show_line {
-        let line_color = to_hsla(base_color.with_alpha(ctx.style.last_price_line_alpha));
+        let line_color = ctx
+            .last_price_line_color
+            .unwrap_or_else(|| to_hsla(base_color.with_alpha(ctx.style.last_price_line_alpha)));
         window.with_content_mask(
             Some(ContentMask {
                 bounds: primary.bounds,
             }),
             |window| {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(layout.plot_x as f32), px(yy as f32)),
-                        size(px(layout.plot_w as f32), px(ctx.hairline as f32)),
-                    ),
+                paint_styled_line(
+                    window,
+                    (layout.plot_x, yy),
+                    (layout.plot_right, yy),
+                    ctx.style.last_price_line_width,
+                    ctx.style.last_price_line_pattern,
                     line_color,
-                ));
+                    ctx.hairline,
+                );
             },
         );
     }
@@ -479,6 +723,7 @@ fn paint_last_price_tag(
             axis_bounds,
             background,
             foreground,
+            0.0,
             ctx,
         );
         return;
@@ -537,6 +782,7 @@ pub(super) fn paint_value_tag(
     axis_bounds: Bounds<Pixels>,
     background: Hsla,
     foreground: Hsla,
+    corner_radius: f32,
     ctx: &RenderContext<'_>,
 ) {
     let layout = ctx.layout;
@@ -550,13 +796,17 @@ pub(super) fn paint_value_tag(
             bounds: axis_bounds,
         }),
         |window| {
-            window.paint_quad(fill(
+            let mut quad = fill(
                 Bounds::new(
                     point(px(badge_x as f32), px(badge_y as f32)),
                     size(px(badge_w as f32), px(badge_h as f32)),
                 ),
                 background,
-            ));
+            );
+            if corner_radius > 0.0 {
+                quad.corner_radii = Corners::all(px(corner_radius));
+            }
+            window.paint_quad(quad);
             let text_y = centered_text_y(badge_y, badge_h, font_size);
             paint_text(
                 window,

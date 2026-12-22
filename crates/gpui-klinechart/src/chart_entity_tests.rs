@@ -1903,7 +1903,8 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
         window.change_modifiers(Modifiers::default(), cx);
         window.render_frame(cx);
 
-        // 5. Shift temporary magnet in Normal mode while focused and hovering stationary.
+        // 5. Cmd/Ctrl temporary magnet in Normal mode while focused and hovering stationary.
+        // Shift must NOT engage temporary magnet snapping (reserved for line-drawing axis lock).
         chart.update(cx, |chart, cx| {
             chart.set_crosshair_mode(CrosshairMode::Normal, cx);
         });
@@ -1911,13 +1912,13 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
         window.pointer_down(near_pt, MouseButton::Left, cx);
         window.pointer_up(near_pt, MouseButton::Left, cx);
         window.render_frame(cx);
-        assert!(!chart.read(cx).shift_magnet_active());
+        assert!(!chart.read(cx).temporary_magnet_active());
         assert_eq!(
             chart.read(cx).effective_crosshair_mode(),
             CrosshairMode::Normal
         );
-        let before_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((before_shift - bar.close).abs() > 1e-4);
+        let before_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((before_magnet - bar.close).abs() > 1e-4);
 
         window.change_modifiers(
             Modifiers {
@@ -1927,23 +1928,53 @@ fn entity_crosshair_modes_and_shift_temporary_magnet_work_end_to_end(cx: &mut Te
             cx,
         );
         window.render_frame(cx);
-        assert!(chart.read(cx).shift_magnet_active());
-        assert_eq!(
-            chart.read(cx).effective_crosshair_mode(),
-            CrosshairMode::Magnet
-        );
-        let during_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((during_shift - bar.close).abs() < 1e-9);
-
-        window.change_modifiers(Modifiers::default(), cx);
-        window.render_frame(cx);
-        assert!(!chart.read(cx).shift_magnet_active());
+        assert!(!chart.read(cx).temporary_magnet_active());
         assert_eq!(
             chart.read(cx).effective_crosshair_mode(),
             CrosshairMode::Normal
         );
-        let after_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
-        assert!((after_shift - bar.close).abs() > 1e-4);
+        let during_shift = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_shift - bar.close).abs() > 1e-4);
+
+        // Non-secondary modifier (Ctrl on macOS, Cmd on Windows/Linux) must NOT
+        // engage temporary magnet snapping to avoid misleading macOS Ctrl+Click
+        // users whose clicks AppKit/GPUI converts into right-click ContextMenu.
+        let non_secondary = if cx.platform_info().is_mac() {
+            Modifiers::control()
+        } else {
+            Modifiers::super_key()
+        };
+        let secondary = Modifiers::secondary_key(cx);
+
+        window.change_modifiers(non_secondary, cx);
+        window.render_frame(cx);
+        assert!(!chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Normal
+        );
+        let during_non_secondary = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_non_secondary - bar.close).abs() > 1e-4);
+
+        window.change_modifiers(secondary, cx);
+        window.render_frame(cx);
+        assert!(chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Magnet
+        );
+        let during_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((during_magnet - bar.close).abs() < 1e-9);
+
+        window.change_modifiers(Modifiers::default(), cx);
+        window.render_frame(cx);
+        assert!(!chart.read(cx).temporary_magnet_active());
+        assert_eq!(
+            chart.read(cx).effective_crosshair_mode(),
+            CrosshairMode::Normal
+        );
+        let after_magnet = events.borrow().last().unwrap().as_ref().unwrap().2;
+        assert!((after_magnet - bar.close).abs() > 1e-4);
     });
 }
 
@@ -3184,25 +3215,31 @@ fn entity_text_shape_cache_two_generation_keeps_hot_entries(cx: &mut TestAppCont
         let mut cache = TextShapeCache::new();
         let color = hsla(0.0, 0.0, 1.0, 1.0);
         let weight = FontWeight::NORMAL;
-        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont");
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", true);
+        // Distinct tabular_nums flag creates a separate cache entry.
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", false);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", false));
         // Push 600 cold labels -> rotates "HOT" into `previous`.
         for i in 0..600 {
             let s = format!("cold-a-{i}");
-            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont");
+            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont", true);
         }
         assert!(cache.len() <= 1024);
-        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
         // Touching "HOT" promotes it back into `current`!
-        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont");
-        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        let _ = cache.shape(window, "HOT", 12.0, color, weight, ".SystemUIFont", true);
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
+        assert!(!cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", false));
         // Push 350 more cold labels (current has 88 + 1 + 350 = 439 < 512) ->
         // "HOT" stays in `current` across 950 cold insertions within the 1024 cap.
         for i in 0..350 {
             let s = format!("cold-b-{i}");
-            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont");
+            let _ = cache.shape(window, &s, 12.0, color, weight, ".SystemUIFont", true);
         }
         assert!(cache.len() <= 1024);
-        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont"));
+        assert!(cache.contains_in_current("HOT", 12.0, color, weight, ".SystemUIFont", true));
     })
     .unwrap();
 }
@@ -4587,7 +4624,7 @@ fn occluded_sibling_overlay_clears_crosshair_suppresses_hit_and_emits_leave(
         // 4. Direct on_hover(false) with no drag clears pointer state and emits Leave once.
         events.borrow_mut().clear();
         chart.update(cx, |c, cx| {
-            let _ = c.state.borrow_mut().set_shift_magnet(true);
+            let _ = c.state.borrow_mut().set_temporary_magnet(true);
             c.on_hover(&false, window, cx);
         });
         assert_eq!(
@@ -4599,7 +4636,7 @@ fn occluded_sibling_overlay_clears_crosshair_suppresses_hit_and_emits_leave(
             assert!(!state.pointer.was_inside_bounds);
             assert_eq!(state.pointer.cursor_local, None);
             assert_eq!(state.pointer.hover_cursor, None);
-            assert!(!state.shift_magnet_active());
+            assert!(!state.temporary_magnet_active());
         }
         // Calling on_hover(false) again is a no-op with no duplicate Leave.
         events.borrow_mut().clear();
@@ -4874,4 +4911,2156 @@ fn symmetric_accessors_clear_bars_pane_padding_and_time_axis_tag_bounds_parity(
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_multi_value_scales_layout_autofit_projection_and_left_axis_interaction(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        ChartHitRegion, ChartPointerEvent, PointerAction, Primitive, PrimitivePaintContext,
+        PrimitiveScope, ValueFormat, ValueScaleId,
+    };
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    let left_bounds_seen: Rc<RefCell<Option<gpui_kit::Bounds<Pixels>>>> =
+        Rc::new(RefCell::new(None));
+    let left_y_seen: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+    let ovr_y_seen: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+    type LeftHit = (ChartHitRegion, Option<PaneId>, Option<f64>);
+    let left_region_seen: Rc<RefCell<Option<LeftHit>>> = Rc::new(RefCell::new(None));
+
+    struct ScaleProbe {
+        left_bounds: Rc<RefCell<Option<gpui_kit::Bounds<Pixels>>>>,
+        left_y: Rc<RefCell<Option<f64>>>,
+        ovr_y: Rc<RefCell<Option<f64>>>,
+    }
+
+    impl Primitive for ScaleProbe {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+
+        fn paint_plot(
+            &self,
+            ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            *self.left_bounds.borrow_mut() = ctx.left_value_axis_bounds();
+            *self.left_y.borrow_mut() = ctx.value_to_y_on(&ValueScaleId::Left, 5_000.0);
+            *self.ovr_y.borrow_mut() = ctx.value_to_y_on(&ValueScaleId::overlay("custom"), 50.0);
+        }
+    }
+
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        let initial_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        assert_eq!(f32::from(initial_rect.origin.x), 0.0);
+        let initial_right_range = chart.read(cx).pane_scale_range(&PaneId::Main).unwrap();
+
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(4_000.0 + i as f64 * 20.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(i as f64)))
+            .collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+
+        let ovr_id = ValueScaleId::overlay("custom");
+        let (left_sid, ovr_sid) = chart.update(cx, |c, cx| {
+            // Blank overlay scale id fails atomically.
+            let before_count = c.series_count();
+            assert_eq!(
+                c.try_add_series_on_scale(
+                    PaneId::Main,
+                    ValueScaleId::overlay("   "),
+                    left_series.clone(),
+                    theme_line(0),
+                    cx
+                ),
+                Err(ChartError::InvalidScaleId)
+            );
+            assert_eq!(c.series_count(), before_count);
+
+            // Unregistered scale query returns ValueScaleNotFound.
+            assert_eq!(
+                c.try_set_pane_scale_mode_for(
+                    &PaneId::Main,
+                    &ValueScaleId::Left,
+                    ValueScaleMode::Logarithmic,
+                    cx
+                ),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ValueScaleId::Left,
+                })
+            );
+
+            let left_sid = c
+                .try_add_series_on_scale(
+                    PaneId::Main,
+                    ValueScaleId::Left,
+                    left_series,
+                    theme_line(1),
+                    cx,
+                )
+                .unwrap();
+            let ovr_sid = c
+                .try_add_series_on_scale(
+                    PaneId::Main,
+                    ovr_id.clone(),
+                    ovr_series,
+                    theme_line(2),
+                    cx,
+                )
+                .unwrap();
+            assert_eq!(c.series_scale(left_sid), Some(ValueScaleId::Left));
+            assert_eq!(c.series_scale(ovr_sid), Some(ovr_id.clone()));
+
+            // Independent per-scale configuration does not disturb Right scale.
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Logarithmic,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_inverted_for(&PaneId::Main, &ValueScaleId::Left, true, cx)
+                .unwrap();
+            c.try_set_pane_value_format_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                Some(ValueFormat::volume()),
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_padding_for(&PaneId::Main, &ovr_id, Some(0.1), cx)
+                .unwrap();
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr_id, 0.0, 100.0, cx)
+                .unwrap();
+
+            let left_scale = c
+                .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                .unwrap();
+            assert_eq!(left_scale.mode(), ValueScaleMode::Logarithmic);
+            assert!(left_scale.is_inverted());
+
+            let ovr_scale = c.pane_scale_for(&PaneId::Main, &ovr_id).unwrap();
+            assert_eq!((ovr_scale.min(), ovr_scale.max()), (0.0, 100.0));
+
+            let region_seen = left_region_seen.clone();
+            c.set_on_pointer_event(Some(Rc::new(move |ev: &ChartPointerEvent| {
+                *region_seen.borrow_mut() = Some((ev.region, ev.pane.clone(), ev.value));
+                PointerAction::Propagate
+            })));
+            c.try_add_primitive(
+                Box::new(ScaleProbe {
+                    left_bounds: left_bounds_seen.clone(),
+                    left_y: left_y_seen.clone(),
+                    ovr_y: ovr_y_seen.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+            (left_sid, ovr_sid)
+        });
+
+        window.render_frame(cx);
+        let dual_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        let left_w = f32::from(dual_rect.origin.x) as f64;
+        assert!(
+            left_w > 0.0,
+            "expected active left axis strip, got {left_w}"
+        );
+        assert!(
+            f32::from(dual_rect.size.width) < f32::from(initial_rect.size.width),
+            "plot width should shrink when left axis appears"
+        );
+        // Right scale range must remain isolated from Left/Overlay series.
+        assert_eq!(
+            chart.read(cx).pane_scale_range(&PaneId::Main).unwrap(),
+            initial_right_range
+        );
+        let left_axis_bounds = left_bounds_seen.borrow().expect("left axis bounds");
+        assert!((f32::from(left_axis_bounds.size.width) as f64 - left_w).abs() < 1e-3);
+        let ctx_left_y = left_y_seen.borrow().expect("left value_to_y_on");
+        let ctx_ovr_y = ovr_y_seen.borrow().expect("overlay value_to_y_on");
+        let chart_left_y = chart
+            .read(cx)
+            .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 5_000.0)
+            .unwrap();
+        let chart_ovr_y = chart
+            .read(cx)
+            .value_to_y_for(&PaneId::Main, &ovr_id, 50.0)
+            .unwrap();
+        assert!((ctx_left_y - chart_left_y).abs() < 1e-6);
+        assert!((ctx_ovr_y - chart_ovr_y).abs() < 1e-6);
+        let roundtrip_ovr = chart
+            .read(cx)
+            .y_to_value_for(&PaneId::Main, &ovr_id, chart_ovr_y)
+            .unwrap();
+        assert!((roundtrip_ovr - 50.0).abs() < 1e-6);
+
+        // Hit-test & drag on LeftValueAxis scales Left independently of Right.
+        let left_mid_x = (left_w * 0.5) as f32;
+        let mid_y = 200.0_f32;
+        let before_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        window.pointer_down(point(px(left_mid_x), px(mid_y)), MouseButton::Left, cx);
+        assert_eq!(
+            left_region_seen.borrow().as_ref().map(|t| t.0),
+            Some(ChartHitRegion::LeftValueAxis)
+        );
+        window.pointer_move(
+            point(px(left_mid_x), px(mid_y + 80.0)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            point(px(left_mid_x), px(mid_y + 80.0)),
+            MouseButton::Left,
+            cx,
+        );
+        let after_drag_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        assert_ne!(
+            (before_left.min(), before_left.max()),
+            (after_drag_left.min(), after_drag_left.max())
+        );
+        assert_eq!(
+            chart.read(cx).is_pane_auto_scale_enabled(&PaneId::Main),
+            Some(true),
+            "dragging left axis must not disable right scale auto-fit"
+        );
+
+        // Double-click left axis resets Left scale back to auto-scale.
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(left_mid_x), px(mid_y)))
+                .with_count(2),
+            cx,
+        );
+        let reset_left = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        assert!((reset_left.min() - before_left.min()).abs() < 1e-6);
+        assert!((reset_left.max() - before_left.max()).abs() < 1e-6);
+
+        // Moving left series to Overlay removes the Left axis strip cleanly.
+        chart.update(cx, |c, cx| {
+            c.try_set_series_scale(left_sid, ovr_id.clone(), cx)
+                .unwrap();
+            assert_eq!(c.series_scale(left_sid), Some(ovr_id.clone()));
+            assert_eq!(c.series_scale(ovr_sid), Some(ovr_id.clone()));
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left), None);
+        });
+        window.render_frame(cx);
+        let restored_rect = chart
+            .read(cx)
+            .pane_rects()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.is_main())
+            .unwrap()
+            .1;
+        assert_eq!(f32::from(restored_rect.origin.x), 0.0);
+        assert!(left_bounds_seen.borrow().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_keyboard_navigation_respects_shift_modifiers_host_callback_and_option(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Modifiers;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+    let viewport_events = Rc::new(RefCell::new(Vec::<(f64, f64)>::new()));
+    let vp_cb = viewport_events.clone();
+    let consume_escape = Rc::new(RefCell::new(true));
+    let host_key_calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let host_calls_cb = host_key_calls.clone();
+    let consume_cb = consume_escape.clone();
+
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(10.0, cx).unwrap();
+            c.scroll_to_realtime(cx);
+            c.set_on_viewport_change(Some(Rc::new(move |s, o| {
+                vp_cb.borrow_mut().push((s, o));
+            })));
+            c.set_on_key_down(Some(Rc::new(move |ev| {
+                host_calls_cb.borrow_mut().push(ev.keystroke.key.clone());
+                *consume_cb.borrow() && ev.keystroke.key == "left"
+            })));
+        });
+        let send_key =
+            |window: &mut Window, key: &str, modifiers: Modifiers, cx: &mut gpui_kit::App| {
+                window.dispatch_event(
+                    gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke {
+                            modifiers,
+                            key: key.to_owned(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+
+        // Focus chart by clicking inside the plot.
+        window.pointer_down(point(px(300.0), px(200.0)), MouseButton::Left, cx);
+        window.pointer_up(point(px(300.0), px(200.0)), MouseButton::Left, cx);
+        window.render_frame(cx);
+
+        let before = chart.read(cx).visible_logical_range().unwrap();
+        let before_events = viewport_events.borrow().len();
+
+        // Host callback consumes "left" -> built-in pan must not run.
+        send_key(window, "left", Modifiers::default(), cx);
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before);
+        assert_eq!(
+            host_key_calls.borrow().last().map(String::as_str),
+            Some("left")
+        );
+
+        // Release host capture -> "left" pans left by 5 bars (default).
+        *consume_escape.borrow_mut() = false;
+        send_key(window, "left", Modifiers::default(), cx);
+        let after_left = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_left.1 - (before.1 - 5.0)).abs() < 1e-6);
+        assert!(viewport_events.borrow().len() > before_events);
+
+        // Shift+right pans right by exactly 1 bar.
+        send_key(
+            window,
+            "right",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let after_shift_right = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_shift_right.1 - (after_left.1 + 1.0)).abs() < 1e-6);
+
+        // ArrowRight pans right by 5 bars (clamped near realtime).
+        send_key(window, "arrowright", Modifiers::default(), cx);
+        let after_arrow_right = chart.read(cx).visible_logical_range().unwrap();
+        assert!(after_arrow_right.1 > after_shift_right.1);
+
+        // Ctrl/Cmd/Alt modifiers bypass built-in navigation.
+        let before_mod = chart.read(cx).visible_logical_range().unwrap();
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+        send_key(
+            window,
+            "left",
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_mod);
+
+        // "+" zooms in, "-" zooms out.
+        let spacing_before = chart.read(cx).visible_logical_range().unwrap();
+        let width_before = spacing_before.1 - spacing_before.0;
+        send_key(window, "=", Modifiers::default(), cx);
+        let after_zoom_in = chart.read(cx).visible_logical_range().unwrap();
+        assert!((after_zoom_in.1 - after_zoom_in.0) < width_before);
+        send_key(window, "-", Modifiers::default(), cx);
+        let after_zoom_out = chart.read(cx).visible_logical_range().unwrap();
+        assert!(((after_zoom_out.1 - after_zoom_out.0) - width_before).abs() < 1e-6);
+
+        // "home" scrolls to oldest bar (logical 0 at left edge), "end" returns to realtime.
+        send_key(window, "home", Modifiers::default(), cx);
+        let at_home = chart.read(cx).visible_logical_range().unwrap();
+        assert!(
+            at_home.0.abs() < 1e-6,
+            "expected bar 0 at left edge, got {at_home:?}"
+        );
+        send_key(window, "end", Modifiers::default(), cx);
+        let at_end = chart.read(cx).visible_logical_range().unwrap();
+        assert!((at_end.1 - before.1).abs() < 1e-6);
+
+        // Disabling enable_keyboard_navigation ignores navigation keys.
+        chart.update(cx, |c, cx| {
+            let opts = c.options().with_enable_keyboard_navigation(false);
+            c.try_set_options(opts, cx).unwrap();
+        });
+        send_key(window, "home", Modifiers::default(), cx);
+        let still_end = chart.read(cx).visible_logical_range().unwrap();
+        assert!((still_end.1 - at_end.1).abs() < 1e-6);
+    })
+    .unwrap();
+}
+
+#[test]
+fn scroll_delta_lines_calibration_clamps_high_line_heights() {
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, 2.0)), px(48.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, 40.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, -2.0)), px(10.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, -32.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(0.0, 100.0)), px(20.0));
+    assert_eq!(dx, 0.0);
+    assert_eq!(dy, 120.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(ScrollDelta::Lines(point(-100.0, 1.0)), px(f32::NAN));
+    assert_eq!(dx, -120.0);
+    assert_eq!(dy, 18.0);
+
+    let (dx, dy) = super::scroll_delta_pixels(
+        ScrollDelta::Lines(point(f32::NAN, f32::INFINITY)),
+        px(f32::INFINITY),
+    );
+    assert_eq!((dx, dy), (0.0, 0.0));
+
+    let (dx, dy) =
+        super::scroll_delta_pixels(ScrollDelta::Pixels(point(px(12.5), px(-7.5))), px(48.0));
+    assert_eq!((dx, dy), (12.5, -7.5));
+
+    let (dx, dy) = super::scroll_delta_pixels(
+        ScrollDelta::Pixels(point(px(f32::NAN), px(f32::NEG_INFINITY))),
+        px(18.0),
+    );
+    assert_eq!((dx, dy), (0.0, 0.0));
+}
+
+#[gpui_kit::test]
+fn entity_blank_left_axis_gutter_ignores_pointer_and_scroll(cx: &mut TestAppContext) {
+    use crate::ValueScaleId;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    win.update(cx, |_, window, cx| {
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(1_000.0 + i as f64 * 10.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let sub = PaneId::named("sub");
+        let mut sub_series = ValueSeries::new();
+        let sub_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(50.0 + i as f64 * 0.5)))
+            .collect();
+        sub_series.try_replace_all(&sub_pts).unwrap();
+
+        chart.update(cx, |c, cx| {
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series(sub_series, sub.clone(), theme_line(1), cx)
+                .unwrap();
+            c.try_set_bar_spacing(10.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let main_rect = rects.iter().find(|(p, _)| p.is_main()).unwrap().1;
+        let sub_rect = rects.iter().find(|(p, _)| *p == sub).unwrap().1;
+        let left_w = f32::from(main_rect.origin.x) as f64;
+        assert!(left_w > 0.0);
+
+        let gutter_x = left_w * 0.5;
+        let gutter_y =
+            (f32::from(sub_rect.origin.y) + f32::from(sub_rect.size.height) * 0.5) as f64;
+        let before_vp = chart.read(cx).visible_logical_range().unwrap();
+
+        {
+            let mut state = chart.read(cx).state.borrow_mut();
+            assert!(state.point_in_left_axis_strip((gutter_x, gutter_y)));
+            assert_eq!(state.left_axis_pane_at((gutter_x, gutter_y)), None);
+            state.pointer.cursor_local = Some((gutter_x, gutter_y));
+            assert_eq!(state.cursor_style(), CursorStyle::Arrow);
+            assert!(!state.begin_pointer_press((gutter_x, gutter_y), 1, 0.0));
+            assert!(state.pointer.drag.is_none());
+            assert!(!state.begin_pointer_press((gutter_x, gutter_y), 2, 10.0));
+            assert!(!state.scroll_wheel(Some((gutter_x, gutter_y)), 40.0, 40.0));
+            assert!(!state.scroll_wheel(Some((gutter_x, gutter_y)), f64::NAN, 10.0));
+        }
+
+        assert_eq!(chart.read(cx).visible_logical_range().unwrap(), before_vp);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_secondary_scale_auto_reset_and_base_api_symmetry(cx: &mut TestAppContext) {
+    use crate::ValueScaleId;
+
+    let harness = open_chart(cx);
+    let win: gpui_kit::AnyWindowHandle = harness.window.into();
+    let chart = harness.chart.clone();
+
+    win.update(cx, |_, window, cx| {
+        let bars = demo_bars();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(100.0 + i as f64 * 2.0)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let mut ovr_series = ValueSeries::new();
+        let ovr_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(200.0 + i as f64 * 5.0)))
+            .collect();
+        ovr_series.try_replace_all(&ovr_pts).unwrap();
+
+        let ovr = ValueScaleId::overlay("ovr");
+        chart.update(cx, |c, cx| {
+            assert_eq!(
+                c.try_set_pane_auto_scale_for(
+                    &PaneId::Main,
+                    &ValueScaleId::overlay("  "),
+                    true,
+                    cx
+                ),
+                Err(ChartError::InvalidScaleId)
+            );
+            assert_eq!(
+                c.try_reset_pane_scale_for(&PaneId::Main, &ValueScaleId::Left, cx),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ValueScaleId::Left,
+                })
+            );
+            assert_eq!(
+                c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, Some(250.0), cx),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ovr.clone(),
+                })
+            );
+
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series_on_scale(PaneId::Main, ovr.clone(), ovr_series, theme_line(1), cx)
+                .unwrap();
+
+            // Lock overlay range, then restore via try_set_pane_auto_scale_for(true).
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr, 0.0, 10_000.0, cx)
+                .unwrap();
+            let locked = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert_eq!((locked.min(), locked.max()), (0.0, 10_000.0));
+            c.try_set_pane_auto_scale_for(&PaneId::Main, &ovr, true, cx)
+                .unwrap();
+            let auto_restored = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert!(auto_restored.max() < 1_000.0);
+
+            // Lock again and restore via try_reset_pane_scale_for.
+            c.try_set_pane_scale_range_for(&PaneId::Main, &ovr, -500.0, 5_000.0, cx)
+                .unwrap();
+            c.try_reset_pane_scale_for(&PaneId::Main, &ovr, cx).unwrap();
+            let reset = c.pane_scale_for(&PaneId::Main, &ovr).unwrap();
+            assert!((reset.min() - auto_restored.min()).abs() < 1e-6);
+            assert!((reset.max() - auto_restored.max()).abs() < 1e-6);
+
+            // Explicit base override and clear on both Left and Overlay Percentage scales.
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Percentage,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, Some(150.0), cx)
+                .unwrap();
+            assert_eq!(
+                c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                    .unwrap()
+                    .base(),
+                150.0
+            );
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, None, cx)
+                .unwrap();
+            assert_eq!(
+                c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                    .unwrap()
+                    .base(),
+                100.0
+            );
+
+            c.try_set_pane_scale_mode_for(&PaneId::Main, &ovr, ValueScaleMode::IndexedTo100, cx)
+                .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, Some(300.0), cx)
+                .unwrap();
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ovr).unwrap().base(), 300.0);
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ovr, None, cx)
+                .unwrap();
+            assert_eq!(c.pane_scale_for(&PaneId::Main, &ovr).unwrap().base(), 200.0);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_layout_metrics_and_local_coords_with_nonzero_origin(cx: &mut TestAppContext) {
+    use crate::{ChartStyleOverrides, ValueScaleId};
+
+    struct OffsetHost {
+        chart: Entity<KLineChart>,
+    }
+    impl Render for OffsetHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("offset-host")
+                .test_support()
+                .size_full()
+                .pl(px(120.0))
+                .pt(px(80.0))
+                .child(div().w(px(600.0)).h(px(400.0)).child(self.chart.clone()))
+        }
+    }
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+    // Before layout, layout_metrics and local coordinate helpers return None.
+    cx.update(|cx| {
+        let c = chart.read(cx);
+        assert!(c.layout_metrics().is_none());
+        assert!(c.window_to_local(point(px(150.0), px(120.0))).is_none());
+        assert!(c.local_to_window(point(px(30.0), px(40.0))).is_none());
+        assert!(c.time_to_local_x(bars[0].timestamp).is_none());
+        assert!(c.logical_to_local_x(0.0).is_none());
+        assert!(c.local_x_to_logical(10.0).is_none());
+        assert!(c.local_x_to_time(10.0).is_none());
+        assert!(c.value_to_local_y(&PaneId::Main, 100.0).is_none());
+        assert!(c.local_y_to_value(&PaneId::Main, 50.0).is_none());
+        assert!(c.pane_at_local_y(50.0).is_none());
+    });
+
+    chart.update(cx, |c, cx| {
+        c.try_set_bars(&bars, 0.07, cx).unwrap();
+    });
+    let wc = chart.clone();
+    let window = cx.open_window(size(px(900.0), px(700.0)), move |_, _| OffsetHost {
+        chart: wc,
+    });
+    let wh: gpui_kit::AnyWindowHandle = window.into();
+    cx.update_window(wh, move |_, window, cx| {
+        window.render_frame(cx);
+        let c = chart.read(cx);
+        let m = c.layout_metrics().expect("layout metrics after prepaint");
+        let ox = f32::from(m.container_bounds.origin.x);
+        let oy = f32::from(m.container_bounds.origin.y);
+        assert!((ox - 120.0).abs() < 1e-3);
+        assert!((oy - 80.0).abs() < 1e-3);
+        assert!((f32::from(m.container_bounds.size.width) - 600.0).abs() < 1e-3);
+        assert!((f32::from(m.container_bounds.size.height) - 400.0).abs() < 1e-3);
+        assert!((f32::from(m.plot_bounds.origin.x)).abs() < 1e-3);
+        assert!((f32::from(m.plot_bounds.origin.y)).abs() < 1e-3);
+        assert!(m.value_axis_bounds.is_some());
+        assert!(m.left_value_axis_bounds.is_none());
+        assert!(m.time_axis_bounds.is_some());
+        assert_eq!(m.pane_rects.len(), 1);
+        assert_eq!(m.pane_rect(&PaneId::Main), Some(m.plot_bounds));
+        assert_eq!(m.pane_rect(&PaneId::named("missing")), None);
+
+        // Local <-> window round-trip and projection parity.
+        let win_pt = point(px(250.0), px(200.0));
+        let loc_pt = c.window_to_local(win_pt).unwrap();
+        assert!((f32::from(loc_pt.x) - 130.0).abs() < 1e-3);
+        assert!((f32::from(loc_pt.y) - 120.0).abs() < 1e-3);
+        let round_trip = c.local_to_window(loc_pt).unwrap();
+        assert!((f32::from(round_trip.x) - 250.0).abs() < 1e-3);
+        assert!((f32::from(round_trip.y) - 200.0).abs() < 1e-3);
+
+        let ts = bars[50].timestamp;
+        let wx = c.time_to_x(ts).unwrap();
+        let lx = c.time_to_local_x(ts).unwrap();
+        assert!(((wx - ox as f64) - lx).abs() < 1e-6);
+        assert!(
+            ((c.logical_to_x(50.0).unwrap() - ox as f64) - c.logical_to_local_x(50.0).unwrap())
+                .abs()
+                < 1e-6
+        );
+        assert!((c.x_to_logical(wx).unwrap() - c.local_x_to_logical(lx).unwrap()).abs() < 1e-6);
+        assert_eq!(c.x_to_time(wx), c.local_x_to_time(lx));
+
+        let wy = c.value_to_y(&PaneId::Main, 105.0).unwrap();
+        let ly = c.value_to_local_y(&PaneId::Main, 105.0).unwrap();
+        assert!(((wy - oy as f64) - ly).abs() < 1e-6);
+        assert!(
+            (c.y_to_value(&PaneId::Main, wy).unwrap()
+                - c.local_y_to_value(&PaneId::Main, ly).unwrap())
+            .abs()
+                < 1e-6
+        );
+        assert_eq!(c.pane_at_local_y(ly), Some(PaneId::Main));
+
+        // Add Left scale and subpane "rsi", then reorder "rsi" above Main.
+        let left_series = sma2_series(&bars);
+        let rsi_series = volume_series(&bars);
+        let rsi_id = PaneId::named("rsi");
+        chart.update(cx, |c, cx| {
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.try_add_series(rsi_series, rsi_id.clone(), theme_hist(), cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let c = chart.read(cx);
+        let m2 = c.layout_metrics().unwrap();
+        assert!(m2.left_value_axis_bounds.is_some());
+        assert!(f32::from(m2.plot_bounds.origin.x) > 0.0);
+        assert_eq!(
+            m2.pane_rects
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+            vec![PaneId::Main, rsi_id.clone()]
+        );
+        let left_wy = c
+            .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+            .unwrap();
+        let left_ly = c
+            .value_to_local_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+            .unwrap();
+        assert!(((left_wy - oy as f64) - left_ly).abs() < 1e-6);
+        assert!(
+            (c.y_to_value_for(&PaneId::Main, &ValueScaleId::Left, left_wy)
+                .unwrap()
+                - c.local_y_to_value_for(&PaneId::Main, &ValueScaleId::Left, left_ly)
+                    .unwrap())
+            .abs()
+                < 1e-6
+        );
+        let rsi_rect = m2.pane_rect(&rsi_id).unwrap();
+        assert_eq!(
+            c.pane_at_local_y((f32::from(rsi_rect.origin.y) + 5.0) as f64),
+            Some(rsi_id.clone())
+        );
+
+        chart.update(cx, |c, cx| {
+            c.try_move_pane(&rsi_id, 0, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let m3 = chart.read(cx).layout_metrics().unwrap();
+        assert_eq!(
+            m3.pane_rects
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+            vec![rsi_id, PaneId::Main]
+        );
+
+        // Hide value & time axes -> optional axis bounds become None.
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(
+                &ChartStyleOverrides::default()
+                    .with_show_value_axis(false)
+                    .with_show_time_axis(false),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        let m4 = chart.read(cx).layout_metrics().unwrap();
+        assert!(m4.value_axis_bounds.is_none());
+        assert!(m4.left_value_axis_bounds.is_none());
+        assert!(m4.time_axis_bounds.is_none());
+        assert!((f32::from(m4.plot_bounds.size.width) - 600.0).abs() < 1e-3);
+        assert!((f32::from(m4.plot_bounds.size.height) - 400.0).abs() < 1e-3);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_event_emitter_emits_all_events_without_legacy_callbacks_or_reentrancy_panics(
+    cx: &mut TestAppContext,
+) {
+    use crate::{ChartEvent, ChartStyleOverrides};
+
+    let bars = demo_bars();
+    let seen = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen_cb = seen.clone();
+    let reads_ok = Rc::new(RefCell::new(0usize));
+    let reads_cb = reads_ok.clone();
+
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        // Subscribe with ZERO legacy callbacks installed!
+        cx.subscribe(&chart, move |emitter, event: &ChartEvent, cx| {
+            let _ = emitter.read(cx).bar_count();
+            let _ = emitter.read(cx).layout_metrics();
+            *reads_cb.borrow_mut() += 1;
+            let tag = match event {
+                ChartEvent::ViewportChanged { .. } => "viewport",
+                ChartEvent::CrosshairChanged(Some(_)) => "crosshair_some",
+                ChartEvent::CrosshairChanged(None) => "crosshair_none",
+                ChartEvent::Clicked(_) => "clicked",
+                ChartEvent::DoubleClicked(_) => "double_clicked",
+                ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerMoved(_) => "pointer_moved",
+                ChartEvent::PointerLeft => "pointer_left",
+            };
+            seen_cb.borrow_mut().push(tag);
+        })
+        .detach();
+        chart
+    });
+
+    // Unrelated style change must NOT emit a bogus initial ViewportChanged.
+    cx.update(|cx| {
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(&ChartStyleOverrides::default().with_show_grid(false), cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().is_empty(),
+        "got spurious events: {:?}",
+        *seen.borrow()
+    );
+
+    // Prepaint bounds refit emits ViewportChanged even with no on_viewport_change installed.
+    cx.update(|cx| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.fit_content(cx);
+        });
+    });
+    cx.run_until_parked();
+    seen.borrow_mut().clear();
+
+    let wc = chart.clone();
+    let window = cx.open_window(size(px(800.0), px(600.0)), move |_, _| ChartHost {
+        chart: wc,
+    });
+    let harness = Harness { window, chart };
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().contains(&"viewport"),
+        "expected ViewportChanged from prepaint refit, got {:?}",
+        *seen.borrow()
+    );
+
+    // batch() coalesces multiple viewport changes into a single ViewportChanged.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.batch(cx, |c, cx| {
+                c.try_set_bar_spacing(8.0, cx).unwrap();
+                c.try_set_bar_spacing(10.0, cx).unwrap();
+                c.try_set_bar_spacing(12.0, cx).unwrap();
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow().iter().filter(|&&t| t == "viewport").count(),
+        1
+    );
+
+    // set_external_crosshair must NOT emit CrosshairChanged.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.set_external_crosshair(Some(bars[20].timestamp), cx);
+        });
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !seen.borrow().iter().any(|t| t.starts_with("crosshair")),
+        "set_external_crosshair must not emit CrosshairChanged"
+    );
+
+    // Local move emits CrosshairChanged(Some); leaving emits PointerLeft ONCE + CrosshairChanged(None).
+    let inside = with_window(cx, &harness, |_window, cx, chart| {
+        let rects = chart.read(cx).pane_rects().unwrap();
+        point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        )
+    });
+    let outside = point(px(1500.0), px(1500.0));
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(inside, None, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().contains(&"crosshair_some"),
+        "expected CrosshairChanged(Some), got {:?}",
+        *seen.borrow()
+    );
+
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(outside, None, cx);
+        window.pointer_move(point(px(1600.0), px(1600.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert!(seen.borrow().contains(&"crosshair_none"));
+
+    // Right-button press emits ContextMenu even without on_context_menu or on_pointer_event.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Right, cx);
+        window.pointer_up(inside, MouseButton::Right, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "context_menu")
+            .count(),
+        1
+    );
+
+    // Left single click emits Clicked; double click emits DoubleClicked.
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(1),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().iter().filter(|&&t| t == "clicked").count(), 1);
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "double_clicked")
+            .count(),
+        0
+    );
+
+    seen.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        seen.borrow()
+            .iter()
+            .filter(|&&t| t == "double_clicked")
+            .count(),
+        1
+    );
+    assert!(*reads_ok.borrow() > 0);
+}
+
+#[gpui_kit::test]
+fn entity_pinned_crosshair_validation_precedence_and_clear(cx: &mut TestAppContext) {
+    use crate::runtime::crosshair::resolve_pinned_crosshair;
+    use crate::{ChartEvent, CrosshairMode, PinnedCrosshair};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    let crosshair_events = Rc::new(RefCell::new(0usize));
+    let ce_cb = crosshair_events.clone();
+    cx.update(|cx| {
+        cx.subscribe(&harness.chart, move |_, ev: &ChartEvent, _| {
+            if matches!(ev, ChartEvent::CrosshairChanged(_)) {
+                *ce_cb.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+
+    with_window(cx, &harness, |window, cx, chart| {
+        window.render_frame(cx);
+
+        // Validation errors are atomic and preserve existing pinned state.
+        let valid = PinnedCrosshair::new(PaneId::Main, Some(bars[40].timestamp), 105.0);
+        chart.update(cx, |c, cx| {
+            c.try_set_pinned_crosshair(Some(valid.clone()), cx).unwrap();
+            assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+
+            for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let err = c.try_set_pinned_crosshair(
+                    Some(PinnedCrosshair::at_value(PaneId::Main, bad_val)),
+                    cx,
+                );
+                assert!(matches!(
+                    err,
+                    Err(ChartError::InvalidOption {
+                        field: "pinned_crosshair.value",
+                        ..
+                    })
+                ));
+                assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+            }
+            let err_pane = c.try_set_pinned_crosshair(
+                Some(PinnedCrosshair::at_value(PaneId::named("   "), 105.0)),
+                cx,
+            );
+            assert_eq!(err_pane, Err(ChartError::InvalidPaneId));
+            assert_eq!(c.pinned_crosshair(), Some(valid.clone()));
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            *crosshair_events.borrow(),
+            0,
+            "pinning must not emit CrosshairChanged"
+        );
+
+        // Verify resolve_pinned_crosshair handles full and value-only pins, plus Hidden mode.
+        {
+            let state = chart.read(cx).state.borrow();
+            let (local_px, local_py, plot_w, plot_h) = state.plot_area().unwrap();
+            let rects = crate::layout::pane_rects(local_py, plot_h, &state.panes);
+            let tproj = state.model.time_projection(local_px, plot_w);
+
+            let full = resolve_pinned_crosshair(
+                &valid,
+                CrosshairMode::Normal,
+                local_px,
+                plot_w,
+                &state.model,
+                tproj.as_ref(),
+                &state.panes,
+                &rects,
+                state.main_series_style,
+                state.main_series_visible,
+                state.style.label_font_size,
+                |_| None,
+            )
+            .unwrap();
+            assert!(full.in_plot_x);
+            assert!(full.show_horizontal);
+            assert_eq!(full.timestamp, Some(bars[40].timestamp));
+            assert_eq!(full.value, Some(105.0));
+
+            let val_only = PinnedCrosshair::at_value(PaneId::Main, 105.0);
+            let resolved_vo = resolve_pinned_crosshair(
+                &val_only,
+                CrosshairMode::Normal,
+                local_px,
+                plot_w,
+                &state.model,
+                tproj.as_ref(),
+                &state.panes,
+                &rects,
+                state.main_series_style,
+                state.main_series_visible,
+                state.style.label_font_size,
+                |_| None,
+            )
+            .unwrap();
+            assert!(!resolved_vo.in_plot_x);
+            assert!(resolved_vo.show_horizontal);
+            assert_eq!(resolved_vo.nearest_index, None);
+            assert_eq!(resolved_vo.timestamp, None);
+            assert_eq!(resolved_vo.value, Some(105.0));
+
+            assert!(
+                resolve_pinned_crosshair(
+                    &valid,
+                    CrosshairMode::Hidden,
+                    local_px,
+                    plot_w,
+                    &state.model,
+                    tproj.as_ref(),
+                    &state.panes,
+                    &rects,
+                    state.main_series_style,
+                    state.main_series_visible,
+                    state.style.label_font_size,
+                    |_| None,
+                )
+                .is_none()
+            );
+        }
+
+        // Value-only pin and clearing restore live tracking cleanly.
+        chart.update(cx, |c, cx| {
+            c.set_external_crosshair(Some(bars[10].timestamp), cx);
+            c.try_set_pinned_crosshair(Some(PinnedCrosshair::at_value(PaneId::Main, 105.0)), cx)
+                .unwrap();
+        });
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let inside = point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        );
+        window.pointer_move(inside, None, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chart.read(cx).pinned_crosshair(),
+            Some(PinnedCrosshair::at_value(PaneId::Main, 105.0))
+        );
+
+        chart.update(cx, |c, cx| {
+            assert!(c.clear_pinned_crosshair(cx));
+            assert!(!c.clear_pinned_crosshair(cx));
+            assert!(c.pinned_crosshair().is_none());
+        });
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn entity_pointer_leave_consume_external_double_click_and_subpane_pin(cx: &mut TestAppContext) {
+    use crate::runtime::crosshair::resolve_pinned_crosshair;
+    use crate::{ChartEvent, CrosshairMode, PinnedCrosshair, PointerAction, PointerEventKind};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    let emitted = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let emitted_cb = emitted.clone();
+    let intercepted = Rc::new(RefCell::new(Vec::<PointerEventKind>::new()));
+    let intercepted_cb = intercepted.clone();
+    let intercept_mode = Rc::new(RefCell::new("none"));
+    let im_cb = intercept_mode.clone();
+
+    cx.update(|cx| {
+        cx.subscribe(&harness.chart, move |_, ev: &ChartEvent, _| {
+            let tag = match ev {
+                ChartEvent::ViewportChanged { .. } => "viewport",
+                ChartEvent::CrosshairChanged(_) => "crosshair",
+                ChartEvent::Clicked(_) => "clicked",
+                ChartEvent::DoubleClicked(_) => "double_clicked",
+                ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerMoved(_) => "pointer_moved",
+                ChartEvent::PointerLeft => "pointer_left",
+            };
+            emitted_cb.borrow_mut().push(tag);
+        })
+        .detach();
+        harness.chart.update(cx, |c, _| {
+            c.set_on_pointer_event(Some(Rc::new(move |ev| {
+                intercepted_cb.borrow_mut().push(ev.kind);
+                let mode = *im_cb.borrow();
+                match mode {
+                    "consume_up" if ev.kind == PointerEventKind::Up => PointerAction::Consume,
+                    "consume_right"
+                        if ev.kind == PointerEventKind::ContextMenu
+                            && ev.button == Some(MouseButton::Right) =>
+                    {
+                        PointerAction::Consume
+                    }
+                    "external_capture" if ev.kind == PointerEventKind::Down => {
+                        PointerAction::Consume
+                    }
+                    _ => PointerAction::Propagate,
+                }
+            })));
+        });
+    });
+
+    let (inside, outside, outside2) = with_window(cx, &harness, |_window, cx, chart| {
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let inside = point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        );
+        (
+            inside,
+            point(px(1400.0), px(1400.0)),
+            point(px(1500.0), px(1500.0)),
+        )
+    });
+
+    // (a) Normal drag exiting bounds + mouse_up_out emits PointerLeft/Leave exactly once.
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_up(outside, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (b) Implicit release outside during on_mouse_move emits PointerLeft/Leave exactly once.
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_move(outside2, None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (c) ExternalCapture release-out + subsequent hover-leave emits PointerLeft exactly once.
+    *intercept_mode.borrow_mut() = "external_capture";
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_up(outside, MouseButton::Left, cx);
+        chart.update(cx, |c, cx| {
+            c.on_hover(&false, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (d) Clicked / DoubleClicked suppressed when on_pointer_event consumes Up.
+    *intercept_mode.borrow_mut() = "consume_up";
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(1),
+            cx,
+        );
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!emitted.borrow().contains(&"clicked"));
+    assert!(!emitted.borrow().contains(&"double_clicked"));
+
+    // (e) ContextMenu suppressed when on_pointer_event consumes right-button Down.
+    *intercept_mode.borrow_mut() = "consume_right";
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Right, cx);
+        window.pointer_up(inside, MouseButton::Right, cx);
+    });
+    cx.run_until_parked();
+    assert!(!emitted.borrow().contains(&"context_menu"));
+
+    // (f) ExternalCapture delivers DoubleClick to on_pointer_event on count >= 2 within 3px,
+    //     and NOT when dragged > 3px (and never emits observer DoubleClicked).
+    *intercept_mode.borrow_mut() = "external_capture";
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        intercepted
+            .borrow()
+            .contains(&PointerEventKind::DoubleClick)
+    );
+    assert!(!emitted.borrow().contains(&"double_clicked"));
+
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position: inside,
+                click_count: 2,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let dragged = point(inside.x + px(12.0), inside.y);
+        window.pointer_move(dragged, Some(MouseButton::Left), cx);
+        window.pointer_up(dragged, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !intercepted
+            .borrow()
+            .contains(&PointerEventKind::DoubleClick)
+    );
+
+    // Re-installing legacy viewport callback inside batch() must not suppress ViewportChanged.
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.batch(cx, |c, cx| {
+                c.try_set_bar_spacing(11.0, cx).unwrap();
+                c.set_on_viewport_change(Some(Rc::new(|_, _| {})));
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "viewport")
+            .count(),
+        1
+    );
+
+    // (g) resolve_pinned_crosshair on subpane, horizontal-only (ts out of range),
+    //     and vertical-only (value out of pane range).
+    let sub_id = PaneId::named("vol");
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_add_series(volume_series(&bars), sub_id.clone(), theme_hist(), cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        let state = chart.read(cx).state.borrow();
+        let (local_px, local_py, plot_w, plot_h) = state.plot_area().unwrap();
+        let rects = crate::layout::pane_rects(local_py, plot_h, &state.panes);
+        let tproj = state.model.time_projection(local_px, plot_w);
+        let sub_slot = state.pane_slot(&sub_id).unwrap();
+        let mid_vol = (state.panes[sub_slot].scale.min() + state.panes[sub_slot].scale.max()) * 0.5;
+
+        let sub_pin = PinnedCrosshair::new(sub_id.clone(), Some(bars[40].timestamp), mid_vol);
+        let sub_res = resolve_pinned_crosshair(
+            &sub_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(sub_res.pane_index, sub_slot);
+        assert!(sub_res.in_plot_x);
+        assert!(sub_res.show_horizontal);
+        assert_eq!(sub_res.value, Some(mid_vol));
+
+        // Out-of-range timestamp -> horizontal-only.
+        let horiz_pin =
+            PinnedCrosshair::new(sub_id.clone(), Some(bars[0].timestamp - 99_999), mid_vol);
+        let horiz_res = resolve_pinned_crosshair(
+            &horiz_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert!(!horiz_res.in_plot_x);
+        assert!(horiz_res.show_horizontal);
+
+        // Out-of-range value -> vertical-only.
+        let vert_pin = PinnedCrosshair::new(sub_id, Some(bars[40].timestamp), 1_000_000_000.0);
+        let vert_res = resolve_pinned_crosshair(
+            &vert_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert!(vert_res.in_plot_x);
+        assert!(!vert_res.show_horizontal);
+        assert_eq!(vert_res.value, None);
+        assert_eq!(vert_res.timestamp, Some(bars[40].timestamp));
+    });
+}
+
+#[gpui_kit::test]
+fn entity_hollow_candlestick_mode_leaves_chart_style_unchanged(cx: &mut TestAppContext) {
+    use crate::{LineStyle, MainSeriesAppearance, MainSeriesStyle, SeriesStyle};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    with_window(cx, &harness, |window, cx, chart| {
+        window.render_frame(cx);
+        chart.update(cx, |c, cx| {
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesAppearance::HollowCandlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::HollowCandlestick);
+            assert!(!c.style().hollow_up_candles);
+        });
+        window.render_frame(cx);
+
+        chart.update(cx, |c, cx| {
+            c.try_set_main_series_style(
+                MainSeriesStyle::Scalar(SeriesStyle::Line(LineStyle::default())),
+                cx,
+            )
+            .unwrap();
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesStyle::HollowCandlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::HollowCandlestick);
+            assert!(!c.style().hollow_up_candles);
+
+            c.try_set_main_series_style(MainSeriesAppearance::Candlestick, cx)
+                .unwrap();
+            assert_eq!(c.main_series_style(), MainSeriesStyle::Candlestick);
+            assert!(!c.style().hollow_up_candles);
+
+            // Pure scalar main series must reject HollowCandlestick.
+            let mut scalar = ValueSeries::new();
+            let pts: Vec<(i64, Option<f64>)> =
+                bars.iter().map(|b| (b.timestamp, Some(b.close))).collect();
+            scalar.try_replace_all(&pts).unwrap();
+            c.try_set_main_series(scalar, SeriesStyle::Line(LineStyle::default()), 0.05, cx)
+                .unwrap();
+            assert_eq!(
+                c.try_set_main_series_style(MainSeriesAppearance::HollowCandlestick, cx),
+                Err(ChartError::MainSeriesRequiresBars)
+            );
+        });
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn entity_pointer_event_local_position_and_value_projections_match_chart_methods(
+    cx: &mut TestAppContext,
+) {
+    use crate::callbacks::{ChartHitRegion, ChartPointerEvent, PointerAction, PointerEventKind};
+    use crate::pane::ValueScaleId;
+
+    struct OffsetHost {
+        chart: Entity<KLineChart>,
+    }
+    impl Render for OffsetHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pl(px(120.0))
+                .pt(px(80.0))
+                .child(div().w(px(600.0)).h(px(400.0)).child(self.chart.clone()))
+        }
+    }
+
+    let bars = demo_bars();
+    let left_series = sma2_series(&bars);
+    let captured = Rc::new(RefCell::new(Vec::<ChartPointerEvent>::new()));
+    let captured_cb = captured.clone();
+
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_add_series_on_scale(
+                PaneId::Main,
+                ValueScaleId::Left,
+                left_series,
+                theme_line(0),
+                cx,
+            )
+            .unwrap();
+            c.set_on_pointer_event(Some(Rc::new(move |ev: &ChartPointerEvent| {
+                captured_cb.borrow_mut().push(ev.clone());
+                PointerAction::Propagate
+            })));
+        });
+        chart
+    });
+
+    let w_chart = chart.clone();
+    let handle = cx.open_window(size(px(900.0), px(700.0)), move |_, _| OffsetHost {
+        chart: w_chart,
+    });
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let (m, right_wy, right_ly, left_wy, left_ly) = {
+            let c = chart.read(cx);
+            let m = c.layout_metrics().unwrap();
+            let right_wy = c.value_to_y(&PaneId::Main, 105.0).unwrap();
+            let right_ly = c.value_to_local_y(&PaneId::Main, 105.0).unwrap();
+            let left_wy = c
+                .value_to_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+                .unwrap();
+            let left_ly = c
+                .value_to_local_y_for(&PaneId::Main, &ValueScaleId::Left, 105.0)
+                .unwrap();
+            (m, right_wy, right_ly, left_wy, left_ly)
+        };
+        let ox = f32::from(m.container_bounds.origin.x);
+        let oy = f32::from(m.container_bounds.origin.y);
+        assert!((ox - 120.0).abs() < 1e-3);
+        assert!((oy - 80.0).abs() < 1e-3);
+
+        // Plot hit uses Right scale.
+        let plot_pt = point(
+            px(ox + f32::from(m.plot_bounds.origin.x) + 80.0),
+            px(oy + f32::from(m.plot_bounds.origin.y) + 80.0),
+        );
+        window.pointer_move(plot_pt, None, cx);
+
+        // Right ValueAxis hit also uses Right scale.
+        let right_axis = m.value_axis_bounds.unwrap();
+        let right_axis_pt = point(
+            px(ox + f32::from(right_axis.origin.x) + 12.0),
+            px(oy + f32::from(right_axis.origin.y) + 80.0),
+        );
+        window.pointer_move(right_axis_pt, None, cx);
+
+        // LeftValueAxis hit uses Left scale.
+        let left_axis = m.left_value_axis_bounds.unwrap();
+        let left_axis_pt = point(
+            px(ox + f32::from(left_axis.origin.x) + 12.0),
+            px(oy + f32::from(left_axis.origin.y) + 80.0),
+        );
+        window.pointer_move(left_axis_pt, None, cx);
+
+        // TimeAxis hit has no value projection.
+        let time_axis = m.time_axis_bounds.unwrap();
+        let time_axis_pt = point(
+            px(ox + f32::from(time_axis.origin.x) + 80.0),
+            px(oy + f32::from(time_axis.origin.y) + 8.0),
+        );
+        window.pointer_move(time_axis_pt, None, cx);
+
+        let events = captured.borrow();
+        let find_move = |region: ChartHitRegion| {
+            events
+                .iter()
+                .find(|ev| ev.kind == PointerEventKind::Move && ev.region == region)
+                .expect("expected pointer move event for region")
+        };
+
+        let plot_ev = find_move(ChartHitRegion::Plot);
+        let plot_lp = plot_ev.local_position.unwrap();
+        assert!((f32::from(plot_lp.x) - (f32::from(plot_pt.x) - ox)).abs() < 1e-3);
+        assert!((f32::from(plot_lp.y) - (f32::from(plot_pt.y) - oy)).abs() < 1e-3);
+        assert!((plot_ev.value_to_y(105.0).unwrap() - right_wy).abs() < 1e-6);
+        assert!((plot_ev.value_to_local_y(105.0).unwrap() - right_ly).abs() < 1e-6);
+        let dbg = format!("{plot_ev:?}");
+        assert!(dbg.contains("local_position"));
+        assert!(!dbg.contains("value_projection"));
+        assert!(!dbg.contains("container_origin_y"));
+
+        let right_ev = find_move(ChartHitRegion::ValueAxis);
+        assert!((right_ev.value_to_y(105.0).unwrap() - right_wy).abs() < 1e-6);
+        assert!((right_ev.value_to_local_y(105.0).unwrap() - right_ly).abs() < 1e-6);
+
+        let left_ev = find_move(ChartHitRegion::LeftValueAxis);
+        assert!((left_ev.value_to_y(105.0).unwrap() - left_wy).abs() < 1e-6);
+        assert!((left_ev.value_to_local_y(105.0).unwrap() - left_ly).abs() < 1e-6);
+
+        let time_ev = find_move(ChartHitRegion::TimeAxis);
+        assert!(time_ev.local_position.is_some());
+        assert_eq!(time_ev.value_to_y(105.0), None);
+        assert_eq!(time_ev.value_to_local_y(105.0), None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_pointer_moved_event_respects_option_intercept_drag_and_reentrancy(
+    cx: &mut TestAppContext,
+) {
+    use crate::callbacks::{ChartEvent, ChartPointerEvent, PointerAction, PointerEventKind};
+    use crate::options::ChartOptions;
+
+    let bars = demo_bars();
+    let moved_events = Rc::new(RefCell::new(Vec::<ChartPointerEvent>::new()));
+    let moved_cb = moved_events.clone();
+    let intercept_action = Rc::new(RefCell::new(PointerAction::Propagate));
+    let intercept_cb = intercept_action.clone();
+    let saw_bar_count = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let saw_bar_count_cb = saw_bar_count.clone();
+
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |this, _emitter, ev: &ChartEvent, _cx| {
+                if let ChartEvent::PointerMoved(pe) = ev {
+                    moved_cb.borrow_mut().push(pe.clone());
+                    // Reading chart entity inside subscriber must never panic with RefCell borrow error.
+                    saw_bar_count_cb.borrow_mut().push(this.bar_count());
+                }
+            })
+            .detach();
+            c.set_on_pointer_event(Some(Rc::new(move |_| *intercept_cb.borrow())));
+        });
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+
+    // Default emit_pointer_move_events == false -> silent.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(220.0), px(160.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert!(moved_events.borrow().is_empty());
+
+    // Enable emit_pointer_move_events -> emits populated ChartPointerEvent.
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_set_options(
+                ChartOptions::default().with_emit_pointer_move_events(true),
+                cx,
+            )
+            .unwrap();
+        });
+        window.pointer_move(point(px(240.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 1);
+    assert_eq!(saw_bar_count.borrow().as_slice(), &[bars.len()]);
+    {
+        let ev = &moved_events.borrow()[0];
+        assert_eq!(ev.kind, PointerEventKind::Move);
+        assert!(ev.local_position.is_some());
+        assert!(ev.logical_index.is_some());
+        assert!(ev.timestamp.is_some());
+        assert!(ev.value.is_some());
+        assert!(ev.value_to_y(100.0).is_some());
+        assert!(ev.value_to_local_y(100.0).is_some());
+    }
+
+    // PropagateAndRepaint still emits PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::PropagateAndRepaint;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(250.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Consume suppresses PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::Consume;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(260.0), px(170.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // ExternalCapture suppresses PointerMoved.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(point(px(260.0), px(170.0)), MouseButton::Left, cx);
+        window.pointer_move(point(px(280.0), px(170.0)), Some(MouseButton::Left), cx);
+        window.pointer_up(point(px(280.0), px(170.0)), MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Built-in pan drag suppresses PointerMoved.
+    *intercept_action.borrow_mut() = PointerAction::Propagate;
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(point(px(280.0), px(170.0)), MouseButton::Left, cx);
+        window.pointer_move(point(px(320.0), px(170.0)), Some(MouseButton::Left), cx);
+        window.pointer_up(point(px(320.0), px(170.0)), MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+
+    // Outside move suppresses PointerMoved.
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_move(point(px(900.0), px(900.0)), None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(moved_events.borrow().len(), 2);
+}
+
+#[gpui_kit::test]
+fn entity_above_crosshair_layer_paint_order_hit_priority_and_context_getters(
+    cx: &mut TestAppContext,
+) {
+    use crate::options::{CrosshairMode, PinnedCrosshair};
+    use crate::primitive::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+
+    #[derive(Clone, Default, PartialEq)]
+    struct CtxSnap {
+        crosshair_pane: Option<PaneId>,
+        crosshair_y: Option<f64>,
+        crosshair_value: Option<f64>,
+        pinned: bool,
+        cursor: Option<Point<Pixels>>,
+    }
+
+    impl CtxSnap {
+        fn capture(ctx: &PrimitivePaintContext<'_>) -> Self {
+            Self {
+                crosshair_pane: ctx.crosshair_pane().cloned(),
+                crosshair_y: ctx.crosshair_y(),
+                crosshair_value: ctx.crosshair_value(),
+                pinned: ctx.is_crosshair_pinned(),
+                cursor: ctx.cursor_position(),
+            }
+        }
+    }
+
+    struct ProbePrim {
+        tag: &'static str,
+        scope: PrimitiveScope,
+        layer: PrimitiveLayer,
+        accept_plot: bool,
+        accept_axis: bool,
+        accept_time: bool,
+        order: Rc<RefCell<Vec<&'static str>>>,
+        paint_snap: Rc<RefCell<CtxSnap>>,
+        hit_snap: Rc<RefCell<CtxSnap>>,
+    }
+
+    impl Primitive for ProbePrim {
+        fn scope(&self) -> PrimitiveScope {
+            self.scope.clone()
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            self.layer
+        }
+        fn paint_plot(
+            &self,
+            ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            self.order.borrow_mut().push(self.tag);
+            *self.paint_snap.borrow_mut() = CtxSnap::capture(ctx);
+        }
+        fn paint_time_axis(
+            &self,
+            _ctx: &PrimitivePaintContext<'_>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
+        ) {
+            if self.accept_time {
+                self.order.borrow_mut().push("taxis");
+            }
+        }
+        fn hit_test(
+            &self,
+            _point: Point<Pixels>,
+            pass: PrimitiveHitPass,
+            ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            *self.hit_snap.borrow_mut() = CtxSnap::capture(ctx);
+            match pass {
+                PrimitiveHitPass::Plot if self.accept_plot => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                PrimitiveHitPass::ValueAxis if self.accept_axis => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                PrimitiveHitPass::TimeAxis if self.accept_time => {
+                    Some(PrimitiveHit::new(self.tag, None))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let bars = demo_bars();
+    let sub_id = PaneId::named("sub");
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let main_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let main_hit = Rc::new(RefCell::new(CtxSnap::default()));
+    let sub_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let sub_hit = Rc::new(RefCell::new(CtxSnap::default()));
+    let full_paint = Rc::new(RefCell::new(CtxSnap::default()));
+    let full_hit = Rc::new(RefCell::new(CtxSnap::default()));
+
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        let mut p_full_above_xhair = None;
+        let mut p_main_above_xhair = None;
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_add_series(volume_series(&bars), sub_id.clone(), theme_hist(), cx)
+                .unwrap();
+            // AboveSeries primitive that accepts Plot, ValueAxis, and TimeAxis.
+            c.try_add_primitive(
+                Box::new(ProbePrim {
+                    tag: "main-above-series",
+                    scope: PrimitiveScope::Pane(PaneId::Main),
+                    layer: PrimitiveLayer::AboveSeries,
+                    accept_plot: true,
+                    accept_axis: true,
+                    accept_time: true,
+                    order: order.clone(),
+                    paint_snap: Rc::new(RefCell::new(CtxSnap::default())),
+                    hit_snap: Rc::new(RefCell::new(CtxSnap::default())),
+                }),
+                cx,
+            )
+            .unwrap();
+            p_main_above_xhair = Some(
+                c.try_add_primitive(
+                    Box::new(ProbePrim {
+                        tag: "main-above-xhair",
+                        scope: PrimitiveScope::Pane(PaneId::Main),
+                        layer: PrimitiveLayer::AboveCrosshair,
+                        accept_plot: true,
+                        accept_axis: false,
+                        accept_time: false,
+                        order: order.clone(),
+                        paint_snap: main_paint.clone(),
+                        hit_snap: main_hit.clone(),
+                    }),
+                    cx,
+                )
+                .unwrap(),
+            );
+            c.try_add_primitive(
+                Box::new(ProbePrim {
+                    tag: "sub-above-xhair",
+                    scope: PrimitiveScope::Pane(sub_id.clone()),
+                    layer: PrimitiveLayer::AboveCrosshair,
+                    accept_plot: true,
+                    accept_axis: false,
+                    accept_time: false,
+                    order: order.clone(),
+                    paint_snap: sub_paint.clone(),
+                    hit_snap: sub_hit.clone(),
+                }),
+                cx,
+            )
+            .unwrap();
+            p_full_above_xhair = Some(
+                c.try_add_primitive(
+                    Box::new(ProbePrim {
+                        tag: "full-above-xhair",
+                        scope: PrimitiveScope::FullStack,
+                        layer: PrimitiveLayer::AboveCrosshair,
+                        accept_plot: true,
+                        accept_axis: false,
+                        accept_time: false,
+                        order: order.clone(),
+                        paint_snap: full_paint.clone(),
+                        hit_snap: full_hit.clone(),
+                    }),
+                    cx,
+                )
+                .unwrap(),
+            );
+        });
+        window.render_frame(cx);
+        order.borrow_mut().clear();
+        window.render_frame(cx);
+
+        // 1. Paint order: AboveSeries -> TimeAxis -> Stage 12 AboveCrosshair (Pane -> FullStack).
+        assert_eq!(
+            *order.borrow(),
+            vec![
+                "main-above-series",
+                "taxis",
+                "main-above-xhair",
+                "sub-above-xhair",
+                "full-above-xhair",
+            ]
+        );
+
+        let m = chart.read(cx).layout_metrics().unwrap();
+        let main_rect = m.pane_rect(&PaneId::Main).unwrap();
+        let sub_rect = m.pane_rect(&sub_id).unwrap();
+        let right_axis = m.value_axis_bounds.unwrap();
+        let main_pt = point(
+            px(f32::from(main_rect.origin.x) + 100.0),
+            px(f32::from(main_rect.origin.y) + 60.0),
+        );
+        let sub_pt = point(
+            px(f32::from(sub_rect.origin.x) + 100.0),
+            px(f32::from(sub_rect.origin.y) + 30.0),
+        );
+        let axis_pt = point(
+            px(f32::from(right_axis.origin.x) + 10.0),
+            px(f32::from(main_rect.origin.y) + 60.0),
+        );
+
+        // 2. Topmost hit-test priority: FullStack AboveCrosshair beats Main AboveCrosshair,
+        //    AboveSeries, and ValueAxis; hiding FullStack lets pane AboveCrosshair win on axis!
+        {
+            let state = chart.read(cx).state.borrow();
+            let (id, hit) = state.hit_test_primitives(main_pt).unwrap();
+            assert_eq!(Some(id), p_full_above_xhair);
+            assert_eq!(hit.part_id.as_ref(), "full-above-xhair");
+            let (id_axis, hit_axis) = state.hit_test_primitives(axis_pt).unwrap();
+            assert_eq!(Some(id_axis), p_full_above_xhair);
+            assert_eq!(hit_axis.part_id.as_ref(), "full-above-xhair");
+        }
+        chart.update(cx, |c, cx| {
+            c.try_set_primitive_visible(p_full_above_xhair.unwrap(), false, cx)
+                .unwrap();
+        });
+        {
+            let state = chart.read(cx).state.borrow();
+            let (id_axis, hit_axis) = state.hit_test_primitives(axis_pt).unwrap();
+            assert_eq!(Some(id_axis), p_main_above_xhair);
+            assert_eq!(hit_axis.part_id.as_ref(), "main-above-xhair");
+        }
+        chart.update(cx, |c, cx| {
+            c.try_set_primitive_visible(p_full_above_xhair.unwrap(), true, cx)
+                .unwrap();
+        });
+
+        // 3. Live hover on Main pane: zero-lag match between hit_test and paint_plot,
+        //    and subpane stays isolated.
+        window.pointer_move(main_pt, None, cx);
+        window.render_frame(cx);
+        let expected_main_val = chart
+            .read(cx)
+            .y_to_value(&PaneId::Main, f32::from(main_pt.y) as f64)
+            .unwrap();
+        {
+            let mp = main_paint.borrow();
+            let sp = sub_paint.borrow();
+            let fp = full_paint.borrow();
+            let fh = full_hit.borrow();
+            assert_eq!(mp.crosshair_pane, Some(PaneId::Main));
+            assert!((mp.crosshair_y.unwrap() - f32::from(main_pt.y) as f64).abs() < 1e-4);
+            assert!((mp.crosshair_value.unwrap() - expected_main_val).abs() < 1e-6);
+            assert!(!mp.pinned);
+            assert_eq!(mp.cursor, Some(main_pt));
+            // Subpane sees owning pane but None for Y/value.
+            assert_eq!(sp.crosshair_pane, Some(PaneId::Main));
+            assert_eq!(sp.crosshair_y, None);
+            assert_eq!(sp.crosshair_value, None);
+            // FullStack sees active pane and matches hit_test with zero lag.
+            assert_eq!(fp.crosshair_pane, Some(PaneId::Main));
+            assert_eq!(fh.crosshair_pane, fp.crosshair_pane);
+            assert!((fh.crosshair_y.unwrap() - fp.crosshair_y.unwrap()).abs() < 1e-6);
+            assert_eq!(fh.cursor, Some(main_pt));
+        }
+
+        // 4. Live hover on subpane: subpane owns horizontal crosshair, Main is isolated.
+        window.pointer_move(sub_pt, None, cx);
+        window.render_frame(cx);
+        assert_eq!(main_paint.borrow().crosshair_pane, Some(sub_id.clone()));
+        assert_eq!(main_paint.borrow().crosshair_y, None);
+        assert_eq!(main_paint.borrow().crosshair_value, None);
+        assert_eq!(sub_paint.borrow().crosshair_pane, Some(sub_id.clone()));
+        assert!(
+            (sub_paint.borrow().crosshair_y.unwrap() - f32::from(sub_pt.y) as f64).abs() < 1e-4
+        );
+
+        // 5. Pinned crosshair overrides live hover and sets is_crosshair_pinned().
+        let pin_y = chart.read(cx).value_to_y(&PaneId::Main, 102.5).unwrap();
+        chart.update(cx, |c, cx| {
+            c.try_set_pinned_crosshair(
+                Some(PinnedCrosshair::new(
+                    PaneId::Main,
+                    Some(bars[20].timestamp),
+                    102.5,
+                )),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        assert!(main_paint.borrow().pinned);
+        assert_eq!(main_paint.borrow().crosshair_pane, Some(PaneId::Main));
+        assert!((main_paint.borrow().crosshair_y.unwrap() - pin_y).abs() < 1e-6);
+        assert_eq!(main_paint.borrow().crosshair_value, Some(102.5));
+        assert!(sub_paint.borrow().pinned);
+        assert_eq!(sub_paint.borrow().crosshair_y, None);
+        {
+            let state = chart.read(cx).state.borrow();
+            let _ = state.hit_test_primitives(sub_pt);
+        }
+        assert!(full_hit.borrow().pinned);
+        assert_eq!(full_hit.borrow().crosshair_value, Some(102.5));
+
+        // 6. Hidden crosshair clears crosshair getters while preserving cursor_position.
+        chart.update(cx, |c, cx| {
+            c.set_crosshair_mode(CrosshairMode::Hidden, cx);
+        });
+        window.render_frame(cx);
+        let mp = main_paint.borrow();
+        assert_eq!(mp.crosshair_pane, None);
+        assert_eq!(mp.crosshair_y, None);
+        assert_eq!(mp.crosshair_value, None);
+        assert!(!mp.pinned);
+        assert_eq!(mp.cursor, Some(sub_pt));
+    });
+}
+
+#[gpui_kit::test]
+fn entity_pane_weight_reports_main_subpane_updates_and_missing(cx: &mut TestAppContext) {
+    let harness = open_chart(cx);
+    let sub_id = PaneId::named("rsi");
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            assert_eq!(c.pane_weight(&PaneId::Main), Some(1.0));
+            assert_eq!(c.pane_weight(&sub_id), None);
+            c.try_ensure_pane(sub_id.clone(), 0.35, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), Some(0.35));
+            c.try_set_pane_weight(&sub_id, 0.6, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), Some(0.6));
+            c.try_remove_pane(&sub_id, cx).unwrap();
+            assert_eq!(c.pane_weight(&sub_id), None);
+            assert_eq!(c.pane_weight(&PaneId::Main), Some(1.0));
+        });
+    });
 }

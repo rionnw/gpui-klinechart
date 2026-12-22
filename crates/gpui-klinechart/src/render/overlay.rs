@@ -41,6 +41,22 @@ fn build_fullstack_context<'a>(
             px((ctx.stack_bottom - ctx.layout.plot_y).max(0.0) as f32),
         ),
     );
+    let full_left_axis_bounds = (ctx.layout.left_axis_w > 0.0).then(|| {
+        Bounds::new(
+            point(px(ctx.layout.x0 as f32), px(ctx.layout.plot_y as f32)),
+            size(
+                px(ctx.layout.left_axis_w as f32),
+                px((ctx.stack_bottom - ctx.layout.plot_y).max(0.0) as f32),
+            ),
+        )
+    });
+    let primary_extra_scales = ctx
+        .pane_axes
+        .get(primary_slot)
+        .map_or(&[][..], |axis| axis.extra_scales.as_slice());
+    let horiz_crosshair = ctx.resolved_crosshair.filter(|c| c.show_horizontal);
+    let crosshair_pane =
+        horiz_crosshair.and_then(|c| ctx.pane_axes.get(c.pane_index).map(|axis| &axis.id));
     Some(PrimitivePaintContext::from_spec(PrimitiveContextSpec {
         model: ctx.model,
         time_projection: ctx.time_projection,
@@ -52,6 +68,10 @@ fn build_fullstack_context<'a>(
         stack_bounds: ctx.stack_bounds,
         pane_bounds: ctx.pane_bounds,
         value_axis_bounds: full_axis_bounds,
+        left_value_axis_bounds: full_left_axis_bounds,
+        extra_scales: primary_extra_scales,
+        pane_rect_top: primary.rect.top,
+        pane_rect_height: primary.rect.height,
         time_axis_bounds: ctx.time_axis_bounds,
         visible_range: visible,
         scale_factor: ctx.sf,
@@ -64,6 +84,11 @@ fn build_fullstack_context<'a>(
         main_series_style: ctx.main_series_style,
         main_series_visible: ctx.main_series_visible,
         crosshair_index: ctx.crosshair_index,
+        crosshair_pane,
+        crosshair_y: horiz_crosshair.map(|c| c.y),
+        crosshair_value: horiz_crosshair.and_then(|c| c.value),
+        crosshair_pinned: ctx.crosshair_pinned,
+        cursor_position: ctx.cursor_position,
         series: ctx.primitive_series,
         resolved_axis_tag_ys: &[],
     }))
@@ -81,6 +106,14 @@ fn build_pane_context<'a>(
         .pane_axes
         .get(pane_slot)
         .and_then(|axis| axis.value_format.as_ref());
+    let extra_scales = ctx
+        .pane_axes
+        .get(pane_slot)
+        .map_or(&[][..], |axis| axis.extra_scales.as_slice());
+    let horiz_crosshair = ctx.resolved_crosshair.filter(|c| c.show_horizontal);
+    let crosshair_pane =
+        horiz_crosshair.and_then(|c| ctx.pane_axes.get(c.pane_index).map(|axis| &axis.id));
+    let pane_crosshair = horiz_crosshair.filter(|c| c.pane_index == pane_slot);
     Some(PrimitivePaintContext::from_spec(PrimitiveContextSpec {
         model: ctx.model,
         time_projection: ctx.time_projection,
@@ -92,6 +125,10 @@ fn build_pane_context<'a>(
         stack_bounds: ctx.stack_bounds,
         pane_bounds: ctx.pane_bounds,
         value_axis_bounds: resolved.axis_bounds,
+        left_value_axis_bounds: resolved.left_axis_bounds,
+        extra_scales,
+        pane_rect_top: resolved.rect.top,
+        pane_rect_height: resolved.rect.height,
         time_axis_bounds: ctx.time_axis_bounds,
         visible_range: visible,
         scale_factor: ctx.sf,
@@ -104,6 +141,11 @@ fn build_pane_context<'a>(
         main_series_style: ctx.main_series_style,
         main_series_visible: ctx.main_series_visible,
         crosshair_index: ctx.crosshair_index,
+        crosshair_pane,
+        crosshair_y: pane_crosshair.map(|c| c.y),
+        crosshair_value: pane_crosshair.and_then(|c| c.value),
+        crosshair_pinned: ctx.crosshair_pinned,
+        cursor_position: ctx.cursor_position,
         series: ctx.primitive_series,
         resolved_axis_tag_ys: &[],
     }))
@@ -132,9 +174,10 @@ pub(super) fn paint_fullstack_layer(
     });
 }
 
-pub(super) fn paint_behind_grid_panes(
+pub(super) fn paint_pane_layer(
     window: &mut Window,
     cx: &mut App,
+    layer: PrimitiveLayer,
     visible: Range<usize>,
     ctx: &RenderContext<'_>,
 ) {
@@ -153,15 +196,7 @@ pub(super) fn paint_behind_grid_panes(
                 bounds: resolved.bounds,
             }),
             |window| {
-                paint_pane_overlays(
-                    window,
-                    cx,
-                    pane_slot,
-                    PrimitiveLayer::BehindGrid,
-                    resolved,
-                    visible.clone(),
-                    ctx,
-                );
+                paint_pane_overlays(window, cx, pane_slot, layer, resolved, visible.clone(), ctx);
             },
         );
     }
@@ -211,44 +246,18 @@ pub(super) fn paint_overlay_axes(
         let Some(ref projection) = resolved.projection else {
             continue;
         };
-        let value_format = ctx
-            .pane_axes
-            .get(pane_slot)
-            .and_then(|axis| axis.value_format.as_ref());
 
         // Pass 1: Collect desired tag centers from all pane-scoped primitives
         // in registration order (independent of layer).
         tag_scratch.clear();
         ctx.primitives
             .for_each_in_pane(pane_slot, ctx.pane_axes, |pane, primitive| {
-                let base_ctx = PrimitivePaintContext::from_spec(PrimitiveContextSpec {
-                    model: ctx.model,
-                    time_projection: ctx.time_projection,
-                    value_projection: projection,
-                    style: ctx.style,
-                    palette: ctx.palette,
-                    pane: Some(pane),
-                    plot_bounds: resolved.bounds,
-                    stack_bounds: ctx.stack_bounds,
-                    pane_bounds: ctx.pane_bounds,
-                    value_axis_bounds: resolved.axis_bounds,
-                    time_axis_bounds: ctx.time_axis_bounds,
-                    visible_range: visible.clone(),
-                    scale_factor: ctx.sf,
-                    hairline: ctx.hairline,
-                    value_mode: resolved.scale_mode,
-                    value_base: resolved.scale_base,
-                    value_step: resolved.value_step,
-                    value_format,
-                    text_cache: ctx.text_cache,
-                    main_series_style: ctx.main_series_style,
-                    main_series_visible: ctx.main_series_visible,
-                    crosshair_index: ctx.crosshair_index,
-                    series: ctx.primitive_series,
-                    resolved_axis_tag_ys: &[],
-                });
                 let start = tag_scratch.raw_ys.len();
-                primitive.collect_value_axis_tags(&base_ctx, &mut tag_scratch.raw_ys);
+                if let Some(base_ctx) =
+                    build_pane_context(pane_slot, pane, resolved, visible.clone(), ctx)
+                {
+                    primitive.collect_value_axis_tags(&base_ctx, &mut tag_scratch.raw_ys);
+                }
                 let end = tag_scratch.raw_ys.len();
                 tag_scratch.ranges.push((start, end));
             });

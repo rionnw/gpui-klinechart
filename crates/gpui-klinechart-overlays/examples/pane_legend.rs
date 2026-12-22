@@ -1,6 +1,8 @@
-//! Interactive multi-pane legend example demonstrating `LegendPrimitive` and
-//! `LegendLayout` with live streaming updates, crosshair tracking, indicator
-//! titles, custom series titles, scale modes, and pane reordering.
+//! Interactive multi-pane legend example demonstrating `LegendPrimitive`,
+//! `LegendLayout`, `LegendAnchor`, `LegendStyle`, and interactive `LegendHit`
+//! visibility toggling and removal with live streaming updates, crosshair
+//! tracking, indicator titles, custom series titles, scale modes, and pane
+//! reordering.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example pane_legend`
@@ -9,22 +11,29 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueScaleMode, ValueSeries};
 use gpui_klinechart::{
-    ChartStyle, CrosshairMode, KLineChart, LinePattern, LineStyleOverrides, MainSeriesAppearance,
-    PaneId, SeriesAppearance, SeriesId,
+    ChartStyle, Color, CrosshairMode, KLineChart, LinePattern, LineStyleOverrides,
+    MainSeriesAppearance, PaneId, PointerAction, PointerEventKind, SeriesAppearance, SeriesId,
 };
 use gpui_klinechart_indicators::{Boll, Ema, IndicatorOverlayController, Rsi, Sma, Volume};
-use gpui_klinechart_overlays::{LegendLayout, LegendPrimitive};
+use gpui_klinechart_overlays::{
+    LegendAnchor, LegendHit, LegendLayout, LegendPrimitive, LegendStyle,
+};
 
 struct PaneLegendView {
     chart: Entity<KLineChart>,
     indicators: IndicatorOverlayController,
     legends: Vec<Rc<RefCell<LegendPrimitive>>>,
+    pending_hit: Rc<RefCell<Option<LegendHit>>>,
     rsi_midline_id: SeriesId,
     dark: bool,
     stacked: bool,
+    anchor: LegendAnchor,
+    custom_style: bool,
+    interactive: bool,
     area_main: bool,
     percentage: bool,
     magnet: bool,
@@ -44,18 +53,22 @@ impl PaneLegendView {
             let mut l = main_legend.borrow_mut();
             l.set_title(Some("BTCUSDT · 5m".to_owned()));
             l.set_show_volume(true);
+            l.set_interactive(true);
         }
         let vol_legend = Rc::new(RefCell::new(
             LegendPrimitive::try_new(PaneId::named("volume")).expect("valid volume pane"),
         ));
+        vol_legend.borrow_mut().set_interactive(true);
         let rsi_legend = Rc::new(RefCell::new(
             LegendPrimitive::try_new(PaneId::named("rsi")).expect("valid rsi pane"),
         ));
+        rsi_legend.borrow_mut().set_interactive(true);
         let legends = vec![main_legend.clone(), vol_legend.clone(), rsi_legend.clone()];
 
         let mut indicators = IndicatorOverlayController::new();
         let chart = cx.new(|_| KLineChart::new());
         let mut rsi_midline_id = None;
+        let pending_hit: Rc<RefCell<Option<LegendHit>>> = Rc::new(RefCell::new(None));
 
         chart.update(cx, |chart, cx| {
             chart
@@ -130,10 +143,36 @@ impl PaneLegendView {
                 .expect("set midline title");
             rsi_midline_id = Some(mid_id);
 
-            chart.try_add_primitive(Box::new(main_legend), cx).unwrap();
-            chart.try_add_primitive(Box::new(vol_legend), cx).unwrap();
-            chart.try_add_primitive(Box::new(rsi_legend), cx).unwrap();
+            chart
+                .try_add_primitive(Box::new(main_legend.clone()), cx)
+                .unwrap();
+            chart
+                .try_add_primitive(Box::new(vol_legend.clone()), cx)
+                .unwrap();
+            chart
+                .try_add_primitive(Box::new(rsi_legend.clone()), cx)
+                .unwrap();
+
+            let pending_cb = pending_hit.clone();
+            chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                if ev.kind == PointerEventKind::Down
+                    && ev.button == Some(MouseButton::Left)
+                    && let Some((_, ref hit)) = ev.hit
+                {
+                    let parsed = LegendHit::parse(hit);
+                    if let Some(parsed) = parsed {
+                        *pending_cb.borrow_mut() = Some(parsed);
+                        return PointerAction::Consume;
+                    }
+                }
+                PointerAction::Propagate
+            })));
         });
+
+        cx.observe(&chart, |this, _, cx| {
+            this.flush_legend_hit(cx);
+        })
+        .detach();
 
         let _task = cx.spawn(async move |weak, cx| {
             loop {
@@ -150,9 +189,13 @@ impl PaneLegendView {
             chart,
             indicators,
             legends,
+            pending_hit,
             rsi_midline_id: rsi_midline_id.expect("midline mounted"),
             dark: true,
             stacked: false,
+            anchor: LegendAnchor::TopLeft,
+            custom_style: false,
+            interactive: true,
             area_main: false,
             percentage: false,
             magnet: false,
@@ -161,6 +204,76 @@ impl PaneLegendView {
             ticks_in_bar: 0,
             _task,
         }
+    }
+
+    fn flush_legend_hit(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.pending_hit.borrow_mut().take() else {
+            return;
+        };
+        self.chart.update(cx, |chart, cx| match hit {
+            LegendHit::ToggleSeries(id) => {
+                if let Some(vis) = chart.is_series_visible(id) {
+                    let _ = chart.try_set_series_visible(id, !vis, cx);
+                }
+            }
+            LegendHit::RemoveSeries(id) => {
+                if let Some(ind_id) = self.indicators.indicator_id_for_series(id) {
+                    let _ = self.indicators.try_remove_indicator(chart, ind_id, cx);
+                } else {
+                    let _ = chart.try_remove_series(id, cx);
+                }
+            }
+            _ => {}
+        });
+        cx.notify();
+    }
+
+    fn apply_legend_style(&self, cx: &mut Context<Self>) {
+        let style = if self.custom_style {
+            LegendStyle::default()
+                .with_anchor(self.anchor)
+                .with_font_size(12.0)
+                .with_background_color(Color::from_rgb_hex(0x162032).with_alpha(225))
+                .with_border_color(Color::from_rgb_hex(0x38bdf8).with_alpha(180))
+                .with_text_color(Color::from_rgb_hex(0xe2e8f0))
+                .with_muted_text_color(Color::from_rgb_hex(0x94a3b8))
+                .with_corner_radius(6.0)
+                .with_padding_x(10.0)
+                .with_padding_y(8.0)
+        } else {
+            LegendStyle::default().with_anchor(self.anchor)
+        };
+        for legend in &self.legends {
+            legend
+                .borrow_mut()
+                .try_set_style(style.clone())
+                .expect("valid legend style");
+            legend.borrow_mut().set_interactive(self.interactive);
+        }
+        self.chart.update(cx, |chart, cx| {
+            let _ = chart.invalidate_primitives(cx);
+        });
+        cx.notify();
+    }
+
+    fn cycle_anchor(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.anchor = match self.anchor {
+            LegendAnchor::TopLeft => LegendAnchor::TopRight,
+            LegendAnchor::TopRight => LegendAnchor::BottomRight,
+            LegendAnchor::BottomRight => LegendAnchor::BottomLeft,
+            _ => LegendAnchor::TopLeft,
+        };
+        self.apply_legend_style(cx);
+    }
+
+    fn toggle_custom_style(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.custom_style = !self.custom_style;
+        self.apply_legend_style(cx);
+    }
+
+    fn toggle_interactive(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.interactive = !self.interactive;
+        self.apply_legend_style(cx);
     }
 
     fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -236,13 +349,16 @@ impl PaneLegendView {
     }
 
     fn toggle_volume_pane(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.volume_top = !self.volume_top;
-        let target_index = if self.volume_top { 0 } else { 1 };
-        self.chart.update(cx, |chart, cx| {
+        let next_top = !self.volume_top;
+        let target_index = if next_top { 0 } else { 1 };
+        let moved = self.chart.update(cx, |chart, cx| {
             chart
                 .try_move_pane(&PaneId::named("volume"), target_index, cx)
-                .expect("move volume pane");
+                .is_ok()
         });
+        if moved {
+            self.volume_top = next_top;
+        }
         cx.notify();
     }
 
@@ -280,9 +396,11 @@ impl PaneLegendView {
         self.chart.update(cx, |chart, cx| {
             chart.batch(cx, |chart, cx| {
                 chart.try_upsert_last(bar, cx).expect("upsert bar");
-                chart
-                    .try_upsert_series_last(self.rsi_midline_id, bar.timestamp, Some(50.0), cx)
-                    .expect("upsert midline");
+                if chart.has_series(self.rsi_midline_id) {
+                    chart
+                        .try_upsert_series_last(self.rsi_midline_id, bar.timestamp, Some(50.0), cx)
+                        .expect("upsert midline");
+                }
                 self.indicators
                     .try_sync_into(chart, cx)
                     .expect("two-phase indicator sync");
@@ -301,6 +419,7 @@ impl Render for PaneLegendView {
         let btn = |id: &'static str, label: String| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(4.0))
@@ -357,6 +476,41 @@ impl Render for PaneLegendView {
                                     },
                                 )
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_layout)),
+                            )
+                            .child(
+                                btn("cycle-anchor", format!("Anchor: {:?}", self.anchor))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::cycle_anchor),
+                                    ),
+                            )
+                            .child(
+                                btn(
+                                    "toggle-style",
+                                    if self.custom_style {
+                                        "Style: Custom".to_owned()
+                                    } else {
+                                        "Style: Default".to_owned()
+                                    },
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::toggle_custom_style),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "toggle-interactive",
+                                    if self.interactive {
+                                        "Controls: On".to_owned()
+                                    } else {
+                                        "Controls: Off".to_owned()
+                                    },
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::toggle_interactive),
+                                ),
                             )
                             .child(
                                 btn(
@@ -416,7 +570,14 @@ impl Render for PaneLegendView {
                             ),
                     ),
             )
-            .child(div().flex_1().w_full().child(self.chart.clone()))
+            .child(
+                div()
+                    .id("chart-host")
+                    .test_support()
+                    .flex_1()
+                    .w_full()
+                    .child(self.chart.clone()),
+            )
     }
 }
 

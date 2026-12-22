@@ -1,9 +1,11 @@
 //! Host callbacks for viewport, crosshair, pointer interception, click,
 //! context-menu, and keyboard events.
 
+use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{KeyDownEvent, Modifiers, MouseButton, Pixels, Point};
+use gpui_klinechart_core::ValueProjection;
 
 use crate::pane::PaneId;
 use crate::primitive::{PrimitiveHit, PrimitiveId};
@@ -28,6 +30,8 @@ pub enum ChartHitRegion {
     Plot,
     /// Inside a pane's right vertical value axis.
     ValueAxis,
+    /// Inside a pane's left vertical value axis.
+    LeftValueAxis,
     /// Inside the bottom time axis (including any reserved marks band).
     TimeAxis,
     /// Near a horizontal separator between panes.
@@ -90,7 +94,7 @@ pub enum PointerAction {
 ///
 /// This is a library-emitted output event constructed by [`crate::KLineChart`]
 /// and passed to host callbacks.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ChartPointerEvent {
     /// Event kind.
@@ -101,11 +105,15 @@ pub struct ChartPointerEvent {
     pub modifiers: Modifiers,
     /// Chart region under `window_position`.
     pub region: ChartHitRegion,
-    /// Target pane for [`ChartHitRegion::Plot`] and [`ChartHitRegion::ValueAxis`]
-    /// (`O(1)` clone via `Arc<str>`); `None` for other regions.
+    /// Target pane for [`ChartHitRegion::Plot`], [`ChartHitRegion::ValueAxis`],
+    /// and [`ChartHitRegion::LeftValueAxis`] (`O(1)` clone via `Arc<str>`);
+    /// `None` for other regions.
     pub pane: Option<PaneId>,
     /// Pointer position in GPUI window coordinates.
     pub window_position: Point<Pixels>,
+    /// Pointer position in chart-local coordinates relative to the container
+    /// origin, or `None` before layout.
+    pub local_position: Option<Point<Pixels>>,
     /// Continuous logical bar index at `window_position.x`, if a time
     /// projection exists.
     pub logical_index: Option<f64>,
@@ -116,6 +124,57 @@ pub struct ChartPointerEvent {
     pub value: Option<f64>,
     /// Topmost mounted [`crate::Primitive`] hit under `window_position`, if any.
     pub hit: Option<(PrimitiveId, PrimitiveHit)>,
+    pub(crate) value_projection: Option<ValueProjection>,
+    pub(crate) container_origin_y: Option<f64>,
+}
+
+impl fmt::Debug for ChartPointerEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChartPointerEvent")
+            .field("kind", &self.kind)
+            .field("button", &self.button)
+            .field("modifiers", &self.modifiers)
+            .field("region", &self.region)
+            .field("pane", &self.pane)
+            .field("window_position", &self.window_position)
+            .field("local_position", &self.local_position)
+            .field("logical_index", &self.logical_index)
+            .field("timestamp", &self.timestamp)
+            .field("value", &self.value)
+            .field("hit", &self.hit)
+            .finish()
+    }
+}
+
+impl ChartPointerEvent {
+    /// Projects `value` onto window-space vertical coordinates using the target
+    /// pane's active scale projection, matching [`Self::window_position`] and
+    /// [`crate::KLineChart::value_to_y`].
+    ///
+    /// On [`ChartHitRegion::LeftValueAxis`], the projection uses the pane's
+    /// [`crate::ValueScaleId::Left`] scale; on [`ChartHitRegion::Plot`] and
+    /// [`ChartHitRegion::ValueAxis`], it uses the pane's primary
+    /// [`crate::ValueScaleId::Right`] scale. Returns `None` outside value
+    /// panes, before layout, or when `value` cannot be projected.
+    #[must_use]
+    pub fn value_to_y(&self, value: f64) -> Option<f64> {
+        self.value_projection?.value_to_y(value)
+    }
+
+    /// Projects `value` onto chart-local vertical coordinates relative to the
+    /// container origin, matching [`Self::local_position`] and
+    /// [`crate::KLineChart::value_to_local_y`].
+    ///
+    /// On [`ChartHitRegion::LeftValueAxis`], the projection uses the pane's
+    /// [`crate::ValueScaleId::Left`] scale; on [`ChartHitRegion::Plot`] and
+    /// [`ChartHitRegion::ValueAxis`], it uses the pane's primary
+    /// [`crate::ValueScaleId::Right`] scale. Returns `None` outside value
+    /// panes, before layout, or when `value` cannot be projected.
+    #[must_use]
+    pub fn value_to_local_y(&self, value: f64) -> Option<f64> {
+        Some(self.value_projection?.value_to_y(value)? - self.container_origin_y?)
+    }
 }
 
 /// Primary pointer/scroll interceptor invoked before built-in chart pan/zoom
@@ -133,3 +192,37 @@ pub type PointerCallback = Rc<dyn Fn(&ChartPointerEvent)>;
 /// after mutating an `Rc<RefCell<Primitive>>`). Return `false` to let the
 /// event propagate without repainting.
 pub type KeyCallback = Rc<dyn Fn(&KeyDownEvent) -> bool>;
+
+/// Native GPUI events emitted by [`crate::KLineChart`] via
+/// [`gpui_kit::EventEmitter`].
+///
+/// Events are emitted alongside the legacy single-slot callback setters
+/// (`set_on_viewport_change`, `set_on_crosshair_change`, `set_on_click`,
+/// `set_on_context_menu`, `set_on_pointer_event`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ChartEvent {
+    /// The horizontal time viewport changed to `(bar_spacing, right_offset)`.
+    ViewportChanged {
+        /// Horizontal distance between adjacent bar centers in logical pixels.
+        bar_spacing: f64,
+        /// Right offset in bar slots past the latest bar.
+        right_offset: f64,
+    },
+    /// The local crosshair snapshot changed (never emitted by
+    /// `set_external_crosshair` or `try_set_pinned_crosshair`).
+    CrosshairChanged(Option<(PaneId, i64, f64)>),
+    /// Unconsumed left-button single click (`drag_distance <= 3px`, `click_count == 1`).
+    Clicked(ChartPointerEvent),
+    /// Unconsumed left-button double click (`drag_distance <= 3px`, `click_count >= 2`).
+    DoubleClicked(ChartPointerEvent),
+    /// Unconsumed right-button press opening a host context menu.
+    ContextMenu(ChartPointerEvent),
+    /// Unconsumed pointer move inside chart bounds while no built-in drag or
+    /// external capture is active (emitted only when
+    /// [`crate::ChartOptions::emit_pointer_move_events`] is `true`).
+    PointerMoved(ChartPointerEvent),
+    /// Edge-triggered notification emitted once when the pointer transitions
+    /// from inside the chart bounds to outside.
+    PointerLeft,
+}

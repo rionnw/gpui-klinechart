@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui_kit::{Bounds, Window, fill, point, px, size};
 use gpui_klinechart_core::ValueProjection;
 
-use crate::style::BarColorOverride;
+use crate::style::{BarColorOverride, MainSeriesStyle};
 
 use super::conflation::{
     conflation_bucket_center_index, for_each_conflated_bar_bucket_with_colors,
@@ -65,11 +65,15 @@ fn paint_candle_at(
         return;
     };
     let is_up = close >= open;
-    let (mut body_color, mut wick_color, mut border_color) = if is_up {
-        (ctx.palette.up_candle, ctx.up_wick, ctx.up_border)
-    } else {
-        (ctx.palette.down_candle, ctx.down_wick, ctx.down_border)
-    };
+    let is_flat = close == open;
+    let (mut body_color, mut wick_color, mut border_color) =
+        if is_flat && let Some(flat) = ctx.flat_candle {
+            (flat, flat, None)
+        } else if is_up {
+            (ctx.palette.up_candle, ctx.up_wick, ctx.up_border)
+        } else {
+            (ctx.palette.down_candle, ctx.down_wick, ctx.down_border)
+        };
     if let Some(ovr) = color_override {
         if let Some(c) = ovr.body {
             body_color = to_hsla(c);
@@ -97,7 +101,9 @@ fn paint_candle_at(
     let body_top = y_open.min(y_close);
     let body_h = (y_open - y_close).abs().max(ctx.hairline);
     let body_bottom = body_top + body_h;
-    let draw_hollow = is_up && ctx.style.hollow_up_candles && body_w >= 3.0 && body_h >= 3.0;
+    let hollow_up = matches!(ctx.main_series_style, MainSeriesStyle::HollowCandlestick)
+        || ctx.style.hollow_up_candles;
+    let draw_hollow = is_up && hollow_up && body_w >= 3.0 && body_h >= 3.0;
     let paint_border = |window: &mut Window, border: gpui_kit::Hsla| {
         let t = 1.0_f64.max(ctx.hairline);
         // Top & bottom horizontal edges.
@@ -164,7 +170,7 @@ fn paint_candle_at(
             ),
             wick_color,
         ));
-        let fill_color = if is_up && ctx.style.hollow_up_candles {
+        let fill_color = if is_up && hollow_up {
             border_color.unwrap_or(body_color)
         } else {
             body_color
@@ -226,7 +232,11 @@ pub(super) fn paint_ohlc_bars(
                 .and_then(|ovr| ovr.body.or(ovr.wick).or(ovr.border))
                 .map(to_hsla)
                 .unwrap_or_else(|| {
-                    if close >= open {
+                    if close == open
+                        && let Some(flat) = ctx.flat_candle
+                    {
+                        flat
+                    } else if close >= open {
                         ctx.palette.up_candle
                     } else {
                         ctx.palette.down_candle

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use gpui_klinechart_core::ChartModel;
 
-use crate::options::CrosshairMode;
+use crate::options::{CrosshairMode, PinnedCrosshair};
 use crate::pane::PaneAxis;
 use crate::style::{BarColorOverride, ChartStyle, MainSeriesStyle};
 
@@ -21,6 +21,7 @@ pub struct ChartFrame<'a> {
     pub style: &'a ChartStyle,
     /// Optional local pointer position relative to the chart bounds origin.
     pub cursor_local: Option<(f64, f64)>,
+    pub(super) pinned_crosshair: Option<&'a PinnedCrosshair>,
     pub(super) external_crosshair_timestamp: Option<i64>,
     pub(super) render_cache: Option<&'a RefCell<RenderCache>>,
     pub(super) style_revision: u64,
@@ -33,6 +34,7 @@ pub struct ChartFrame<'a> {
     pub(super) primitives: &'a [PrimitiveFrame<'a>],
     pub(super) enable_conflation: bool,
     pub(super) value_axis_width: Option<f64>,
+    pub(super) left_value_axis_width: Option<f64>,
     pub(super) crosshair_mode: CrosshairMode,
 }
 
@@ -46,6 +48,7 @@ impl<'a> ChartFrame<'a> {
             panes,
             style,
             cursor_local: None,
+            pinned_crosshair: None,
             external_crosshair_timestamp: None,
             render_cache: None,
             style_revision: 0,
@@ -58,6 +61,7 @@ impl<'a> ChartFrame<'a> {
             primitives: &[],
             enable_conflation: true,
             value_axis_width: None,
+            left_value_axis_width: None,
             crosshair_mode: CrosshairMode::Normal,
         }
     }
@@ -142,6 +146,16 @@ impl<'a> ChartFrame<'a> {
         self
     }
 
+    /// Sets an optional programmatically pinned crosshair (takes precedence
+    /// over both live cursor hover and synchronized external crosshairs; falls
+    /// back to live cursor or external crosshair if the target pane is removed
+    /// or both `value` and `timestamp` fall outside the visible plot range).
+    #[must_use]
+    pub fn with_pinned_crosshair(mut self, pinned: Option<&'a PinnedCrosshair>) -> Self {
+        self.pinned_crosshair = pinned;
+        self
+    }
+
     /// Sets an optional externally synchronized crosshair timestamp (vertical
     /// line and time badge only; ignored when a local cursor is active).
     #[must_use]
@@ -162,6 +176,14 @@ impl<'a> ChartFrame<'a> {
     #[must_use]
     pub(crate) fn with_value_axis_width(mut self, width: f64) -> Self {
         self.value_axis_width = Some(width);
+        self
+    }
+
+    /// Sets a pre-measured left value-axis width to avoid re-measuring inside
+    /// `paint`.
+    #[must_use]
+    pub(crate) fn with_left_value_axis_width(mut self, width: f64) -> Self {
+        self.left_value_axis_width = Some(width);
         self
     }
 }

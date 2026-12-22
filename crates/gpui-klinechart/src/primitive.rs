@@ -11,16 +11,18 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
-    App, Bounds, ContentMask, CursorStyle, FontWeight, Hsla, Pixels, Point, ShapedLine,
-    SharedString, TextRun, Window, fill, font, point, px, rgba, size,
+    App, Bounds, ContentMask, CursorStyle, FontFeatures, FontWeight, Hsla, Pixels, Point,
+    ShapedLine, SharedString, TextRun, Window, fill, font, point, px, rgba, size,
 };
 use gpui_klinechart_core::{
     ChartModel, TimeProjection, ValueConstraint, ValueProjection, ValueScaleMode, ValueSeries,
 };
 
-use crate::pane::{PaneId, SeriesId};
+use crate::layout::pane_effective_height;
+use crate::pane::{PaneId, SecondaryScaleAxis, SeriesId, ValueScaleId};
 use crate::style::{
     ChartStyle, Color, MainSeriesStyle, SeriesStyle, ValueFormat, format_pane_label,
     format_time_label,
@@ -49,7 +51,10 @@ impl fmt::Display for PrimitiveId {
     }
 }
 
-type TextShapeTuple<'a> = (&'a str, u32, [u32; 4], u32, &'a str);
+static TABULAR_NUMS_FEATURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+
+type TextShapeTuple<'a> = (&'a str, u32, [u32; 4], u32, &'a str, bool);
 
 trait TextShapeLookup {
     fn as_tuple(&self) -> TextShapeTuple<'_>;
@@ -62,6 +67,7 @@ struct TextShapeKey {
     color_bits: [u32; 4],
     weight_bits: u32,
     font_family: String,
+    tabular_nums: bool,
 }
 
 impl TextShapeLookup for TextShapeKey {
@@ -72,6 +78,7 @@ impl TextShapeLookup for TextShapeKey {
             self.color_bits,
             self.weight_bits,
             self.font_family.as_str(),
+            self.tabular_nums,
         )
     }
 }
@@ -82,6 +89,7 @@ struct TextShapeQuery<'a> {
     color_bits: [u32; 4],
     weight_bits: u32,
     font_family: &'a str,
+    tabular_nums: bool,
 }
 
 impl TextShapeLookup for TextShapeQuery<'_> {
@@ -92,6 +100,7 @@ impl TextShapeLookup for TextShapeQuery<'_> {
             self.color_bits,
             self.weight_bits,
             self.font_family,
+            self.tabular_nums,
         )
     }
 }
@@ -148,6 +157,7 @@ impl TextShapeCache {
         color: Hsla,
         weight: FontWeight,
         font_family: &str,
+        tabular_nums: bool,
     ) -> bool {
         let query = TextShapeQuery {
             text,
@@ -160,6 +170,7 @@ impl TextShapeCache {
             ],
             weight_bits: weight.0.to_bits(),
             font_family,
+            tabular_nums,
         };
         self.current.contains_key(&query as &dyn TextShapeLookup)
     }
@@ -172,6 +183,7 @@ impl TextShapeCache {
         self.current.insert(key, line);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn shape(
         &mut self,
         window: &mut Window,
@@ -180,6 +192,7 @@ impl TextShapeCache {
         color: Hsla,
         weight: FontWeight,
         font_family: &str,
+        tabular_nums: bool,
     ) -> ShapedLine {
         let font_size_bits = font_size.to_bits();
         let color_bits = [
@@ -195,6 +208,7 @@ impl TextShapeCache {
             color_bits,
             weight_bits,
             font_family,
+            tabular_nums,
         };
         if let Some(line) = self.current.get(&query as &dyn TextShapeLookup) {
             return line.clone();
@@ -203,7 +217,15 @@ impl TextShapeCache {
             self.insert_current(key, line.clone());
             return line;
         }
-        let line = shape_line_uncached(window, text, font_size, color, weight, font_family);
+        let line = shape_line_uncached(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        );
         self.insert_current(
             TextShapeKey {
                 text: text.to_owned(),
@@ -211,6 +233,7 @@ impl TextShapeCache {
                 color_bits,
                 weight_bits,
                 font_family: font_family.to_owned(),
+                tabular_nums,
             },
             line.clone(),
         );
@@ -225,10 +248,14 @@ pub(crate) fn shape_line_uncached(
     color: Hsla,
     weight: FontWeight,
     font_family: &str,
+    tabular_nums: bool,
 ) -> ShapedLine {
     let label: SharedString = text.to_owned().into();
     let mut font = font(font_family);
     font.weight = weight;
+    if tabular_nums {
+        font.features = TABULAR_NUMS_FEATURES.clone();
+    }
     let run = TextRun {
         len: label.len(),
         font,
@@ -256,6 +283,15 @@ pub enum PrimitiveLayer {
     /// lines, markers, shapes, and trading overlays).
     #[default]
     AboveSeries,
+    /// Painted above the crosshair and axis badges (for example interactive
+    /// crosshair action buttons or topmost HUD affordances).
+    ///
+    /// Stage 12 painting is clipped to `plot_bounds()` (pane-scoped) or
+    /// `stack_bounds()` (`FullStack`), while `hit_test` runs before axis
+    /// passes so controls near or straddling axis borders remain reachable.
+    /// Clamp hit rects to `ctx.plot_bounds()` / `ctx.stack_bounds()` inside
+    /// `hit_test` if strict visual-clip parity is desired.
+    AboveCrosshair,
 }
 
 /// Mounting scope of a [`Primitive`].
@@ -273,7 +309,7 @@ pub enum PrimitiveScope {
 }
 
 /// Identifies which stage/clip region is currently being hit-tested,
-/// guaranteeing hit order strictly mirrors the 11-stage draw order.
+/// guaranteeing hit order strictly mirrors the 12-stage draw order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrimitiveHitPass {
@@ -366,6 +402,8 @@ pub struct SeriesFrame<'a> {
     pub title: Option<&'a str>,
     /// Target pane ([`PaneId::Main`] or [`PaneId::Named`]).
     pub pane: &'a PaneId,
+    /// Target vertical scale within `pane` (defaults to [`ValueScaleId::Right`]).
+    pub value_scale: &'a ValueScaleId,
     /// Value constraint for vertical scaling/clipping.
     pub constraint: ValueConstraint,
     /// Scalar point values indexed by the series's own timeline.
@@ -396,6 +434,7 @@ impl<'a> SeriesFrame<'a> {
             id: None,
             title: None,
             pane,
+            value_scale: &ValueScaleId::Right,
             constraint: series.constraint(),
             values: series.values(),
             index_map,
@@ -423,6 +462,13 @@ impl<'a> SeriesFrame<'a> {
     #[must_use]
     pub const fn with_title(mut self, title: &'a str) -> Self {
         self.title = Some(title);
+        self
+    }
+
+    /// Targets a specific vertical value scale within [`Self::pane`].
+    #[must_use]
+    pub const fn with_value_scale(mut self, scale: &'a ValueScaleId) -> Self {
+        self.value_scale = scale;
         self
     }
 
@@ -705,6 +751,10 @@ pub struct PrimitivePaintContext<'a> {
     stack_bounds: Bounds<Pixels>,
     pane_bounds: &'a [Bounds<Pixels>],
     value_axis_bounds: Bounds<Pixels>,
+    left_value_axis_bounds: Option<Bounds<Pixels>>,
+    extra_scales: &'a [SecondaryScaleAxis],
+    pane_rect_top: f64,
+    pane_rect_height: f64,
     time_axis_bounds: Bounds<Pixels>,
     visible_range: (usize, usize),
     scale_factor: f64,
@@ -717,6 +767,11 @@ pub struct PrimitivePaintContext<'a> {
     main_series_style: MainSeriesStyle,
     main_series_visible: bool,
     crosshair_index: Option<usize>,
+    crosshair_pane: Option<&'a PaneId>,
+    crosshair_y: Option<f64>,
+    crosshair_value: Option<f64>,
+    crosshair_pinned: bool,
+    cursor_position: Option<Point<Pixels>>,
     series: &'a dyn SeriesList,
     resolved_axis_tag_ys: &'a [f64],
 }
@@ -732,6 +787,10 @@ pub(crate) struct PrimitiveContextSpec<'a> {
     pub(crate) stack_bounds: Bounds<Pixels>,
     pub(crate) pane_bounds: &'a [Bounds<Pixels>],
     pub(crate) value_axis_bounds: Bounds<Pixels>,
+    pub(crate) left_value_axis_bounds: Option<Bounds<Pixels>>,
+    pub(crate) extra_scales: &'a [SecondaryScaleAxis],
+    pub(crate) pane_rect_top: f64,
+    pub(crate) pane_rect_height: f64,
     pub(crate) time_axis_bounds: Bounds<Pixels>,
     pub(crate) visible_range: Range<usize>,
     pub(crate) scale_factor: f64,
@@ -744,6 +803,11 @@ pub(crate) struct PrimitiveContextSpec<'a> {
     pub(crate) main_series_style: MainSeriesStyle,
     pub(crate) main_series_visible: bool,
     pub(crate) crosshair_index: Option<usize>,
+    pub(crate) crosshair_pane: Option<&'a PaneId>,
+    pub(crate) crosshair_y: Option<f64>,
+    pub(crate) crosshair_value: Option<f64>,
+    pub(crate) crosshair_pinned: bool,
+    pub(crate) cursor_position: Option<Point<Pixels>>,
     pub(crate) series: &'a dyn SeriesList,
     pub(crate) resolved_axis_tag_ys: &'a [f64],
 }
@@ -761,6 +825,10 @@ impl<'a> PrimitivePaintContext<'a> {
             stack_bounds: spec.stack_bounds,
             pane_bounds: spec.pane_bounds,
             value_axis_bounds: spec.value_axis_bounds,
+            left_value_axis_bounds: spec.left_value_axis_bounds,
+            extra_scales: spec.extra_scales,
+            pane_rect_top: spec.pane_rect_top,
+            pane_rect_height: spec.pane_rect_height,
             time_axis_bounds: spec.time_axis_bounds,
             visible_range: (spec.visible_range.start, spec.visible_range.end),
             scale_factor: spec.scale_factor,
@@ -773,6 +841,11 @@ impl<'a> PrimitivePaintContext<'a> {
             main_series_style: spec.main_series_style,
             main_series_visible: spec.main_series_visible,
             crosshair_index: spec.crosshair_index,
+            crosshair_pane: spec.crosshair_pane,
+            crosshair_y: spec.crosshair_y,
+            crosshair_value: spec.crosshair_value,
+            crosshair_pinned: spec.crosshair_pinned,
+            cursor_position: spec.cursor_position,
             series: spec.series,
             resolved_axis_tag_ys: spec.resolved_axis_tag_ys,
         }
@@ -821,6 +894,44 @@ impl<'a> PrimitivePaintContext<'a> {
     #[must_use]
     pub fn crosshair_index(&self) -> Option<usize> {
         self.crosshair_index
+    }
+
+    /// Pane owning the active horizontal crosshair line, or `None` when no
+    /// horizontal crosshair is active.
+    #[must_use]
+    pub fn crosshair_pane(&self) -> Option<&'a PaneId> {
+        self.crosshair_pane
+    }
+
+    /// Window-space vertical coordinate of the active horizontal crosshair line.
+    ///
+    /// Scoped to this primitive's pane for pane-scoped primitives (or any
+    /// active pane for [`PrimitiveScope::FullStack`]).
+    #[must_use]
+    pub fn crosshair_y(&self) -> Option<f64> {
+        self.crosshair_y
+    }
+
+    /// Raw un-transformed value of the active horizontal crosshair line.
+    ///
+    /// Scoped identically to [`Self::crosshair_y`].
+    #[must_use]
+    pub fn crosshair_value(&self) -> Option<f64> {
+        self.crosshair_value
+    }
+
+    /// Returns `true` when the active crosshair was resolved from
+    /// [`crate::PinnedCrosshair`].
+    #[must_use]
+    pub fn is_crosshair_pinned(&self) -> bool {
+        self.crosshair_pinned
+    }
+
+    /// Live pointer position in window coordinates when inside the chart
+    /// bounds, or `None` otherwise.
+    #[must_use]
+    pub fn cursor_position(&self) -> Option<Point<Pixels>> {
+        self.cursor_position
     }
 
     /// Iterates mounted external series belonging to THIS pane (or all series
@@ -885,6 +996,13 @@ impl<'a> PrimitivePaintContext<'a> {
     #[must_use]
     pub fn value_axis_bounds(&self) -> Bounds<Pixels> {
         self.value_axis_bounds
+    }
+
+    /// Window bounds of the target pane's optional left value axis (or full
+    /// left axis strip when `FullStack`), or `None` when inactive.
+    #[must_use]
+    pub fn left_value_axis_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.left_value_axis_bounds
     }
 
     /// Window bounds of the bottom time axis.
@@ -971,6 +1089,36 @@ impl<'a> PrimitivePaintContext<'a> {
         self.value_projection.y_to_value(y)
     }
 
+    fn projection_for_scale(&self, scale: &ValueScaleId) -> Option<ValueProjection> {
+        if scale.is_right() {
+            return Some(*self.value_projection);
+        }
+        let sec = self.extra_scales.iter().find(|sec| sec.id == *scale)?;
+        let (proj_h, _) = pane_effective_height(
+            self.pane_rect_height,
+            sec.all_non_negative,
+            sec.scale.is_inverted(),
+            sec.scale.mode(),
+            sec.scale.min(),
+            self.style.label_font_size,
+        );
+        sec.scale.projection(self.pane_rect_top, proj_h)
+    }
+
+    /// Projects a value onto vertical window space using `scale` on THIS pane
+    /// (falling back to `None` when `scale` is not registered).
+    #[must_use]
+    pub fn value_to_y_on(&self, scale: &ValueScaleId, value: f64) -> Option<f64> {
+        self.projection_for_scale(scale)?.value_to_y(value)
+    }
+
+    /// Converts a vertical window coordinate to a raw value in `scale` on THIS
+    /// pane (falling back to `None` when `scale` is not registered).
+    #[must_use]
+    pub fn y_to_value_on(&self, scale: &ValueScaleId, y: f64) -> Option<f64> {
+        self.projection_for_scale(scale)?.y_to_value(y)
+    }
+
     /// Formats a value using THIS pane's active [`ValueFormat`] and
     /// [`ValueScaleMode`].
     #[must_use]
@@ -1003,7 +1151,8 @@ impl<'a> PrimitivePaintContext<'a> {
         )
     }
 
-    /// Formats a timestamp using [`ChartStyle::time_formatter`] and
+    /// Formats a timestamp using [`ChartStyle::time_formatter`],
+    /// [`ChartStyle::time_zone_offset_resolver`], and
     /// [`ChartStyle::time_zone_offset_seconds`].
     #[must_use]
     pub fn format_time(&self, timestamp: i64) -> String {
@@ -1151,12 +1300,27 @@ impl<'a> PrimitivePaintContext<'a> {
         weight: FontWeight,
     ) -> ShapedLine {
         let font_family = &self.style.font_family;
+        let tabular_nums = self.style.tabular_nums;
         if let Some(cache) = self.text_cache {
-            cache
-                .borrow_mut()
-                .shape(window, text, font_size, color, weight, font_family)
+            cache.borrow_mut().shape(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         } else {
-            shape_line_uncached(window, text, font_size, color, weight, font_family)
+            shape_line_uncached(
+                window,
+                text,
+                font_size,
+                color,
+                weight,
+                font_family,
+                tabular_nums,
+            )
         }
     }
 }
@@ -1521,6 +1685,7 @@ mod tests {
             color_bits: [1, 2, 3, 4],
             weight_bits: 400.0_f32.to_bits(),
             font_family: ".SystemUIFont".to_owned(),
+            tabular_nums: true,
         };
         let query = TextShapeQuery {
             text: "100.50",
@@ -1528,15 +1693,24 @@ mod tests {
             color_bits: [1, 2, 3, 4],
             weight_bits: 400.0_f32.to_bits(),
             font_family: ".SystemUIFont",
+            tabular_nums: true,
         };
         let owned_ref: &dyn TextShapeLookup = owned.borrow();
         let query_ref: &dyn TextShapeLookup = &query;
         assert!(owned_ref == query_ref);
         assert_eq!(hash_lookup(owned_ref), hash_lookup(query_ref));
 
+        let non_tabular_query = TextShapeQuery {
+            tabular_nums: false,
+            ..query
+        };
+        let non_tabular_ref: &dyn TextShapeLookup = &non_tabular_query;
+        assert!(owned_ref != non_tabular_ref);
+
         let mut map = HashMap::new();
         map.insert(owned, 42usize);
         assert_eq!(map.get(query_ref), Some(&42));
+        assert_eq!(map.get(non_tabular_ref), None);
     }
 
     #[test]
@@ -1686,5 +1860,28 @@ mod tests {
 
         assert_eq!(super::add_f64_offset_i64(i64::MIN, -1e100), i64::MIN);
         assert_eq!(super::add_f64_offset_i64(i64::MAX, 1e100), i64::MAX);
+    }
+
+    #[test]
+    fn series_frame_remains_copy_and_defaults_to_right_scale() {
+        use super::SeriesFrame;
+        use crate::pane::{PaneId, ValueScaleId};
+        use crate::style::{LineStyle, SeriesStyle};
+        use gpui_klinechart_core::ValueSeries;
+
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<SeriesFrame<'_>>();
+
+        let mut series = ValueSeries::new();
+        series.try_replace_all(&[(0, Some(1.0))]).unwrap();
+        let pane = PaneId::Main;
+        let idx = [Some(0)];
+        let colors = [None];
+        let style = SeriesStyle::Line(LineStyle::default());
+        let frame = SeriesFrame::from_aligned(&pane, &series, &idx, style, &colors);
+        let copied = frame;
+        assert_eq!(copied.value_scale, &ValueScaleId::Right);
+        let left_frame = frame.with_value_scale(&ValueScaleId::Left);
+        assert_eq!(left_frame.value_scale, &ValueScaleId::Left);
     }
 }

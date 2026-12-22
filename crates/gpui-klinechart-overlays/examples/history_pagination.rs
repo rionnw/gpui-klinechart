@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
 use gpui_klinechart::{ChartStyle, KLineChart, PaneId};
@@ -260,6 +261,7 @@ impl Render for HistoryPaginationView {
         let btn = |id: &'static str, label: String| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(4.0))
@@ -359,6 +361,8 @@ impl Render for HistoryPaginationView {
             )
             .child(
                 div()
+                    .id("chart-host")
+                    .test_support()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()

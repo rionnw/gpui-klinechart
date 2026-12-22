@@ -7,7 +7,7 @@ pub(crate) use crate::primitive::{
 };
 use crate::style::{ChartStyle, MainSeriesStyle, SeriesStyle};
 
-use super::context::{ResolvedPane, SeriesSource};
+use super::context::{ResolvedExtraScale, ResolvedPane, SeriesSource};
 use super::time_axis::TimeTickScratch;
 
 /// Pre-resolved static `Hsla` colors for one series (external or main scalar).
@@ -74,11 +74,17 @@ pub(crate) struct RenderCache {
     pub(super) down_wick: Hsla,
     pub(super) up_border: Option<Hsla>,
     pub(super) down_border: Option<Hsla>,
+    pub(super) pane_separator_color: Hsla,
+    pub(super) flat_candle: Option<Hsla>,
     pub(super) crosshair_color: Hsla,
+    pub(super) crosshair_label_background: Hsla,
+    pub(super) crosshair_label_text: Hsla,
+    pub(super) last_price_line_color: Option<Hsla>,
     pub(super) main_series_colors: Option<ResolvedSeriesColors>,
     pub(super) series_colors: Vec<ResolvedSeriesColors>,
     pub(super) rects_scratch: Vec<PaneRect>,
     pub(super) resolved_panes_scratch: Vec<ResolvedPane>,
+    pub(super) resolved_extra_scales_scratch: Vec<ResolvedExtraScale>,
     pub(super) pane_bounds_scratch: Vec<Bounds<Pixels>>,
     pub(super) value_ticks_scratch: Vec<f64>,
     pub(super) axis_tags_scratch: ValueAxisTagScratch,
@@ -102,7 +108,9 @@ impl RenderCache {
     ) {
         let next_main_colors = match main_series_style {
             MainSeriesStyle::Scalar(s) => Some(ResolvedSeriesColors::from_style(s)),
-            MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar => None,
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar => None,
         };
         if self.style_revision == Some(style_revision)
             && self.palette.is_some()
@@ -116,11 +124,25 @@ impl RenderCache {
         self.down_wick = style.down_wick.map(to_hsla).unwrap_or(palette.down_candle);
         self.up_border = style.up_border.map(to_hsla);
         self.down_border = style.down_border.map(to_hsla);
+        self.pane_separator_color = style
+            .pane_separator_color
+            .map(to_hsla)
+            .unwrap_or(palette.border);
+        self.flat_candle = style.flat_candle.map(to_hsla);
         self.crosshair_color = to_hsla(
             style
                 .crosshair_color
                 .unwrap_or_else(|| style.muted_text.with_alpha(160)),
         );
+        self.crosshair_label_background = style
+            .crosshair_label_background
+            .map(to_hsla)
+            .unwrap_or(palette.border);
+        self.crosshair_label_text = style
+            .crosshair_label_text
+            .map(to_hsla)
+            .unwrap_or(palette.text);
+        self.last_price_line_color = style.last_price_line_color.map(to_hsla);
         self.palette = Some(palette);
         self.style_revision = Some(style_revision);
         self.main_series_colors = next_main_colors;

@@ -1,19 +1,18 @@
 //! Multi-timeframe linked chart workspace example demonstrating bidirectional
 //! crosshair + `LegendPrimitive` synchronization, toggleable `visible_time_range`
-//! synchronization, host-side live multi-timeframe tick aggregation via
-//! `KLineChart::batch`, crosshair mode sync, pane reordering, and dark/light
-//! theme switching.
+//! synchronization via `EventEmitter<ChartEvent>` (`cx.subscribe`), host-side
+//! live multi-timeframe tick aggregation via `KLineChart::batch`, crosshair mode
+//! sync, pane reordering, and dark/light theme switching.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example multi_chart_sync`
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
-use gpui_klinechart::{ChartStyle, CrosshairMode, KLineChart, PaneId};
+use gpui_klinechart::{ChartEvent, ChartStyle, CrosshairMode, KLineChart, PaneId};
 use gpui_klinechart_indicators::{Boll, Ema, IndicatorOverlayController, Rsi, Sma, Volume};
 use gpui_klinechart_overlays::LegendPrimitive;
 
@@ -23,39 +22,13 @@ const STEP_15M: i64 = 900_000;
 const STEP_1H: i64 = 3_600_000;
 const INITIAL_5M_BARS: usize = 960; // 80 hours
 
-struct SyncHub {
-    syncing: bool,
-    local_crosshair: [Option<i64>; 3],
-    last_crosshair_source: Option<usize>,
-    crosshair_dirty: bool,
-    viewport_source: Option<usize>,
-    last_pushed_range: [Option<(i64, i64)>; 3],
-}
-
-impl SyncHub {
-    fn new() -> Self {
-        Self {
-            syncing: false,
-            local_crosshair: [None; 3],
-            last_crosshair_source: None,
-            crosshair_dirty: false,
-            viewport_source: None,
-            last_pushed_range: [None; 3],
-        }
-    }
-
-    fn active_crosshair(&self) -> Option<(usize, i64)> {
-        self.last_crosshair_source
-            .filter(|&i| self.local_crosshair[i].is_some())
-            .or_else(|| (0..3).find(|&i| self.local_crosshair[i].is_some()))
-            .and_then(|i| self.local_crosshair[i].map(|ts| (i, ts)))
-    }
-}
-
 struct MultiChartSyncView {
     charts: [Entity<KLineChart>; 3],
     indicators: [IndicatorOverlayController; 3],
-    hub: Rc<RefCell<SyncHub>>,
+    syncing: bool,
+    local_crosshair: [Option<i64>; 3],
+    last_crosshair_source: Option<usize>,
+    last_pushed_range: [Option<(i64, i64)>; 3],
     dark: bool,
     crosshair_sync: bool,
     viewport_sync: bool,
@@ -154,32 +127,10 @@ impl MultiChartSyncView {
 
         let charts = [chart_5m, chart_15m, chart_1h];
         let indicators = [ind_5m, ind_15m, ind_1h];
-        let hub = Rc::new(RefCell::new(SyncHub::new()));
 
         for (idx, chart) in charts.iter().enumerate() {
-            let hub_ch = hub.clone();
-            let hub_vp = hub.clone();
-            chart.update(cx, |c, _| {
-                c.set_on_crosshair_change(Some(Rc::new(move |info| {
-                    let mut st = hub_ch.borrow_mut();
-                    let next_ts = info.map(|(_, ts, _)| ts);
-                    if st.local_crosshair[idx] != next_ts {
-                        st.local_crosshair[idx] = next_ts;
-                        if next_ts.is_some() {
-                            st.last_crosshair_source = Some(idx);
-                        }
-                        st.crosshair_dirty = true;
-                    }
-                })));
-                c.set_on_viewport_change(Some(Rc::new(move |_, _| {
-                    let mut st = hub_vp.borrow_mut();
-                    if !st.syncing {
-                        st.viewport_source = Some(idx);
-                    }
-                })));
-            });
-            cx.observe(chart, |this, _, cx| {
-                this.on_chart_notified(cx);
+            cx.subscribe(chart, move |this, _, event: &ChartEvent, cx| {
+                this.on_chart_event(idx, event, cx);
             })
             .detach();
         }
@@ -198,7 +149,10 @@ impl MultiChartSyncView {
         Self {
             charts,
             indicators,
-            hub,
+            syncing: false,
+            local_crosshair: [None; 3],
+            last_crosshair_source: None,
+            last_pushed_range: [None; 3],
             dark: true,
             crosshair_sync: true,
             viewport_sync: true,
@@ -211,35 +165,39 @@ impl MultiChartSyncView {
         }
     }
 
-    fn on_chart_notified(&mut self, cx: &mut Context<Self>) {
-        let (crosshair_action, viewport_src) = {
-            let mut st = self.hub.borrow_mut();
-            if st.syncing {
-                return;
-            }
-            let ch = if st.crosshair_dirty {
-                st.crosshair_dirty = false;
-                self.crosshair_sync.then(|| st.active_crosshair())
-            } else {
-                None
-            };
-            let vp = st.viewport_source.take();
-            (ch, vp)
-        };
+    fn active_crosshair(&self) -> Option<(usize, i64)> {
+        self.last_crosshair_source
+            .filter(|&i| self.local_crosshair[i].is_some())
+            .or_else(|| (0..3).find(|&i| self.local_crosshair[i].is_some()))
+            .and_then(|i| self.local_crosshair[i].map(|ts| (i, ts)))
+    }
 
-        if let Some(active) = crosshair_action {
-            self.apply_crosshair_sync(active, cx);
+    fn on_chart_event(&mut self, idx: usize, event: &ChartEvent, cx: &mut Context<Self>) {
+        if self.syncing {
+            return;
         }
-
-        if self.viewport_sync
-            && let Some(src) = viewport_src
-        {
-            self.sync_viewports_from(src, cx);
+        match event {
+            ChartEvent::CrosshairChanged(info) => {
+                let next_ts = info.as_ref().map(|(_, ts, _)| *ts);
+                if self.local_crosshair[idx] != next_ts {
+                    self.local_crosshair[idx] = next_ts;
+                    if next_ts.is_some() {
+                        self.last_crosshair_source = Some(idx);
+                    }
+                    if self.crosshair_sync {
+                        self.apply_crosshair_sync(self.active_crosshair(), cx);
+                    }
+                }
+            }
+            ChartEvent::ViewportChanged { .. } if self.viewport_sync => {
+                self.sync_viewports_from(idx, cx);
+            }
+            _ => {}
         }
     }
 
     fn apply_crosshair_sync(&mut self, active: Option<(usize, i64)>, cx: &mut Context<Self>) {
-        self.hub.borrow_mut().syncing = true;
+        self.syncing = true;
         for (idx, chart) in self.charts.iter().enumerate() {
             let target = match active {
                 Some((src, _)) if src == idx => None,
@@ -250,26 +208,18 @@ impl MultiChartSyncView {
                 c.set_external_crosshair(target, cx);
             });
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
     }
 
     fn sync_viewports_from(&mut self, src: usize, cx: &mut Context<Self>) {
         let Some((from, to)) = self.charts[src].read(cx).visible_time_range() else {
             return;
         };
-        let is_echo = {
-            let mut st = self.hub.borrow_mut();
-            if st.last_pushed_range[src] == Some((from, to)) {
-                true
-            } else {
-                st.last_pushed_range[src] = None;
-                st.syncing = true;
-                false
-            }
-        };
-        if is_echo {
+        if self.last_pushed_range[src] == Some((from, to)) {
             return;
         }
+        self.last_pushed_range[src] = None;
+        self.syncing = true;
         for (idx, chart) in self.charts.iter().enumerate() {
             if idx == src {
                 continue;
@@ -277,10 +227,9 @@ impl MultiChartSyncView {
             chart.update(cx, |c, cx| {
                 let _ = c.try_set_visible_time_range(from, to, cx);
             });
-            let settled = chart.read(cx).visible_time_range();
-            self.hub.borrow_mut().last_pushed_range[idx] = settled;
+            self.last_pushed_range[idx] = chart.read(cx).visible_time_range();
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
     }
 
     fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -290,14 +239,14 @@ impl MultiChartSyncView {
         } else {
             ChartStyle::light()
         };
-        self.hub.borrow_mut().syncing = true;
+        self.syncing = true;
         for chart in &self.charts {
             chart.update(cx, |c, cx| {
                 c.try_set_style(style.clone(), cx)
                     .expect("valid chart style");
             });
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
         cx.notify();
     }
 
@@ -309,7 +258,7 @@ impl MultiChartSyncView {
     ) {
         self.crosshair_sync = !self.crosshair_sync;
         let target = if self.crosshair_sync {
-            self.hub.borrow().active_crosshair()
+            self.active_crosshair()
         } else {
             None
         };
@@ -337,40 +286,37 @@ impl MultiChartSyncView {
         } else {
             CrosshairMode::Normal
         };
-        self.hub.borrow_mut().syncing = true;
+        self.syncing = true;
         for chart in &self.charts {
             chart.update(cx, |c, cx| {
                 c.set_crosshair_mode(mode, cx);
             });
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
         cx.notify();
     }
 
     fn toggle_volume_pane(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.volume_top = !self.volume_top;
         let target_index = if self.volume_top { 0 } else { 1 };
-        self.hub.borrow_mut().syncing = true;
+        self.syncing = true;
         self.charts[0].update(cx, |c, cx| {
             c.try_move_pane(&PaneId::named("volume"), target_index, cx)
                 .expect("move 5m volume pane");
         });
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
         cx.notify();
     }
 
     fn scroll_realtime(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        {
-            let mut st = self.hub.borrow_mut();
-            st.syncing = true;
-            st.last_pushed_range = [None; 3];
-        }
-        for chart in &self.charts {
+        self.syncing = true;
+        for (idx, chart) in self.charts.iter().enumerate() {
             chart.update(cx, |c, cx| {
                 c.scroll_to_realtime(cx);
             });
+            self.last_pushed_range[idx] = chart.read(cx).visible_time_range();
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
         cx.notify();
     }
 
@@ -442,7 +388,7 @@ impl MultiChartSyncView {
         );
         let updates = [bar_5m, bar_15m, bar_1h];
 
-        self.hub.borrow_mut().syncing = true;
+        self.syncing = true;
         for (idx, bar) in updates.into_iter().enumerate() {
             let indicator_ctrl = &mut self.indicators[idx];
             self.charts[idx].update(cx, |chart, cx| {
@@ -454,7 +400,7 @@ impl MultiChartSyncView {
                 });
             });
         }
-        self.hub.borrow_mut().syncing = false;
+        self.syncing = false;
     }
 }
 
@@ -468,6 +414,7 @@ impl Render for MultiChartSyncView {
         let btn = |id: &'static str, label: String| {
             div()
                 .id(id)
+                .test_support()
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(4.0))
@@ -587,6 +534,8 @@ impl Render for MultiChartSyncView {
             )
             .child(
                 div()
+                    .id("chart-host")
+                    .test_support()
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
