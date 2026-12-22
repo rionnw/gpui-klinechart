@@ -6,15 +6,16 @@ use gpui_kit::{
     App, Bounds, ContentMask, Corners, Edges, FontWeight, PathBuilder, Pixels, TextAlign, Window,
     fill, point, px, size,
 };
-use gpui_klinechart::{Color, LinePattern, LineStyle};
+use gpui_klinechart::{Color, LinePattern};
 
 use super::{
     CurveInterpolation, TermHoverInfo, TermSeries, TermStructureStyle, TermXAxisMode,
     sample_monotone_cubic,
 };
 use crate::render_util::{
-    color_to_hsla, nice_axis_ticks, paint_horizontal_line, paint_text, paint_tooltip_card,
-    paint_vertical_line, resolve_dash_array, shape_text,
+    bounds_cache_key, color_to_hsla, make_line, nice_axis_ticks, paint_dot, paint_horizontal_line,
+    paint_pill_badge, paint_text, paint_tooltip_card, paint_vertical_line, resolve_dash_array,
+    shape_text,
 };
 
 const OUTER_PAD_LEFT: f64 = 12.0;
@@ -438,6 +439,7 @@ fn compute_y_bounds(
     (lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()).then_some((lo, hi))
 }
 
+#[cfg(test)]
 pub(super) fn find_value_at_slot(series: &TermSeries, target_x: f64) -> Option<f64> {
     let mut last: Option<(f64, f64)> = None;
     for p in &series.points {
@@ -518,14 +520,6 @@ fn estimate_y_axis_width(
     widest.clamp(Y_AXIS_MIN_WIDTH, Y_AXIS_MAX_WIDTH)
 }
 
-fn make_line(color: Color, width: f32, pattern: LinePattern) -> LineStyle {
-    let mut line = LineStyle::default();
-    line.color = color;
-    line.width = width;
-    line.pattern = pattern;
-    line
-}
-
 /// Evaluates a strictly increasing `(u, y)` polyline at `u` using cursor `idx`.
 fn eval_polyline_sorted(run: &[(f64, f64)], u: f64, cursor: &mut usize) -> f64 {
     while *cursor + 2 < run.len() && run[*cursor + 1].0 < u {
@@ -541,6 +535,67 @@ fn eval_polyline_sorted(run: &[(f64, f64)], u: f64, cursor: &mut usize) -> f64 {
     }
     let t = ((u - u0) / (u1 - u0)).clamp(0.0, 1.0);
     y0 + (y1 - y0) * t
+}
+
+/// Evaluates pre-sampled finite polyline runs at `u` (falling back to exact
+/// knot matching when a run contains a single point). Returns `None` when `u`
+/// lies outside all runs or inside a non-finite gap.
+pub(super) fn eval_series_runs_at_u(runs: &[Polyline], u: f64) -> Option<f64> {
+    if !u.is_finite() {
+        return None;
+    }
+    for run in runs {
+        if run.is_empty() {
+            continue;
+        }
+        if run.len() == 1 {
+            let (u0, y0) = run[0];
+            if same_x(u, u0) && y0.is_finite() {
+                return Some(y0);
+            }
+            continue;
+        }
+        let u_lo = run[0].0;
+        let u_hi = run[run.len() - 1].0;
+        if same_x(u, u_lo) || same_x(u, u_hi) || (u >= u_lo && u <= u_hi) {
+            let mut cursor = 0usize;
+            let val = eval_polyline_sorted(run, u, &mut cursor);
+            if val.is_finite() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn sample_series_at_slot_for_test(
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    slot_idx: usize,
+) -> Vec<Option<f64>> {
+    let slots = collect_canonical_slots(series);
+    let Some(slot) = slots.get(slot_idx) else {
+        return Vec::new();
+    };
+    let u = match style.x_axis_mode {
+        TermXAxisMode::Categorical => slot_idx as f64,
+        TermXAxisMode::Proportional => slot.x,
+    };
+    series
+        .iter()
+        .map(|s| {
+            if !s.visible {
+                return None;
+            }
+            let (runs, _) = prepare_series_runs(s, &slots, style.x_axis_mode);
+            let sampled: PolylineRuns = runs
+                .iter()
+                .map(|r| sample_run(r, style.interpolation))
+                .collect();
+            eval_series_runs_at_u(&sampled, u)
+        })
+        .collect()
 }
 
 fn flush_lobe(
@@ -783,7 +838,7 @@ fn paint_spread_fill(
 fn paint_series_stroke(
     window: &mut Window,
     runs: &[Vec<(f64, f64)>],
-    line: &LineStyle,
+    line: &gpui_klinechart::LineStyle,
     map_u: impl Fn(f64) -> f64,
     map_y: impl Fn(f64) -> f64,
 ) {
@@ -830,87 +885,6 @@ fn paint_series_stroke(
     if has_stroke && let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
-}
-
-fn paint_dot(window: &mut Window, x: f64, y: f64, radius: f32, color: Color, ring: Color) {
-    let xf = x as f32;
-    let yf = y as f32;
-    if !xf.is_finite() || !yf.is_finite() || radius <= 0.0 {
-        return;
-    }
-    let outer_r = radius + 1.5;
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(xf - outer_r), px(yf - outer_r)),
-                size(px(outer_r * 2.0), px(outer_r * 2.0)),
-            ),
-            color_to_hsla(ring),
-        )
-        .corner_radii(Corners::all(px(outer_r))),
-    );
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(xf - radius), px(yf - radius)),
-                size(px(radius * 2.0), px(radius * 2.0)),
-            ),
-            color_to_hsla(color),
-        )
-        .corner_radii(Corners::all(px(radius))),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_pill_badge(
-    window: &mut Window,
-    cx: &mut App,
-    text: &str,
-    center_x: f32,
-    top_y: f32,
-    clamp_bounds: Bounds<Pixels>,
-    bg: Color,
-    border: Color,
-    fg: Color,
-    font_size: f32,
-    font_family: &str,
-) {
-    if text.is_empty() || !center_x.is_finite() || !top_y.is_finite() {
-        return;
-    }
-    let shaped = shape_text(
-        window,
-        text,
-        font_size,
-        color_to_hsla(fg),
-        FontWeight::MEDIUM,
-        font_family,
-    );
-    let pad_x = 6.0_f32;
-    let pad_y = 2.0_f32;
-    let w = f32::from(shaped.width) + pad_x * 2.0;
-    let h = (font_size * 1.3).ceil() + pad_y * 2.0;
-    let bx0 = f32::from(clamp_bounds.origin.x);
-    let by0 = f32::from(clamp_bounds.origin.y);
-    let bx1 = bx0 + f32::from(clamp_bounds.size.width);
-    let by1 = by0 + f32::from(clamp_bounds.size.height);
-    let tx = (center_x - w * 0.5).clamp(bx0 + 2.0, (bx1 - w - 2.0).max(bx0 + 2.0));
-    let ty = top_y.clamp(by0 + 2.0, (by1 - h - 2.0).max(by0 + 2.0));
-    let pill = Bounds::new(point(px(tx), px(ty)), size(px(w), px(h)));
-    window.paint_quad(
-        fill(pill, color_to_hsla(bg))
-            .corner_radii(Corners::all(px(4.0)))
-            .border_color(color_to_hsla(border))
-            .border_widths(Edges::all(px(1.0))),
-    );
-    let _ = shaped.paint(
-        point(px(tx + pad_x), px(ty + pad_y)),
-        px((font_size * 1.3).ceil()),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
 }
 
 fn paint_legend_strip(
@@ -998,12 +972,71 @@ fn paint_legend_strip(
     hits
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TermRenderCacheKey {
+    pub(super) data_revision: u64,
+    pub(super) style_revision: u64,
+    pub(super) bounds_key: [u32; 4],
+}
+
+pub(super) struct TermPreparedFrame {
+    pub(super) sampled_runs: Vec<Option<PolylineRuns>>,
+    pub(super) marker_pts: Vec<Option<Polyline>>,
+    pub(super) y_range: Option<(f64, f64)>,
+    pub(super) layout: Option<TermLayout>,
+}
+
+pub(super) struct TermRenderCache {
+    pub(super) key: TermRenderCacheKey,
+    pub(super) frame: TermPreparedFrame,
+}
+
+fn prepare_term_frame(
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    slots: &[CanonicalSlot],
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> TermPreparedFrame {
+    let (u_min, u_max) = u_bounds(slots, style.x_axis_mode);
+
+    let mut sampled_runs: Vec<Option<PolylineRuns>> = Vec::with_capacity(series.len());
+    let mut marker_pts: Vec<Option<Polyline>> = Vec::with_capacity(series.len());
+
+    for s in series {
+        if !s.visible {
+            sampled_runs.push(None);
+            marker_pts.push(None);
+            continue;
+        }
+        let (runs, markers) = prepare_series_runs(s, slots, style.x_axis_mode);
+        let sampled: Vec<Vec<(f64, f64)>> = runs
+            .iter()
+            .map(|r| sample_run(r, style.interpolation))
+            .collect();
+        sampled_runs.push(Some(sampled));
+        marker_pts.push(Some(markers));
+    }
+
+    let y_range = compute_y_bounds(&sampled_runs, style.padding_fraction);
+    let y_axis_w = estimate_y_axis_width(y_range, style, window);
+    let layout = TermLayout::compute(bounds, series, style, u_min, u_max, y_axis_w);
+    TermPreparedFrame {
+        sampled_runs,
+        marker_pts,
+        y_range,
+        layout,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_term_structure_with_layout(
+pub(super) fn paint_term_structure_cached(
     series: &[TermSeries],
     style: &TermStructureStyle,
     hover: Option<&TermHoverInfo>,
     cached_slots: Option<&[CanonicalSlot]>,
+    render_cache: Option<(&std::cell::RefCell<Option<TermRenderCache>>, u64, u64)>,
+    #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -1032,32 +1065,62 @@ pub(super) fn paint_term_structure_with_layout(
         owned_slots = collect_canonical_slots(series);
         &owned_slots
     };
-    let (u_min, u_max) = u_bounds(slots, style.x_axis_mode);
 
-    // Prepare sampled curves and marker knots for visible series.
-    let mut sampled_runs: Vec<Option<PolylineRuns>> = Vec::with_capacity(series.len());
-    let mut marker_pts: Vec<Option<Polyline>> = Vec::with_capacity(series.len());
-
-    for s in series {
-        if !s.visible {
-            sampled_runs.push(None);
-            marker_pts.push(None);
-            continue;
+    if let Some((cache_cell, data_revision, style_revision)) = render_cache {
+        let key = TermRenderCacheKey {
+            data_revision,
+            style_revision,
+            bounds_key: bounds_cache_key(bounds),
+        };
+        let is_hit = {
+            let borrow = cache_cell.borrow();
+            borrow.as_ref().is_some_and(|entry| entry.key == key)
+        };
+        if !is_hit {
+            #[cfg(test)]
+            if let Some(counter) = rebuild_counter {
+                counter.set(counter.get() + 1);
+            }
+            let frame = prepare_term_frame(series, style, slots, bounds, window);
+            *cache_cell.borrow_mut() = Some(TermRenderCache { key, frame });
         }
-        let (runs, markers) = prepare_series_runs(s, slots, style.x_axis_mode);
-        let sampled: Vec<Vec<(f64, f64)>> = runs
-            .iter()
-            .map(|r| sample_run(r, style.interpolation))
-            .collect();
-        sampled_runs.push(Some(sampled));
-        marker_pts.push(Some(markers));
+        let borrow = cache_cell.borrow();
+        let entry = borrow.as_ref().expect("cache populated above");
+        return paint_term_structure_prepared(
+            series,
+            style,
+            hover,
+            slots,
+            &entry.frame,
+            bounds,
+            window,
+            cx,
+        );
     }
 
-    let y_range = compute_y_bounds(&sampled_runs, style.padding_fraction);
-    let y_axis_w = estimate_y_axis_width(y_range, style, window);
-    let Some(layout) = TermLayout::compute(bounds, series, style, u_min, u_max, y_axis_w) else {
+    let frame = prepare_term_frame(series, style, slots, bounds, window);
+    paint_term_structure_prepared(series, style, hover, slots, &frame, bounds, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_term_structure_prepared(
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    hover: Option<&TermHoverInfo>,
+    slots: &[CanonicalSlot],
+    prepared: &TermPreparedFrame,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Option<TermLayout>, Vec<LegendChipHit>) {
+    let Some(layout) = prepared.layout else {
         return (None, Vec::new());
     };
+    let sampled_runs = &prepared.sampled_runs;
+    let marker_pts = &prepared.marker_pts;
+    let y_range = prepared.y_range;
+    let u_min = layout.u_min;
+    let u_max = layout.u_max;
 
     let mut legend_hits = Vec::new();
     let grid_line = make_line(style.grid_color, 1.0, LinePattern::Solid);
@@ -1195,6 +1258,7 @@ pub(super) fn paint_term_structure_with_layout(
                                 MARKER_RADIUS,
                                 s.line.color,
                                 style.background,
+                                1.5,
                             );
                         }
                     } else if let Some(Some(markers)) = marker_pts.get(idx)
@@ -1208,13 +1272,15 @@ pub(super) fn paint_term_structure_with_layout(
                             MARKER_RADIUS,
                             s.line.color,
                             style.background,
+                            1.5,
                         );
                     }
                 }
 
-                // Hover guide line & emphasized dots on each visible series.
+                // Hover guide line & emphasized dots on each visible series (interpolating from cached runs).
                 if let Some((slot_idx, slot, _)) = resolved_hover {
-                    let hx = layout.map_u(layout.slot_u(slot_idx, slot.x));
+                    let hover_u = layout.slot_u(slot_idx, slot.x);
+                    let hx = layout.map_u(hover_u);
                     let cross = make_line(
                         style.crosshair_color,
                         1.0,
@@ -1224,11 +1290,13 @@ pub(super) fn paint_term_structure_with_layout(
                         },
                     );
                     paint_vertical_line(window, hx, py0, py0 + ph, &cross);
-                    for s in series {
+                    for (idx, s) in series.iter().enumerate() {
                         if !s.visible {
                             continue;
                         }
-                        if let Some(val) = find_value_at_slot(s, slot.x) {
+                        if let Some(Some(runs)) = sampled_runs.get(idx)
+                            && let Some(val) = eval_series_runs_at_u(runs, hover_u)
+                        {
                             paint_dot(
                                 window,
                                 hx,
@@ -1236,6 +1304,7 @@ pub(super) fn paint_term_structure_with_layout(
                                 HOVER_MARKER_RADIUS,
                                 s.line.color,
                                 style.background,
+                                1.5,
                             );
                         }
                     }
@@ -1361,12 +1430,16 @@ pub(super) fn paint_term_structure_with_layout(
                 FontWeight::SEMIBOLD,
             ));
 
+            let hover_u = layout.slot_u(slot_idx, slot.x);
             let mut base_val: Option<f64> = None;
-            for s in series {
+            for (idx, s) in series.iter().enumerate() {
                 if !s.visible {
                     continue;
                 }
-                let Some(val) = find_value_at_slot(s, slot.x) else {
+                let Some(Some(runs)) = sampled_runs.get(idx) else {
+                    continue;
+                };
+                let Some(val) = eval_series_runs_at_u(runs, hover_u) else {
                     continue;
                 };
                 if base_val.is_none() {
@@ -1394,9 +1467,11 @@ pub(super) fn paint_term_structure_with_layout(
                 && let (Some(ps), Some(cs)) = (series.get(p_idx), series.get(c_idx))
                 && ps.visible
                 && cs.visible
+                && let (Some(Some(p_runs)), Some(Some(c_runs))) =
+                    (sampled_runs.get(p_idx), sampled_runs.get(c_idx))
                 && let (Some(pv), Some(cv)) = (
-                    find_value_at_slot(ps, slot.x),
-                    find_value_at_slot(cs, slot.x),
+                    eval_series_runs_at_u(p_runs, hover_u),
+                    eval_series_runs_at_u(c_runs, hover_u),
                 )
             {
                 let spread_str = format_signed_delta(

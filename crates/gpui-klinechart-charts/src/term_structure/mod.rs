@@ -11,7 +11,6 @@ mod paint;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::{
     App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -21,10 +20,11 @@ use gpui_kit::{
 use gpui_klinechart::{Color, LineStyle, TrendPalette, ValueFormatter};
 
 use self::paint::{
-    CanonicalSlot, LegendChipHit, TermLayout, collect_canonical_slots,
-    paint_term_structure_with_layout, slot_index_for_x,
+    CanonicalSlot, LegendChipHit, TermLayout, TermRenderCache, collect_canonical_slots,
+    paint_term_structure_cached, slot_index_for_x,
 };
 use crate::ChartsError;
+use crate::render_util::opt_arc_eq;
 
 const DEFAULT_SPREAD_FILL_ALPHA: u8 = 52;
 const DEFAULT_PADDING_FRACTION: f64 = 0.12;
@@ -380,14 +380,6 @@ pub fn sample_monotone_cubic(xs: &[f64], ys: &[f64], subdivisions: usize) -> Vec
     out
 }
 
-fn opt_arc_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 /// Visual, layout, and comparison configuration for [`TermStructureChart`] and
 /// [`paint_term_structure`].
 #[derive(Clone)]
@@ -709,7 +701,18 @@ pub fn paint_term_structure(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let _ = paint_term_structure_with_layout(series, style, hover, None, bounds, window, cx);
+    let _ = paint_term_structure_cached(
+        series,
+        style,
+        hover,
+        None,
+        None,
+        #[cfg(test)]
+        None,
+        bounds,
+        window,
+        cx,
+    );
 }
 
 type HoverCallback = Box<dyn Fn(Option<&TermHoverInfo>) + 'static>;
@@ -717,43 +720,59 @@ type ClickCallback = Box<dyn Fn(&TermHoverInfo) + 'static>;
 
 /// Interactive GPUI entity rendering term structures, yield curves, and IV smiles.
 pub struct TermStructureChart {
-    series: Vec<TermSeries>,
-    style: TermStructureStyle,
-    slots: Vec<CanonicalSlot>,
+    series: Rc<[TermSeries]>,
+    style: Rc<TermStructureStyle>,
+    slots: Rc<[CanonicalSlot]>,
+    data_revision: u64,
+    style_revision: u64,
     hover: Option<TermHoverInfo>,
     on_hover: Option<HoverCallback>,
     on_click: Option<ClickCallback>,
     last_layout: Rc<Cell<Option<TermLayout>>>,
+    render_cache: Rc<RefCell<Option<TermRenderCache>>>,
+    #[cfg(test)]
+    render_rebuild_count: Rc<Cell<usize>>,
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
 }
 
 impl TermStructureChart {
     /// Creates a new interactive [`TermStructureChart`] entity.
+    ///
+    /// Accepts any `style` without calling [`TermStructureStyle::validate`];
+    /// if invalid, painting is a silent no-op without painting a background
+    /// until a valid style is applied via [`Self::try_set_style`].
     pub fn new(
         series: Vec<TermSeries>,
         style: TermStructureStyle,
         _cx: &mut Context<Self>,
     ) -> Self {
-        let slots = collect_canonical_slots(&series);
+        let slots: Rc<[CanonicalSlot]> = Rc::from(collect_canonical_slots(&series));
         Self {
-            series,
-            style,
+            series: Rc::from(series),
+            style: Rc::new(style),
             slots,
+            data_revision: 1,
+            style_revision: 1,
             hover: None,
             on_hover: None,
             on_click: None,
             last_layout: Rc::new(Cell::new(None)),
+            render_cache: Rc::new(RefCell::new(None)),
+            #[cfg(test)]
+            render_rebuild_count: Rc::new(Cell::new(0)),
             legend_hits: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
     fn rebuild_slots(&mut self) {
-        self.slots = collect_canonical_slots(&self.series);
+        self.slots = Rc::from(collect_canonical_slots(&self.series));
     }
 
     /// Replaces the displayed series and clears any stale hover state.
     pub fn set_series(&mut self, series: Vec<TermSeries>, cx: &mut Context<Self>) {
-        self.series = series;
+        self.series = Rc::from(series);
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
         self.rebuild_slots();
         if self.hover.take().is_some()
             && let Some(cb) = &self.on_hover
@@ -777,9 +796,12 @@ impl TermStructureChart {
         let layout_changed = style.x_axis_mode != self.style.x_axis_mode
             || style.show_legend != self.style.show_legend
             || style.label_font_size != self.style.label_font_size
+            || style.font_family != self.style.font_family
             || style.padding_fraction != self.style.padding_fraction
             || !opt_arc_eq(&style.value_formatter, &self.style.value_formatter);
-        self.style = style;
+        self.style = Rc::new(style);
+        self.style_revision = self.style_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
         if layout_changed
             && self.hover.take().is_some()
             && let Some(cb) = &self.on_hover
@@ -804,10 +826,14 @@ impl TermStructureChart {
 
     /// Toggles visibility for the series with matching `id`, returning `true` if found.
     pub fn toggle_series_visible(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.series.iter_mut().find(|s| s.id == id) else {
+        let Some(idx) = self.series.iter().position(|s| s.id == id) else {
             return false;
         };
-        target.visible = !target.visible;
+        let mut next = self.series.to_vec();
+        next[idx].visible = !next[idx].visible;
+        self.series = Rc::from(next);
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
         self.rebuild_slots();
         if let Some(ref mut h) = self.hover {
             if let Some(new_idx) = slot_index_for_x(&self.slots, h.x) {
@@ -959,11 +985,16 @@ impl TermStructureChart {
 
 impl Render for TermStructureChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let series = self.series.clone();
-        let style = self.style.clone();
+        let series = Rc::clone(&self.series);
+        let style = Rc::clone(&self.style);
         let hover = self.hover.clone();
-        let slots = self.slots.clone();
+        let slots = Rc::clone(&self.slots);
+        let data_revision = self.data_revision;
+        let style_revision = self.style_revision;
         let last_layout = Rc::clone(&self.last_layout);
+        let render_cache = Rc::clone(&self.render_cache);
+        #[cfg(test)]
+        let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
 
         div()
@@ -977,11 +1008,14 @@ impl Render for TermStructureChart {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        let (layout, hits) = paint_term_structure_with_layout(
+                        let (layout, hits) = paint_term_structure_cached(
                             &series,
                             &style,
                             hover.as_ref(),
                             Some(&slots),
+                            Some((&render_cache, data_revision, style_revision)),
+                            #[cfg(test)]
+                            Some(&rebuild_counter),
                             bounds,
                             window,
                             cx,
@@ -1174,8 +1208,8 @@ mod tests {
                 .is_err()
         );
 
-        let fmt: ValueFormatter = Arc::new(|v| format!("{v:.2}%"));
-        let s1 = TermStructureStyle::dark().with_value_formatter(Some(Arc::clone(&fmt)));
+        let fmt: ValueFormatter = std::sync::Arc::new(|v| format!("{v:.2}%"));
+        let s1 = TermStructureStyle::dark().with_value_formatter(Some(std::sync::Arc::clone(&fmt)));
         let s2 = TermStructureStyle::dark().with_value_formatter(Some(fmt));
         let s3 = TermStructureStyle::dark();
         assert_eq!(s1, s2);
@@ -1193,7 +1227,7 @@ mod tests {
             .with_spread_fill(0, 1)
             .with_delta_unit("vol pts", 1.0)
             .with_padding(0.15)
-            .with_value_formatter(Some(Arc::new(|v| format!("{v:.1}"))));
+            .with_value_formatter(Some(std::sync::Arc::new(|v| format!("{v:.1}"))));
 
         let json = serde_json::to_string(&style).expect("serialize style");
         let decoded: TermStructureStyle = serde_json::from_str(&json).expect("deserialize style");
@@ -1454,14 +1488,23 @@ mod tests {
             window.render_frame(cx);
         })
         .expect("initial frame");
+        let builds_after_init = chart.read_with(cx, |c, _| c.render_rebuild_count.get());
+        assert_eq!(builds_after_init, 1);
 
         cx.update_window(window.into(), |_, window, cx| {
-            // Move to center of plot -> snaps to middle slot ("2Y").
+            // Repeated hover sweeps reuse cached sampled spline runs and layout.
+            window.pointer_move(point(px(120.0), px(180.0)), None, cx);
+            window.render_frame(cx);
             let mid = point(px(330.0), px(180.0));
             window.pointer_move(mid, None, cx);
             window.render_frame(cx);
             let h_snap = hovered.borrow().clone();
             assert_eq!(h_snap.as_ref().map(|h| h.label.as_str()), Some("2Y"));
+            assert_eq!(
+                chart.read(cx).render_rebuild_count.get(),
+                builds_after_init,
+                "hover sweeps must not rebuild sampled spline runs or layout"
+            );
 
             // Click fires on_click callback with the snapped slot.
             window.pointer_down(mid, MouseButton::Left, cx);
@@ -1573,5 +1616,73 @@ mod tests {
             assert_eq!(hover_log.borrow().last(), Some(&None));
         })
         .expect("toggle hover re-resolution assertions");
+    }
+
+    #[gpui_kit::test]
+    fn heterogeneous_knot_sets_interpolate_hover_in_categorical_and_proportional_modes(
+        cx: &mut TestAppContext,
+    ) {
+        let s_a = TermSeries::new(
+            "a",
+            "Series A",
+            vec![
+                TermPoint::new(0.0, "0", 4.0),
+                TermPoint::new(1.0, "1", 5.0),
+                TermPoint::new(4.0, "4", 8.0),
+            ],
+            line(0x58a6ff),
+        );
+        // Series B omits slot 1 (x = 1.0).
+        let s_b = TermSeries::new(
+            "b",
+            "Series B",
+            vec![TermPoint::new(0.0, "0", 2.0), TermPoint::new(4.0, "4", 6.0)],
+            line(0xf0883e),
+        );
+        let series = vec![s_a, s_b];
+
+        // Categorical: slots are u = 0, 1, 2 -> Series B spans [0, 2], midpoint at u = 1 is 4.0.
+        let cat_style = TermStructureStyle::dark()
+            .with_x_axis_mode(TermXAxisMode::Categorical)
+            .with_interpolation(CurveInterpolation::Linear)
+            .with_spread_fill(0, 1);
+        let cat_vals = paint::sample_series_at_slot_for_test(&series, &cat_style, 1);
+        assert_eq!(cat_vals.len(), 2);
+        assert!((cat_vals[0].unwrap() - 5.0).abs() < 1e-9);
+        assert!((cat_vals[1].unwrap() - 4.0).abs() < 1e-9);
+        assert!(((cat_vals[0].unwrap() - cat_vals[1].unwrap()) - 1.0).abs() < 1e-9);
+
+        // Proportional: x = 0, 1, 4 -> Series B spans [0, 4], linear value at x = 1 is 3.0.
+        let prop_style = TermStructureStyle::dark()
+            .with_x_axis_mode(TermXAxisMode::Proportional)
+            .with_interpolation(CurveInterpolation::Linear)
+            .with_spread_fill(0, 1);
+        let prop_vals = paint::sample_series_at_slot_for_test(&series, &prop_style, 1);
+        assert_eq!(prop_vals.len(), 2);
+        assert!((prop_vals[0].unwrap() - 5.0).abs() < 1e-9);
+        assert!((prop_vals[1].unwrap() - 3.0).abs() < 1e-9);
+        assert!(((prop_vals[0].unwrap() - prop_vals[1].unwrap()) - 2.0).abs() < 1e-9);
+
+        // MonotoneCubic also produces finite interpolated values for Series B at intermediate slot 1.
+        let cubic_style = TermStructureStyle::dark()
+            .with_x_axis_mode(TermXAxisMode::Proportional)
+            .with_interpolation(CurveInterpolation::MonotoneCubic)
+            .with_spread_fill(0, 1);
+        let cubic_vals = paint::sample_series_at_slot_for_test(&series, &cubic_style, 1);
+        assert!((cubic_vals[1].unwrap() - 3.0).abs() < 1e-6);
+
+        // Smoke paint both modes while hovering intermediate slot 1.
+        let hover = TermHoverInfo::new(1, 1.0, "1", (160.0, 120.0));
+        let cases = vec![
+            (360.0, 220.0, series.clone(), cat_style, Some(hover.clone())),
+            (360.0, 220.0, series, prop_style, Some(hover)),
+        ];
+        let window = cx.open_window(size(px(400.0), px(500.0)), |_w, _cx| StatelessSmokeView {
+            cases,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw heterogeneous knot hover");
     }
 }

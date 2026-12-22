@@ -10,7 +10,6 @@ mod layout;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::{
     App, Bounds, ContentMask, Context, Corners, DispatchPhase, Edges, FontWeight, HitboxBehavior,
@@ -20,9 +19,9 @@ use gpui_kit::{
 };
 use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
 
-use crate::color_scale::relative_luminance;
 use crate::render_util::{
-    color_to_hsla, format_compact_number, format_signed_pct, paint_tooltip_card, shape_text,
+    color_to_hsla, format_compact_number, format_signed_pct, opt_arc_eq, paint_tooltip_card,
+    shape_text,
 };
 use crate::{ChartsError, DivergingColorScale};
 
@@ -36,14 +35,6 @@ const DEFAULT_TILE_CORNER_RADIUS: f32 = 2.0;
 const DEFAULT_HOVER_BORDER_WIDTH: f32 = 2.0;
 const DEFAULT_LABEL_FONT_SIZE: f32 = 12.0;
 const BREADCRUMB_HEIGHT: f32 = 28.0;
-
-fn formatter_eq(left: &Option<ValueFormatter>, right: &Option<ValueFormatter>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    }
-}
 
 /// Visual styling and interaction configuration for [`TreemapChart`] and
 /// [`paint_treemap`].
@@ -67,6 +58,16 @@ pub struct TreemapStyle {
     pub group_border_color: Color,
     /// Border color drawn around the currently hovered tile.
     pub hover_border_color: Color,
+    /// Background color for the hover tooltip card.
+    pub tooltip_bg: Color,
+    /// Border color for the hover tooltip card.
+    pub tooltip_border: Color,
+    /// Primary text color inside the hover tooltip card.
+    pub tooltip_text_color: Color,
+    /// Muted/secondary text color inside the hover tooltip card.
+    pub tooltip_muted_text_color: Color,
+    /// Text color used for inactive breadcrumb links and separators.
+    pub breadcrumb_text_color: Color,
     /// Border width in logical pixels for the hovered tile highlight.
     pub hover_border_width: f32,
     /// Logical height reserved for each group header when room permits.
@@ -104,6 +105,11 @@ impl fmt::Debug for TreemapStyle {
             .field("group_header_text_color", &self.group_header_text_color)
             .field("group_border_color", &self.group_border_color)
             .field("hover_border_color", &self.hover_border_color)
+            .field("tooltip_bg", &self.tooltip_bg)
+            .field("tooltip_border", &self.tooltip_border)
+            .field("tooltip_text_color", &self.tooltip_text_color)
+            .field("tooltip_muted_text_color", &self.tooltip_muted_text_color)
+            .field("breadcrumb_text_color", &self.breadcrumb_text_color)
             .field("hover_border_width", &self.hover_border_width)
             .field("group_header_height", &self.group_header_height)
             .field("group_gap", &self.group_gap)
@@ -134,6 +140,11 @@ impl PartialEq for TreemapStyle {
             && self.group_header_text_color == other.group_header_text_color
             && self.group_border_color == other.group_border_color
             && self.hover_border_color == other.hover_border_color
+            && self.tooltip_bg == other.tooltip_bg
+            && self.tooltip_border == other.tooltip_border
+            && self.tooltip_text_color == other.tooltip_text_color
+            && self.tooltip_muted_text_color == other.tooltip_muted_text_color
+            && self.breadcrumb_text_color == other.breadcrumb_text_color
             && self.hover_border_width == other.hover_border_width
             && self.group_header_height == other.group_header_height
             && self.group_gap == other.group_gap
@@ -144,8 +155,8 @@ impl PartialEq for TreemapStyle {
             && self.enable_drill_down == other.enable_drill_down
             && self.font_family == other.font_family
             && self.label_font_size == other.label_font_size
-            && formatter_eq(&self.change_formatter, &other.change_formatter)
-            && formatter_eq(&self.weight_formatter, &other.weight_formatter)
+            && opt_arc_eq(&self.change_formatter, &other.change_formatter)
+            && opt_arc_eq(&self.weight_formatter, &other.weight_formatter)
     }
 }
 
@@ -166,6 +177,11 @@ impl TreemapStyle {
             group_header_text_color: Color::from_rgb_hex(0xc9d1d9),
             group_border_color: Color::from_rgb_hex(0x2a3342),
             hover_border_color: Color::from_rgb_hex(0xf0f6fc),
+            tooltip_bg: Color::rgba(0x13, 0x19, 0x24, 244),
+            tooltip_border: Color::from_rgb_hex(0x334155),
+            tooltip_text_color: Color::from_rgb_hex(0xf1f5f9),
+            tooltip_muted_text_color: Color::from_rgb_hex(0x94a3b8),
+            breadcrumb_text_color: Color::from_rgb_hex(0x8b98ab),
             hover_border_width: DEFAULT_HOVER_BORDER_WIDTH,
             group_header_height: DEFAULT_GROUP_HEADER_HEIGHT,
             group_gap: DEFAULT_GROUP_GAP,
@@ -191,6 +207,11 @@ impl TreemapStyle {
             group_header_text_color: Color::from_rgb_hex(0x1f2328),
             group_border_color: Color::from_rgb_hex(0xcfd7e2),
             hover_border_color: Color::from_rgb_hex(0x111827),
+            tooltip_bg: Color::rgba(0xff, 0xff, 0xff, 248),
+            tooltip_border: Color::from_rgb_hex(0xcbd5e1),
+            tooltip_text_color: Color::from_rgb_hex(0x0f172a),
+            tooltip_muted_text_color: Color::from_rgb_hex(0x64748b),
+            breadcrumb_text_color: Color::from_rgb_hex(0x656d76),
             hover_border_width: DEFAULT_HOVER_BORDER_WIDTH,
             group_header_height: DEFAULT_GROUP_HEADER_HEIGHT,
             group_gap: DEFAULT_GROUP_GAP,
@@ -263,6 +284,29 @@ impl TreemapStyle {
         self
     }
 
+    /// Sets tooltip background, border, primary text, and muted text colors.
+    #[must_use]
+    pub const fn with_tooltip_colors(
+        mut self,
+        bg: Color,
+        border: Color,
+        text: Color,
+        muted_text: Color,
+    ) -> Self {
+        self.tooltip_bg = bg;
+        self.tooltip_border = border;
+        self.tooltip_text_color = text;
+        self.tooltip_muted_text_color = muted_text;
+        self
+    }
+
+    /// Sets [`Self::breadcrumb_text_color`].
+    #[must_use]
+    pub const fn with_breadcrumb_text_color(mut self, color: Color) -> Self {
+        self.breadcrumb_text_color = color;
+        self
+    }
+
     /// Sets [`Self::change_formatter`].
     #[must_use]
     pub fn with_change_formatter(mut self, formatter: Option<ValueFormatter>) -> Self {
@@ -322,10 +366,6 @@ fn format_weight(weight: f64, style: &TreemapStyle) -> String {
     } else {
         format_compact_number(weight)
     }
-}
-
-fn is_dark_color(color: Color) -> bool {
-    relative_luminance(color) < 0.42
 }
 
 /// Paints a precomputed [`TreemapLayout`] inside `container_bounds`.
@@ -684,22 +724,10 @@ fn paint_tile_tooltip(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let dark = is_dark_color(style.background);
-    let (bg, border, primary_text, muted_text) = if dark {
-        (
-            Color::rgba(0x13, 0x19, 0x24, 244),
-            Color::from_rgb_hex(0x334155),
-            Color::from_rgb_hex(0xf1f5f9),
-            Color::from_rgb_hex(0x94a3b8),
-        )
-    } else {
-        (
-            Color::rgba(0xff, 0xff, 0xff, 248),
-            Color::from_rgb_hex(0xcbd5e1),
-            Color::from_rgb_hex(0x0f172a),
-            Color::from_rgb_hex(0x64748b),
-        )
-    };
+    let bg = style.tooltip_bg;
+    let border = style.tooltip_border;
+    let primary_text = style.tooltip_text_color;
+    let muted_text = style.tooltip_muted_text_color;
 
     let title_line = match tile.secondary_label.as_deref() {
         Some(sec) if !sec.is_empty() => format!("{} · {sec}", tile.label),
@@ -867,9 +895,9 @@ pub struct TreemapChart {
 impl TreemapChart {
     /// Creates a new interactive treemap entity from `nodes` and `style`.
     ///
-    /// `style` is accepted without calling [`TreemapStyle::validate`]; if
-    /// invalid, painting is skipped until a valid style is applied via
-    /// [`Self::try_set_style`].
+    /// Accepts any `style` without calling [`TreemapStyle::validate`]; if
+    /// invalid, painting is a silent no-op without painting a background until
+    /// a valid style is applied via [`Self::try_set_style`].
     #[must_use]
     pub fn new(nodes: Vec<TreemapNode>, style: TreemapStyle, _cx: &mut Context<Self>) -> Self {
         Self {
@@ -1238,22 +1266,17 @@ impl TreemapChart {
 
 impl Render for TreemapChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (crumb_labels, bg, hdr_bg, border, text_color, muted_color) = {
+        let (style_valid, crumb_labels, bg, hdr_bg, border, text_color, muted_color) = {
             let state = self.state.borrow();
             let labels = layout::resolve_breadcrumb_labels(&state.nodes, &state.drill_path);
-            let dark = is_dark_color(state.style.background);
-            let muted = if dark {
-                Color::from_rgb_hex(0x8b98ab)
-            } else {
-                Color::from_rgb_hex(0x656d76)
-            };
             (
+                state.style.validate().is_ok(),
                 labels,
                 state.style.background,
                 state.style.group_header_background,
                 state.style.group_border_color,
                 state.style.group_header_text_color,
-                muted,
+                state.style.breadcrumb_text_color,
             )
         };
 
@@ -1267,18 +1290,20 @@ impl Render for TreemapChart {
             .flex()
             .flex_col()
             .size_full()
-            .overflow_hidden()
-            .bg(color_to_hsla(bg));
+            .overflow_hidden();
 
-        if !crumb_labels.is_empty() {
-            root = root.child(self.render_breadcrumbs(
-                &crumb_labels,
-                hdr_bg,
-                border,
-                text_color,
-                muted_color,
-                cx,
-            ));
+        if style_valid {
+            root = root.bg(color_to_hsla(bg));
+            if !crumb_labels.is_empty() {
+                root = root.child(self.render_breadcrumbs(
+                    &crumb_labels,
+                    hdr_bg,
+                    border,
+                    text_color,
+                    muted_color,
+                    cx,
+                ));
+            }
         }
 
         root.child(
@@ -1586,6 +1611,8 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn serde_round_trip_data_and_style() {
+        use std::sync::Arc;
+
         let tree = sample_tree();
         let json = serde_json::to_string(&tree).unwrap();
         let decoded: Vec<TreemapNode> = serde_json::from_str(&json).unwrap();
@@ -1601,11 +1628,26 @@ mod tests {
             .with_color_domain(-5.0, 0.0, 5.0)
             .with_gaps(4.0, 2.0)
             .with_show_group_headers(false)
+            .with_tooltip_colors(
+                Color::rgba(0x11, 0x22, 0x33, 240),
+                Color::from_rgb_hex(0x445566),
+                Color::from_rgb_hex(0xeef2f7),
+                Color::from_rgb_hex(0x99aabb),
+            )
+            .with_breadcrumb_text_color(Color::from_rgb_hex(0x778899))
             .with_change_formatter(Some(Arc::new(|v| format!("{v:.1}%"))));
         let sjson = serde_json::to_string(&style).unwrap();
         let sdecoded: TreemapStyle = serde_json::from_str(&sjson).unwrap();
         assert!(sdecoded.change_formatter.is_none());
         assert_eq!(sdecoded.color_scale, style.color_scale);
+        assert_eq!(sdecoded.tooltip_bg, style.tooltip_bg);
+        assert_eq!(sdecoded.tooltip_border, style.tooltip_border);
+        assert_eq!(sdecoded.tooltip_text_color, style.tooltip_text_color);
+        assert_eq!(
+            sdecoded.tooltip_muted_text_color,
+            style.tooltip_muted_text_color
+        );
+        assert_eq!(sdecoded.breadcrumb_text_color, style.breadcrumb_text_color);
         assert_eq!(sdecoded.group_gap, 4.0);
         assert_eq!(sdecoded.tile_gap, 2.0);
         assert!(!sdecoded.show_group_headers);
@@ -1933,5 +1975,75 @@ mod tests {
             assert!(tile.rect.x.is_finite() && tile.rect.y.is_finite());
             assert!(tile.rect.width >= 0.0 && tile.rect.height >= 0.0);
         }
+    }
+
+    #[test]
+    fn nested_zero_weight_subgroups_match_group_weight_share_and_area() {
+        let sub_inner = TreemapNode::group(
+            "inner",
+            "Inner",
+            vec![
+                TreemapNode::leaf("c", "C", 100.0, 4.0),
+                TreemapNode::leaf("d", "D", 100.0, 2.0),
+            ],
+        )
+        .with_weight(0.0);
+        let sub_nan = TreemapNode::group(
+            "nan_grp",
+            "NaN",
+            vec![TreemapNode::leaf("n", "N", 100.0, f64::NAN)],
+        )
+        .with_weight(0.0);
+        let root = TreemapNode::group(
+            "root",
+            "Root",
+            vec![TreemapNode::leaf("a", "A", 100.0, -2.0), sub_inner, sub_nan],
+        );
+        assert!((root.weight - 400.0).abs() < 1e-9);
+        // Weighted change across valid finite descendants: (100*-2 + 100*4 + 100*2) / 300 = 4/3.
+        assert!((root.change - (4.0 / 3.0)).abs() < 1e-9);
+
+        let zero_root = root.clone().with_weight(0.0);
+        let style = TreemapStyle::dark()
+            .with_gaps(0.0, 0.0)
+            .with_show_group_headers(false);
+        let bounds = TreemapRect::new(0.0, 0.0, 400.0, 200.0);
+        let layout = compute_treemap_layout(&[zero_root], bounds, &style);
+        assert!((layout.total_weight - 400.0).abs() < 1e-9);
+
+        let total_area = f64::from(bounds.width) * f64::from(bounds.height);
+        let leaf_share_sum: f64 = layout
+            .tiles
+            .iter()
+            .filter(|t| !t.is_group)
+            .map(|t| t.weight_share)
+            .sum();
+        assert!((leaf_share_sum - 1.0).abs() < 1e-9);
+
+        for tile in &layout.tiles {
+            let area = f64::from(tile.rect.width) * f64::from(tile.rect.height);
+            let area_share = area / total_area;
+            assert!(
+                (area_share - tile.weight_share).abs() < 1e-5,
+                "tile {}: area_share={area_share}, weight_share={}",
+                tile.id,
+                tile.weight_share
+            );
+        }
+        let inner_tile = layout.tiles.iter().find(|t| t.id == "inner").unwrap();
+        assert!((inner_tile.weight - 200.0).abs() < 1e-9);
+        assert!((inner_tile.weight_share - 0.5).abs() < 1e-9);
+        assert!((inner_tile.change - 3.0).abs() < 1e-9);
+
+        // Deep chain of zero-weight groups must finish in O(N) time instead of 2^depth.
+        let mut chain = TreemapNode::leaf("tip", "Tip", 1.0, 3.0);
+        for d in 0..32 {
+            chain =
+                TreemapNode::group(format!("g{d}"), format!("G{d}"), vec![chain]).with_weight(0.0);
+        }
+        let deep_layout =
+            compute_treemap_layout(&[chain], TreemapRect::new(0.0, 0.0, 200.0, 200.0), &style);
+        assert!((deep_layout.total_weight - 1.0).abs() < 1e-9);
+        assert_eq!(deep_layout.tiles[0].change, 3.0);
     }
 }

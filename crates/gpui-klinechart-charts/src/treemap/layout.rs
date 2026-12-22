@@ -49,69 +49,27 @@ impl TreemapNode {
 
     /// Creates a group node from `children`.
     ///
-    /// Automatically sums positive finite direct child weights and computes a
-    /// weight-averaged finite `change` across children with positive finite
-    /// weight, falling back to `0.0` when none qualify.
+    /// Automatically sums effective positive finite descendant weights and
+    /// computes a weight-averaged finite `change` across children with positive
+    /// finite effective weight (matching the layout engine's recursive rule),
+    /// falling back to `0.0` when none qualify.
     #[must_use]
     pub fn group(
         id: impl Into<String>,
         label: impl Into<String>,
         children: Vec<TreemapNode>,
     ) -> Self {
-        let mut total_weight = 0.0_f64;
-        let mut max_weight = 0.0_f64;
-        let mut max_abs_change = 0.0_f64;
-        for child in &children {
-            if child.weight.is_finite() && child.weight > 0.0 {
-                max_weight = max_weight.max(child.weight);
-                total_weight += child.weight;
-                if child.change.is_finite() {
-                    max_abs_change = max_abs_change.max(child.change.abs());
-                }
-            }
-        }
-        let weight = if total_weight.is_finite() {
-            total_weight
-        } else if max_weight > 0.0 {
-            f64::MAX
-        } else {
-            0.0
-        };
-
-        let change = if max_weight > 0.0 && max_abs_change > 0.0 {
-            let change_scale = if max_abs_change > 1e150 {
-                max_abs_change
-            } else {
-                1.0
-            };
-            let mut norm_weight_sum = 0.0_f64;
-            let mut weighted_change = 0.0_f64;
-            for child in &children {
-                if child.weight.is_finite() && child.weight > 0.0 && child.change.is_finite() {
-                    let nw = child.weight / max_weight;
-                    let nc = child.change / change_scale;
-                    norm_weight_sum += nw;
-                    weighted_change += nw * nc;
-                }
-            }
-            if norm_weight_sum > 0.0 {
-                let avg = (weighted_change / norm_weight_sum) * change_scale;
-                if avg.is_finite() { avg } else { 0.0 }
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        Self {
+        let mut node = Self {
             id: id.into(),
             label: label.into(),
             secondary_label: None,
-            weight,
-            change,
+            weight: 0.0,
+            change: 0.0,
             children,
-        }
+        };
+        node.weight = effective_weight(&node, 0);
+        node.change = weighted_change(&node, 0);
+        node
     }
 
     /// Sets [`Self::secondary_label`].
@@ -368,26 +326,122 @@ struct WeightedItem {
     norm_weight: f64,
 }
 
-fn effective_weight(node: &TreemapNode, depth: usize) -> f64 {
-    if node.weight.is_finite() && node.weight > 0.0 {
-        return node.weight;
-    }
+fn effective_weight_and_change(node: &TreemapNode, depth: usize) -> (f64, Option<f64>) {
+    let explicit_positive = node.weight.is_finite() && node.weight > 0.0;
     if !node.is_group() || depth >= MAX_TREEMAP_DEPTH {
-        return 0.0;
+        let w = if explicit_positive { node.weight } else { 0.0 };
+        let c = node.change.is_finite().then_some(node.change);
+        return (w, c);
     }
+
     let mut sum = 0.0_f64;
     let mut any_positive = false;
+    let mut max_weight = 0.0_f64;
+    let mut max_abs_change = 0.0_f64;
+    let mut children_wc = Vec::with_capacity(node.children.len());
     for child in &node.children {
-        let w = effective_weight(child, depth + 1);
-        if w > 0.0 {
+        let (cw, cc) = effective_weight_and_change(child, depth + 1);
+        if cw > 0.0 {
             any_positive = true;
-            sum += w;
+            sum += cw;
+            if cw.is_finite()
+                && let Some(c) = cc
+            {
+                max_weight = max_weight.max(cw);
+                max_abs_change = max_abs_change.max(c.abs());
+                children_wc.push((cw, c));
+            }
         }
     }
-    if sum.is_finite() {
+
+    let weight = if explicit_positive {
+        node.weight
+    } else if sum.is_finite() {
         sum
     } else if any_positive {
         f64::MAX
+    } else {
+        0.0
+    };
+
+    let change = if explicit_positive {
+        node.change.is_finite().then_some(node.change)
+    } else if children_wc.is_empty() || max_weight <= 0.0 {
+        None
+    } else if max_abs_change <= 0.0 {
+        Some(0.0)
+    } else {
+        let change_scale = if max_abs_change > 1e150 {
+            max_abs_change
+        } else {
+            1.0
+        };
+        let mut norm_weight_sum = 0.0_f64;
+        let mut norm_weighted_change = 0.0_f64;
+        for (cw, c) in children_wc {
+            let nw = cw / max_weight;
+            let nc = c / change_scale;
+            norm_weight_sum += nw;
+            norm_weighted_change += nw * nc;
+        }
+        if norm_weight_sum > 0.0 {
+            let avg = (norm_weighted_change / norm_weight_sum) * change_scale;
+            avg.is_finite().then_some(avg)
+        } else {
+            None
+        }
+    };
+
+    (weight, change)
+}
+
+fn effective_weight(node: &TreemapNode, depth: usize) -> f64 {
+    effective_weight_and_change(node, depth).0
+}
+
+fn weighted_change(node: &TreemapNode, depth: usize) -> f64 {
+    // Force recursive aggregation over `node.children` regardless of `node.weight`
+    // so `TreemapNode::group(...)` computes both weight and weighted change in one O(N) pass.
+    if !node.is_group() || depth >= MAX_TREEMAP_DEPTH {
+        return if node.change.is_finite() {
+            node.change
+        } else {
+            0.0
+        };
+    }
+    let mut max_weight = 0.0_f64;
+    let mut max_abs_change = 0.0_f64;
+    let mut children_wc = Vec::with_capacity(node.children.len());
+    for child in &node.children {
+        let (cw, cc) = effective_weight_and_change(child, depth + 1);
+        if cw.is_finite()
+            && cw > 0.0
+            && let Some(c) = cc
+        {
+            max_weight = max_weight.max(cw);
+            max_abs_change = max_abs_change.max(c.abs());
+            children_wc.push((cw, c));
+        }
+    }
+    if children_wc.is_empty() || max_weight <= 0.0 || max_abs_change <= 0.0 {
+        return 0.0;
+    }
+    let change_scale = if max_abs_change > 1e150 {
+        max_abs_change
+    } else {
+        1.0
+    };
+    let mut norm_weight_sum = 0.0_f64;
+    let mut norm_weighted_change = 0.0_f64;
+    for (cw, c) in children_wc {
+        let nw = cw / max_weight;
+        let nc = c / change_scale;
+        norm_weight_sum += nw;
+        norm_weighted_change += nw * nc;
+    }
+    if norm_weight_sum > 0.0 {
+        let avg = (norm_weighted_change / norm_weight_sum) * change_scale;
+        if avg.is_finite() { avg } else { 0.0 }
     } else {
         0.0
     }
@@ -482,6 +536,11 @@ fn layout_level(
                 });
                 let inner_rect = compute_group_inner_rect(group_rect, header_rect, g_inset);
 
+                let change = if !(node.weight.is_finite() && node.weight > 0.0) {
+                    weighted_change(node, depth)
+                } else {
+                    node.change
+                };
                 out.push(TreemapTile {
                     path: path.clone(),
                     id: node.id.clone(),
@@ -494,7 +553,7 @@ fn layout_level(
                     header_rect,
                     weight: item.weight,
                     weight_share: weight_share(item.weight, ctx.root_total_weight),
-                    change: node.change,
+                    change,
                 });
 
                 if depth < MAX_TREEMAP_DEPTH

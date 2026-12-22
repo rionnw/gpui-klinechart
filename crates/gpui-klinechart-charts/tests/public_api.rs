@@ -352,6 +352,28 @@ mod sparkline_public_api {
         })
         .expect("draw public API sparkline window");
     }
+
+    #[gpui_kit::test]
+    fn sparkline_invalid_style_paints_no_quads(cx: &mut TestAppContext) {
+        struct InvalidSparklineView;
+        impl Render for InvalidSparklineView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let bad = SparklineStyle::default().with_line_width(0.0);
+                assert!(bad.validate().is_err());
+                sparkline(vec![1.0, 2.0, 3.0], bad)
+            }
+        }
+        let window = cx.open_window(size(px(200.0), px(60.0)), |_w, _cx| InvalidSparklineView);
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid sparkline window");
+    }
 }
 
 #[cfg(feature = "treemap")]
@@ -396,6 +418,22 @@ mod treemap_public_api {
             let _ = window.draw(cx);
         })
         .expect("draw treemap window");
+    }
+
+    #[gpui_kit::test]
+    fn treemap_invalid_style_construction_paints_no_background(cx: &mut TestAppContext) {
+        let nodes = vec![TreemapNode::leaf("aapl", "AAPL", 100.0, 1.0)];
+        let bad_style = TreemapStyle::dark().with_gaps(-1.0, 0.0);
+        assert!(bad_style.validate().is_err());
+
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            TreemapChart::new(nodes, bad_style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid treemap window");
     }
 }
 
@@ -449,6 +487,26 @@ mod equity_public_api {
         })
         .expect("draw equity curve window");
     }
+
+    #[gpui_kit::test]
+    fn equity_invalid_style_construction_paints_no_background(cx: &mut TestAppContext) {
+        let series = vec![EquitySeries::primary(
+            "strat",
+            "Strategy",
+            vec![EquityPoint::new(0, 0.0), EquityPoint::new(86_400_000, 0.1)],
+        )];
+        let bad_style = EquityCurveStyle::dark().with_drawdown_height_ratio(0.9);
+        assert!(bad_style.validate().is_err());
+
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            EquityCurveChart::new(series, bad_style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid equity window");
+    }
 }
 
 #[cfg(feature = "depth")]
@@ -485,6 +543,23 @@ mod depth_public_api {
         })
         .expect("draw depth window");
     }
+
+    #[gpui_kit::test]
+    fn depth_invalid_style_construction_paints_no_background(cx: &mut TestAppContext) {
+        let bids = vec![DepthLevel::new(99.5, 10.0)];
+        let asks = vec![DepthLevel::new(100.5, 10.0)];
+        let bad_style = DepthStyle::dark().with_line_width(0.0);
+        assert!(bad_style.validate().is_err());
+
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            DepthChart::new(bids, asks, bad_style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid depth window");
+    }
 }
 
 #[cfg(feature = "heatmap")]
@@ -518,6 +593,22 @@ mod heatmap_public_api {
             let _ = window.draw(cx);
         })
         .expect("draw heatmap window");
+    }
+
+    #[gpui_kit::test]
+    fn heatmap_invalid_style_construction_paints_no_background(cx: &mut TestAppContext) {
+        let data = ReturnsHeatmapData::Monthly { cells: Vec::new() };
+        let bad_style = HeatmapStyle::dark().with_cell_gap(-1.0);
+        assert!(bad_style.validate().is_err());
+
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            ReturnsHeatmapChart::new(data, bad_style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid heatmap window");
     }
 }
 
@@ -571,6 +662,27 @@ mod term_structure_public_api {
             let _ = window.draw(cx);
         })
         .expect("draw term structure window");
+    }
+
+    #[gpui_kit::test]
+    fn term_structure_invalid_style_construction_paints_no_background(cx: &mut TestAppContext) {
+        let series = vec![TermSeries::new(
+            "a",
+            "A",
+            vec![TermPoint::new(1.0, "1Y", 4.0)],
+            LineStyle::default(),
+        )];
+        let bad_style = TermStructureStyle::dark().with_padding(0.8);
+        assert!(bad_style.validate().is_err());
+
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            TermStructureChart::new(series, bad_style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("draw invalid term structure window");
     }
 }
 

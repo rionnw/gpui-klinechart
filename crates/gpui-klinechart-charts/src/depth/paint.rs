@@ -5,13 +5,13 @@ use gpui_kit::{
     App, Bounds, ContentMask, Corners, FontWeight, PathBuilder, Pixels, TextAlign, Window, fill,
     linear_color_stop, linear_gradient, point, px, size,
 };
-use gpui_klinechart::{Color, LinePattern, LineStyle};
+use gpui_klinechart::{Color, LinePattern};
 
 use super::{
     DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthSide, DepthStyle, DepthValueMode,
 };
 use crate::render_util::{
-    color_to_hsla, format_compact_number, format_signed_pct, nice_axis_ticks,
+    color_to_hsla, format_compact_number, format_signed_pct, make_line, nice_axis_ticks, paint_dot,
     paint_horizontal_line, paint_text, paint_tooltip_card, paint_vertical_line, shape_text,
 };
 
@@ -432,14 +432,6 @@ fn estimate_y_axis_width(y_max: f64, style: &DepthStyle, window: &mut Window) ->
     widest.clamp(Y_AXIS_MIN_WIDTH, Y_AXIS_MAX_WIDTH)
 }
 
-fn line_style(color: Color, width: f32, pattern: LinePattern) -> LineStyle {
-    let mut style = LineStyle::default();
-    style.color = color;
-    style.width = width;
-    style.pattern = pattern;
-    style
-}
-
 pub(super) fn paint_depth_with_layout(
     curve: &DepthCurve,
     style: &DepthStyle,
@@ -449,6 +441,9 @@ pub(super) fn paint_depth_with_layout(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if style.validate().is_err() {
+        return;
+    }
     let cw = f32::from(bounds.size.width);
     let ch = f32::from(bounds.size.height);
     if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
@@ -458,9 +453,6 @@ pub(super) fn paint_depth_with_layout(
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(fill(bounds, color_to_hsla(style.background)));
 
-        if style.validate().is_err() {
-            return;
-        }
         let Some(layout) = layout else {
             return;
         };
@@ -469,7 +461,7 @@ pub(super) fn paint_depth_with_layout(
         let x_ticks = nice_axis_ticks(layout.x_min, layout.x_max, 7);
 
         // 1. Grid lines and axis frames.
-        let grid_line = line_style(style.grid_color, 1.0, LinePattern::Solid);
+        let grid_line = make_line(style.grid_color, 1.0, LinePattern::Solid);
         if style.show_grid {
             for &y_val in &y_ticks {
                 let y = layout.map_y(y_val);
@@ -528,7 +520,7 @@ pub(super) fn paint_depth_with_layout(
                 {
                     let mx = layout.map_x(mid);
                     if mx >= layout.plot_left && mx <= layout.plot_right {
-                        let mid_line = line_style(
+                        let mid_line = make_line(
                             style.mid_line_color,
                             1.0,
                             LinePattern::Dashed {
@@ -701,7 +693,7 @@ fn paint_hover_guides(
     let active_x = layout.map_x(hover.price);
     let active_y = layout.map_y(active_cum);
 
-    let guide = line_style(
+    let guide = make_line(
         style.crosshair_color.with_alpha(190),
         1.0,
         LinePattern::Dashed {
@@ -717,7 +709,7 @@ fn paint_hover_guides(
         &guide,
     );
 
-    let h_guide = line_style(
+    let h_guide = make_line(
         style.crosshair_color.with_alpha(110),
         1.0,
         LinePattern::Dashed {
@@ -734,7 +726,7 @@ fn paint_hover_guides(
     {
         let mx = layout.map_x(mp);
         let my = layout.map_y(mc);
-        let mirror_guide = line_style(
+        let mirror_guide = make_line(
             style.crosshair_color.with_alpha(130),
             1.0,
             LinePattern::Dashed {
@@ -750,7 +742,15 @@ fn paint_hover_guides(
                 layout.plot_bottom,
                 &mirror_guide,
             );
-            paint_dot(window, mx, my, 4.0, mirror_color, style.background);
+            paint_dot(
+                window,
+                mx,
+                my,
+                4.0,
+                mirror_color,
+                style.background.with_alpha(230),
+                2.0,
+            );
         }
     }
 
@@ -760,36 +760,8 @@ fn paint_hover_guides(
         active_y,
         5.0,
         active_color,
-        style.background,
-    );
-}
-
-fn paint_dot(window: &mut Window, x: f64, y: f64, radius: f32, color: Color, ring_color: Color) {
-    let xf = x as f32;
-    let yf = y as f32;
-    if !xf.is_finite() || !yf.is_finite() {
-        return;
-    }
-    let outer = radius + 2.0;
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(xf - outer), px(yf - outer)),
-                size(px(outer * 2.0), px(outer * 2.0)),
-            ),
-            color_to_hsla(ring_color.with_alpha(230)),
-        )
-        .corner_radii(Corners::all(px(outer))),
-    );
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(xf - radius), px(yf - radius)),
-                size(px(radius * 2.0), px(radius * 2.0)),
-            ),
-            color_to_hsla(color),
-        )
-        .corner_radii(Corners::all(px(radius))),
+        style.background.with_alpha(230),
+        2.0,
     );
 }
 

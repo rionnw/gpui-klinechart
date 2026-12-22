@@ -1043,14 +1043,6 @@ fn paint_color_bar(
     });
 }
 
-pub(super) fn tooltip_text_colors(style: &HeatmapStyle) -> (Color, Color) {
-    if is_dark_color(style.tooltip_bg) {
-        (Color::from_rgb_hex(0xf1f5f9), Color::from_rgb_hex(0x94a3b8))
-    } else {
-        (Color::from_rgb_hex(0x0f172a), Color::from_rgb_hex(0x64748b))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_cell_tooltip(
     hit: &HeatmapCellHit,
@@ -1061,7 +1053,8 @@ fn paint_cell_tooltip(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (primary_text, muted_text) = tooltip_text_colors(style);
+    let primary_text = style.tooltip_text_color;
+    let muted_text = style.tooltip_muted_text_color;
     let val_str = format_heatmap_value(hit.value, style, 2);
     let val_color = if hit.value.is_finite() && hit.value != style.color_scale.center {
         style

@@ -13,11 +13,13 @@ use super::{
     EquitySelection, EquitySeries, EquitySeriesRole, PeriodMetrics, compute_period_metrics,
     underwater_drawdown,
 };
+use std::rc::Rc;
+
 use crate::color_scale::relative_luminance;
 use crate::render_util::{
-    color_to_hsla, for_each_lttb_point, format_compact_number, format_signed_pct, nice_axis_ticks,
-    paint_horizontal_line, paint_text, paint_tooltip_card, paint_vertical_line, resolve_dash_array,
-    shape_text,
+    bounds_cache_key, color_to_hsla, for_each_lttb_point, format_compact_number, format_signed_pct,
+    make_line, nice_axis_ticks, paint_dot, paint_horizontal_line, paint_pill_badge, paint_text,
+    paint_tooltip_card, paint_vertical_line, resolve_dash_array, shape_text,
 };
 
 const OUTER_PAD_LEFT: f64 = 10.0;
@@ -59,6 +61,7 @@ impl EquityLayout {
         style: &EquityCurveStyle,
         t_range: Option<(i64, i64)>,
         y_axis_width: f64,
+        has_drawdown: bool,
     ) -> Option<Self> {
         let x0 = f32::from(bounds.origin.x) as f64;
         let y0 = f32::from(bounds.origin.y) as f64;
@@ -110,7 +113,10 @@ impl EquityLayout {
             return None;
         }
 
-        let want_dd = style.show_drawdown && style.drawdown_height_ratio > 0.0 && content_h >= 90.0;
+        let want_dd = has_drawdown
+            && style.show_drawdown
+            && style.drawdown_height_ratio > 0.0
+            && content_h >= 90.0;
         let (upper_h, lower_plot) = if want_dd {
             let ratio = f64::from(style.drawdown_height_ratio).clamp(0.0, 0.5);
             let avail = (content_h - PANE_GAP).max(2.0);
@@ -217,29 +223,37 @@ pub(super) fn find_benchmark_index(series: &[EquitySeries]) -> Option<usize> {
         .position(|s| s.role == EquitySeriesRole::Benchmark)
 }
 
+pub(super) fn find_visible_ref_index(
+    series: &[EquitySeries],
+    primary_idx: Option<usize>,
+) -> Option<usize> {
+    primary_idx
+        .filter(|&i| series[i].visible && !series[i].points.is_empty())
+        .or_else(|| {
+            series
+                .iter()
+                .position(|s| s.visible && !s.points.is_empty())
+        })
+}
+
 pub(super) fn time_bounds(series: &[EquitySeries]) -> Option<(i64, i64)> {
     let mut min_t = i64::MAX;
     let mut max_t = i64::MIN;
     let mut found = false;
 
-    for pass_visible_only in [true, false] {
-        for s in series {
-            if pass_visible_only && !s.visible {
-                continue;
-            }
-            for p in &s.points {
-                if p.value.is_finite() {
-                    min_t = min_t.min(p.timestamp);
-                    max_t = max_t.max(p.timestamp);
-                    found = true;
-                }
-            }
+    for s in series {
+        if !s.visible {
+            continue;
         }
-        if found {
-            return Some((min_t, max_t));
+        for p in &s.points {
+            if p.value.is_finite() {
+                min_t = min_t.min(p.timestamp);
+                max_t = max_t.max(p.timestamp);
+                found = true;
+            }
         }
     }
-    None
+    found.then_some((min_t, max_t))
 }
 
 fn upper_value_range(series: &[EquitySeries], style: &EquityCurveStyle) -> Option<(f64, f64, f64)> {
@@ -346,7 +360,7 @@ fn format_tooltip_timestamp(ts: i64, span_ms: i128, style: &EquityCurveStyle) ->
 
 fn estimate_y_axis_width(
     upper_range: Option<(f64, f64, f64)>,
-    dd_floor: f64,
+    dd_floor: Option<f64>,
     style: &EquityCurveStyle,
     window: &mut Window,
 ) -> f64 {
@@ -367,7 +381,9 @@ fn estimate_y_axis_width(
         measure(&format_equity_value(low, style, 1));
         measure(&format_equity_value(high, style, 1));
     }
-    measure(&format_drawdown_label(dd_floor, 1));
+    if let Some(floor) = dd_floor {
+        measure(&format_drawdown_label(floor, 1));
+    }
     widest.clamp(Y_AXIS_MIN_WIDTH, Y_AXIS_MAX_WIDTH)
 }
 
@@ -747,82 +763,6 @@ fn paint_runs_stroke(
     }
 }
 
-fn paint_dot(window: &mut Window, x: f64, y: f64, radius: f32, color: Color, ring: Color) {
-    if !x.is_finite() || !y.is_finite() || radius <= 0.0 {
-        return;
-    }
-    let outer_r = radius + 1.5;
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(x as f32 - outer_r), px(y as f32 - outer_r)),
-                size(px(outer_r * 2.0), px(outer_r * 2.0)),
-            ),
-            color_to_hsla(ring),
-        )
-        .corner_radii(Corners::all(px(outer_r))),
-    );
-    window.paint_quad(
-        fill(
-            Bounds::new(
-                point(px(x as f32 - radius), px(y as f32 - radius)),
-                size(px(radius * 2.0), px(radius * 2.0)),
-            ),
-            color_to_hsla(color),
-        )
-        .corner_radii(Corners::all(px(radius))),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_pill_badge(
-    window: &mut Window,
-    cx: &mut App,
-    text: &str,
-    center_x: f32,
-    top_y: f32,
-    clamp_bounds: Bounds<Pixels>,
-    bg: Color,
-    border: Color,
-    fg: Color,
-    font_size: f32,
-    font_family: &str,
-) {
-    let shaped = shape_text(
-        window,
-        text,
-        font_size,
-        color_to_hsla(fg),
-        FontWeight::MEDIUM,
-        font_family,
-    );
-    let pad_x = 6.0_f32;
-    let pad_y = 2.0_f32;
-    let w = f32::from(shaped.width) + pad_x * 2.0;
-    let h = (font_size * 1.3).ceil() + pad_y * 2.0;
-    let bx0 = f32::from(clamp_bounds.origin.x);
-    let by0 = f32::from(clamp_bounds.origin.y);
-    let bx1 = bx0 + f32::from(clamp_bounds.size.width);
-    let by1 = by0 + f32::from(clamp_bounds.size.height);
-    let tx = (center_x - w * 0.5).clamp(bx0 + 2.0, (bx1 - w - 2.0).max(bx0 + 2.0));
-    let ty = top_y.clamp(by0 + 2.0, (by1 - h - 2.0).max(by0 + 2.0));
-    let pill = Bounds::new(point(px(tx), px(ty)), size(px(w), px(h)));
-    window.paint_quad(
-        fill(pill, color_to_hsla(bg))
-            .corner_radii(Corners::all(px(4.0)))
-            .border_color(color_to_hsla(border))
-            .border_widths(Edges::all(px(1.0))),
-    );
-    let _ = shaped.paint(
-        point(px(tx + pad_x), px(ty + pad_y)),
-        px(font_size * 1.25),
-        gpui_kit::TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_legend_strip(
     window: &mut Window,
@@ -1084,12 +1024,112 @@ fn paint_selection_summary(
     );
 }
 
-fn make_line(color: Color, width: f32, pattern: LinePattern) -> LineStyle {
-    let mut line = LineStyle::default();
-    line.color = color;
-    line.width = width;
-    line.pattern = pattern;
-    line
+type TimeRuns = Vec<Vec<(i64, f64)>>;
+
+pub(super) struct EquityCacheRef<'a> {
+    pub(super) cache: &'a std::cell::RefCell<Option<EquityRenderCache>>,
+    pub(super) data_revision: u64,
+    pub(super) style_revision: u64,
+    pub(super) visibility_mask: &'a Rc<[bool]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct EquityRenderCacheKey {
+    pub(super) data_revision: u64,
+    pub(super) style_revision: u64,
+    pub(super) visibility_mask: Rc<[bool]>,
+    pub(super) bounds_key: [u32; 4],
+}
+
+pub(super) struct EquityPreparedFrame {
+    pub(super) layout: Option<EquityLayout>,
+    pub(super) primary_idx: Option<usize>,
+    pub(super) benchmark_idx: Option<usize>,
+    pub(super) ref_series_idx: Option<usize>,
+    pub(super) primary_visible: bool,
+    pub(super) upper_range: Option<(f64, f64, f64)>,
+    pub(super) dd_floor: f64,
+    pub(super) series_sorted: Vec<bool>,
+    pub(super) dd_sorted: bool,
+    pub(super) series_runs: Vec<Option<TimeRuns>>,
+    pub(super) dd_runs: TimeRuns,
+}
+
+pub(super) struct EquityRenderCache {
+    pub(super) key: EquityRenderCacheKey,
+    pub(super) frame: EquityPreparedFrame,
+}
+
+fn prepare_equity_frame(
+    series: &[EquitySeries],
+    style: &EquityCurveStyle,
+    dd_points: &[EquityPoint],
+    dd_summary: Option<&DrawdownSummary>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> EquityPreparedFrame {
+    let primary_idx = find_primary_index(series);
+    let benchmark_idx = find_benchmark_index(series);
+    let primary_visible = primary_idx.is_some_and(|i| series[i].visible);
+    let dd_points_eff = if primary_visible { dd_points } else { &[][..] };
+    let dd_summary_eff = if primary_visible { dd_summary } else { None };
+
+    let dd_floor = dd_summary_eff.map_or(DD_MIN_FLOOR, |s| s.max_drawdown.min(DD_MIN_FLOOR)) * 1.08;
+    let dd_floor = if dd_floor.is_finite() && dd_floor < 0.0 {
+        dd_floor.max(-1.0)
+    } else {
+        DD_MIN_FLOOR
+    };
+
+    let series_sorted: Vec<bool> = series
+        .iter()
+        .map(|s| {
+            s.points
+                .windows(2)
+                .all(|w| w[0].timestamp <= w[1].timestamp)
+        })
+        .collect();
+    let dd_sorted = dd_points_eff
+        .windows(2)
+        .all(|w| w[0].timestamp <= w[1].timestamp);
+    let ref_series_idx = find_visible_ref_index(series, primary_idx);
+
+    let upper_range = upper_value_range(series, style);
+    let t_range = time_bounds(series);
+    let dd_axis_floor = (primary_visible && style.show_drawdown).then_some(dd_floor);
+    let y_axis_w = estimate_y_axis_width(upper_range, dd_axis_floor, style, window);
+    let layout = EquityLayout::compute(bounds, series, style, t_range, y_axis_w, primary_visible);
+
+    let (series_runs, dd_runs) = if let Some(ref l) = layout {
+        let uw = f32::from(l.upper_plot.size.width) as f64;
+        let target_pts = (uw * 0.5).max(32.0) as usize;
+        let s_runs = series
+            .iter()
+            .map(|s| s.visible.then(|| sample_finite_runs(&s.points, target_pts)))
+            .collect();
+        let d_runs = if primary_visible && l.lower_plot.is_some() && !dd_points_eff.is_empty() {
+            sample_finite_runs(dd_points_eff, target_pts)
+        } else {
+            Vec::new()
+        };
+        (s_runs, d_runs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    EquityPreparedFrame {
+        layout,
+        primary_idx,
+        benchmark_idx,
+        ref_series_idx,
+        primary_visible,
+        upper_range,
+        dd_floor,
+        series_sorted,
+        dd_sorted,
+        series_runs,
+        dd_runs,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1101,6 +1141,8 @@ pub(super) fn paint_equity_curve_cached(
     cached_dd: Option<&[EquityPoint]>,
     cached_summary: Option<&DrawdownSummary>,
     cached_metrics: Option<&PeriodMetrics>,
+    render_cache: Option<EquityCacheRef<'_>>,
+    #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -1123,47 +1165,103 @@ pub(super) fn paint_equity_curve_cached(
     }
 
     let primary_idx = find_primary_index(series);
-    let benchmark_idx = find_benchmark_index(series);
-    let primary_series = primary_idx.map(|i| &series[i]);
-    let benchmark_series = benchmark_idx.map(|i| &series[i]);
-
+    let primary_visible = primary_idx.is_some_and(|i| series[i].visible);
     let owned_dd;
-    let (dd_points, dd_summary) = if let Some(dd) = cached_dd {
+    let (dd_points, dd_summary) = if !primary_visible {
+        (&[][..], None)
+    } else if let Some(dd) = cached_dd {
         (dd, cached_summary)
-    } else if let Some(primary) = primary_series {
-        owned_dd = underwater_drawdown(&primary.points, style.input_is_return);
+    } else if let Some(p_idx) = primary_idx {
+        owned_dd = underwater_drawdown(&series[p_idx].points, style.input_is_return);
         (owned_dd.0.as_slice(), owned_dd.1.as_ref())
     } else {
         (&[][..], None)
     };
 
-    let dd_floor = dd_summary.map_or(DD_MIN_FLOOR, |s| s.max_drawdown.min(DD_MIN_FLOOR)) * 1.08;
-    let dd_floor = if dd_floor.is_finite() && dd_floor < 0.0 {
-        dd_floor.max(-1.0)
-    } else {
-        DD_MIN_FLOOR
+    if let Some(cache_ref) = render_cache {
+        let key = EquityRenderCacheKey {
+            data_revision: cache_ref.data_revision,
+            style_revision: cache_ref.style_revision,
+            visibility_mask: Rc::clone(cache_ref.visibility_mask),
+            bounds_key: bounds_cache_key(bounds),
+        };
+        let is_hit = {
+            let borrow = cache_ref.cache.borrow();
+            borrow.as_ref().is_some_and(|entry| entry.key == key)
+        };
+        if !is_hit {
+            #[cfg(test)]
+            if let Some(counter) = rebuild_counter {
+                counter.set(counter.get() + 1);
+            }
+            let frame = prepare_equity_frame(series, style, dd_points, dd_summary, bounds, window);
+            *cache_ref.cache.borrow_mut() = Some(EquityRenderCache { key, frame });
+        }
+        let borrow = cache_ref.cache.borrow();
+        let entry = borrow.as_ref().expect("cache populated above");
+        return paint_equity_prepared(
+            series,
+            style,
+            hover,
+            selection,
+            dd_points,
+            dd_summary,
+            cached_metrics,
+            &entry.frame,
+            bounds,
+            window,
+            cx,
+        );
+    }
+
+    let frame = prepare_equity_frame(series, style, dd_points, dd_summary, bounds, window);
+    paint_equity_prepared(
+        series,
+        style,
+        hover,
+        selection,
+        dd_points,
+        dd_summary,
+        cached_metrics,
+        &frame,
+        bounds,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_equity_prepared(
+    series: &[EquitySeries],
+    style: &EquityCurveStyle,
+    hover: Option<&EquityHoverState>,
+    selection: Option<EquitySelection>,
+    dd_points: &[EquityPoint],
+    dd_summary: Option<&DrawdownSummary>,
+    cached_metrics: Option<&PeriodMetrics>,
+    prepared: &EquityPreparedFrame,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Option<EquityLayout>, Vec<LegendChipHit>) {
+    let Some(layout) = prepared.layout else {
+        return (None, Vec::new());
     };
 
-    let series_sorted: Vec<bool> = series
-        .iter()
-        .map(|s| {
-            s.points
-                .windows(2)
-                .all(|w| w[0].timestamp <= w[1].timestamp)
-        })
-        .collect();
-    let dd_sorted = dd_points
-        .windows(2)
-        .all(|w| w[0].timestamp <= w[1].timestamp);
-    let ref_series = primary_idx
-        .map(|i| (&series[i], series_sorted[i]))
-        .or_else(|| {
-            series
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.visible && !s.points.is_empty())
-                .map(|(i, s)| (s, series_sorted[i]))
-        });
+    let primary_idx = prepared.primary_idx;
+    let benchmark_idx = prepared.benchmark_idx;
+    let primary_visible = prepared.primary_visible;
+    let active_primary = primary_idx.filter(|_| primary_visible).map(|i| &series[i]);
+    let benchmark_series = benchmark_idx.map(|i| &series[i]);
+    let dd_points = if primary_visible { dd_points } else { &[][..] };
+    let dd_summary = if primary_visible { dd_summary } else { None };
+    let dd_floor = prepared.dd_floor;
+    let upper_range = prepared.upper_range;
+    let series_sorted = &prepared.series_sorted;
+    let dd_sorted = prepared.dd_sorted;
+    let ref_series = prepared
+        .ref_series_idx
+        .map(|i| (&series[i], series_sorted[i]));
 
     let is_dark = relative_luminance(style.background) < 0.42;
     let selection_base = if is_dark {
@@ -1177,13 +1275,6 @@ pub(super) fn paint_equity_curve_cached(
         1.0,
         LinePattern::Solid,
     );
-
-    let upper_range = upper_value_range(series, style);
-    let t_range = time_bounds(series);
-    let y_axis_w = estimate_y_axis_width(upper_range, dd_floor, style, window);
-    let Some(layout) = EquityLayout::compute(bounds, series, style, t_range, y_axis_w) else {
-        return (None, Vec::new());
-    };
 
     let mut legend_hits = Vec::new();
     let span_ms = i128::from(layout.t_max) - i128::from(layout.t_min);
@@ -1215,11 +1306,10 @@ pub(super) fn paint_equity_curve_cached(
         let uh = f32::from(upper.size.height) as f64;
         let pad_v = PLOT_VERTICAL_PAD_PX.min(uh * 0.15);
         let usable_uh = (uh - pad_v * 2.0).max(1.0);
-        let target_pts = (uw * 0.5).max(32.0) as usize;
 
         // Precompute max drawdown highlight pixel span (shared across both panes).
         let max_dd_band = if style.highlight_max_drawdown
-            && let (Some(primary), Some(dd)) = (primary_series, dd_summary)
+            && let (Some(primary), Some(dd)) = (active_primary, dd_summary)
             && dd.max_drawdown < -1e-6
             && let (Some(pk), Some(tr)) = (
                 primary.points.get(dd.peak_index),
@@ -1243,7 +1333,8 @@ pub(super) fn paint_equity_curve_cached(
         };
 
         // Precompute range selection pixel span (shared across both panes).
-        let selection_span = if let (Some(sel), Some(primary)) = (selection, primary_series)
+        let selection_span = if let (Some(sel), Some(primary)) = (selection, active_primary)
+            && sel.is_non_empty()
             && !primary.points.is_empty()
         {
             let lo = sel
@@ -1289,9 +1380,7 @@ pub(super) fn paint_equity_curve_cached(
                     }
 
                     // Max drawdown shaded band.
-                    if let Some((left, width, _, _, _, _, _)) = max_dd_band
-                        && primary_series.is_some_and(|s| s.visible)
-                    {
+                    if let Some((left, width, _, _, _, _, _)) = max_dd_band {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(px(left as f32), px(uy0 as f32)),
@@ -1324,11 +1413,12 @@ pub(super) fn paint_equity_curve_cached(
                     }
 
                     // Draw non-primary series behind/with primary, primary fill first then benchmark/excess then primary stroke on top.
-                    let primary_runs = primary_series
-                        .filter(|s| s.visible)
-                        .map(|s| sample_finite_runs(&s.points, target_pts));
+                    let primary_runs = primary_idx
+                        .filter(|_| primary_visible)
+                        .and_then(|i| prepared.series_runs.get(i))
+                        .and_then(Option::as_deref);
 
-                    if let Some(ref runs) = primary_runs {
+                    if let Some(runs) = primary_runs {
                         let base_y = map_y(baseline_val).clamp(uy0, uy0 + uh);
                         match style.fill_mode {
                             EquityFillMode::ZeroBaseline => {
@@ -1346,7 +1436,7 @@ pub(super) fn paint_equity_curve_cached(
                             }
                             EquityFillMode::Area => {
                                 let base_col =
-                                    primary_series.map_or(style.palette.up, |s| s.line.color);
+                                    active_primary.map_or(style.palette.up, |s| s.line.color);
                                 paint_area_fill(
                                     window,
                                     runs,
@@ -1365,11 +1455,12 @@ pub(super) fn paint_equity_curve_cached(
                         if !s.visible || Some(idx) == primary_idx {
                             continue;
                         }
-                        let runs = sample_finite_runs(&s.points, target_pts);
-                        paint_runs_stroke(window, &runs, &s.line, |ts| layout.map_x(ts), map_y);
+                        if let Some(Some(runs)) = prepared.series_runs.get(idx) {
+                            paint_runs_stroke(window, runs, &s.line, |ts| layout.map_x(ts), map_y);
+                        }
                     }
 
-                    if let (Some(primary), Some(runs)) = (primary_series, &primary_runs) {
+                    if let (Some(primary), Some(runs)) = (active_primary, primary_runs) {
                         paint_runs_stroke(
                             window,
                             runs,
@@ -1380,14 +1471,20 @@ pub(super) fn paint_equity_curve_cached(
                     }
 
                     // Max drawdown markers + compact pill badge.
-                    if let Some((left, width, pk_ts, pk_val, tr_ts, tr_val, max_dd)) = max_dd_band
-                        && primary_series.is_some_and(|s| s.visible)
-                    {
+                    if let Some((left, width, pk_ts, pk_val, tr_ts, tr_val, max_dd)) = max_dd_band {
                         let pk_x = layout.map_x(pk_ts);
                         let pk_y = map_y(pk_val);
                         let tr_x = layout.map_x(tr_ts);
                         let tr_y = map_y(tr_val);
-                        paint_dot(window, pk_x, pk_y, 3.2, style.palette.up, style.background);
+                        paint_dot(
+                            window,
+                            pk_x,
+                            pk_y,
+                            3.2,
+                            style.palette.up,
+                            style.background,
+                            1.5,
+                        );
                         paint_dot(
                             window,
                             tr_x,
@@ -1395,6 +1492,7 @@ pub(super) fn paint_equity_curve_cached(
                             3.5,
                             style.palette.down,
                             style.background,
+                            1.5,
                         );
                         let badge = format!("Max DD {}", format_drawdown_label(max_dd, 1));
                         let badge_top = (tr_y as f32 + 8.0).min((uy0 + uh) as f32 - 22.0);
@@ -1433,7 +1531,7 @@ pub(super) fn paint_equity_curve_cached(
                                 find_point_by_ts(&s.points, h.timestamp, series_sorted[idx])
                             {
                                 let py = map_y(p.value);
-                                paint_dot(window, hx, py, 3.6, s.line.color, style.background);
+                                paint_dot(window, hx, py, 3.6, s.line.color, style.background, 1.5);
                             }
                         }
                     }
@@ -1539,11 +1637,10 @@ pub(super) fn paint_equity_curve_cached(
                 paint_horizontal_line(window, dx0, dx0 + dw, dd_zero_y, &zero_line);
 
                 // Drawdown underwater area + stroke.
-                if !dd_points.is_empty() {
-                    let dd_runs = sample_finite_runs(dd_points, target_pts);
+                if !prepared.dd_runs.is_empty() {
                     paint_area_fill(
                         window,
-                        &dd_runs,
+                        &prepared.dd_runs,
                         dd_zero_y,
                         |ts| layout.map_x(ts),
                         map_dd_y,
@@ -1551,7 +1648,13 @@ pub(super) fn paint_equity_curve_cached(
                         style.palette.down.with_alpha(style.drawdown_fill_alpha),
                     );
                     let dd_line = make_line(style.palette.down, 1.2, LinePattern::Solid);
-                    paint_runs_stroke(window, &dd_runs, &dd_line, |ts| layout.map_x(ts), map_dd_y);
+                    paint_runs_stroke(
+                        window,
+                        &prepared.dd_runs,
+                        &dd_line,
+                        |ts| layout.map_x(ts),
+                        map_dd_y,
+                    );
                 }
 
                 // Trough marker synced with upper pane.
@@ -1563,6 +1666,7 @@ pub(super) fn paint_equity_curve_cached(
                         3.0,
                         style.palette.down,
                         style.background,
+                        1.5,
                     );
                 }
 
@@ -1600,6 +1704,7 @@ pub(super) fn paint_equity_curve_cached(
                             3.2,
                             style.palette.down,
                             style.background,
+                            1.5,
                         );
                     }
                 }
@@ -1708,7 +1813,7 @@ pub(super) fn paint_equity_curve_cached(
             let owned_metrics;
             let metrics_ref = if let Some(m) = cached_metrics {
                 Some(m)
-            } else if let Some(primary) = primary_series {
+            } else if let Some(primary) = active_primary {
                 let bench_pts = benchmark_series.map(|s| s.points.as_slice());
                 owned_metrics = compute_period_metrics(
                     &primary.points,
@@ -1756,7 +1861,8 @@ pub(super) fn paint_equity_curve_cached(
                     ));
                 }
             }
-            if let Some(p) = find_point_by_ts(dd_points, h.timestamp, dd_sorted) {
+            if primary_visible && let Some(p) = find_point_by_ts(dd_points, h.timestamp, dd_sorted)
+            {
                 owned_lines.push((
                     format!("Drawdown: {}", format_drawdown_label(p.value, 2)),
                     style.palette.down,
@@ -1814,7 +1920,7 @@ mod tests {
         let style = EquityCurveStyle::dark();
         for w in [80.0_f32, 120.0, 140.0, 154.0, 160.0, 220.0] {
             let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(200.0)));
-            let layout = EquityLayout::compute(bounds, &[], &style, Some((0, 1000)), 64.0)
+            let layout = EquityLayout::compute(bounds, &[], &style, Some((0, 1000)), 64.0, true)
                 .expect("valid layout");
             if f64::from(w) < 160.0 {
                 assert_eq!(layout.y_axis_width, 0.0, "width={w}");

@@ -14,7 +14,9 @@ use gpui_klinechart::core::{ValueConstraint, fitted_value_range};
 use gpui_klinechart::{Color, LinePattern, LineStyle, LineType, TrendPalette};
 
 use crate::ChartsError;
-use crate::render_util::{color_to_hsla, for_each_lttb_point, resolve_dash_array};
+use crate::render_util::{
+    color_to_hsla, for_each_lttb_point, make_line, paint_horizontal_line, resolve_dash_array,
+};
 
 const DEFAULT_LINE_WIDTH: f32 = 1.5;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
@@ -266,10 +268,7 @@ impl SparklineStyle {
 }
 
 fn default_line(color: Color) -> LineStyle {
-    let mut line = LineStyle::default();
-    line.color = color;
-    line.width = DEFAULT_LINE_WIDTH;
-    line
+    make_line(color, DEFAULT_LINE_WIDTH, LinePattern::Solid)
 }
 
 #[inline]
@@ -471,37 +470,6 @@ fn estimate_curve_span(
     total
 }
 
-fn paint_reference_line(window: &mut Window, x0: f64, width: f64, y: f64, line: &LineStyle) {
-    let color = color_to_hsla(line.color);
-    let paint_solid = |window: &mut Window| {
-        let h = f64::from(line.width).max(0.5);
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(x0 as f32), px((y - h * 0.5) as f32)),
-                size(px(width as f32), px(h as f32)),
-            ),
-            color,
-        ));
-    };
-    match line.pattern {
-        LinePattern::Solid => paint_solid(window),
-        LinePattern::Dashed { .. } => {
-            if let Some((dash, gap)) = resolve_dash_array(line.pattern, width) {
-                let mut builder = PathBuilder::stroke(px(line.width));
-                builder = builder.dash_array(&[px(dash), px(gap)]);
-                builder.move_to(point(px(x0 as f32), px(y as f32)));
-                builder.line_to(point(px((x0 + width) as f32), px(y as f32)));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-            } else {
-                paint_solid(window);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Paints a transparent sparkline directly into `bounds` using GPUI's window
 /// canvas primitives.
 ///
@@ -613,7 +581,7 @@ pub fn paint_sparkline(
         if let Some((ref_val, ref ref_line)) = style.reference_line {
             let ref_y = map_y(ref_val);
             if ref_y.is_finite() && ref_y >= y0 && ref_y <= bottom_y {
-                paint_reference_line(window, x0, width, ref_y, ref_line);
+                paint_horizontal_line(window, x0, x0 + width, ref_y, ref_line);
             }
         }
 

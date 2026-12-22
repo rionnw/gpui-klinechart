@@ -9,7 +9,7 @@
 
 mod paint;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
 
 use self::paint::{DepthLayout, paint_depth_with_layout};
 use crate::ChartsError;
+use crate::render_util::{bounds_cache_key, opt_arc_eq};
 
 const DEFAULT_LINE_WIDTH: f32 = 1.8;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 88;
@@ -410,14 +411,6 @@ impl PartialEq for DepthStyle {
     }
 }
 
-fn opt_arc_eq(a: &Option<ValueFormatter>, b: &Option<ValueFormatter>) -> bool {
-    match (a, b) {
-        (Some(lhs), Some(rhs)) => Arc::ptr_eq(lhs, rhs),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 impl Default for DepthStyle {
     fn default() -> Self {
         Self::dark()
@@ -628,28 +621,49 @@ pub fn paint_depth_chart(
     paint_depth_with_layout(curve, style, hover, layout.as_ref(), bounds, window, cx);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DepthLayoutCacheKey {
+    curve_revision: u64,
+    style_revision: u64,
+    bounds_key: [u32; 4],
+}
+
+struct DepthLayoutCache {
+    key: DepthLayoutCacheKey,
+    layout: Option<DepthLayout>,
+}
+
 type DepthHoverCallback = Box<dyn Fn(Option<&DepthHoverInfo>)>;
 type DepthClickCallback = Box<dyn Fn(&DepthHoverInfo)>;
 
 /// Interactive order-book market depth chart entity.
 ///
 /// Recomputes its cached [`DepthCurve`] only when the order book changes or
-/// [`DepthStyle::value_mode`] toggles — hover sweeps and repaints never
-/// re-aggregate levels.
+/// [`DepthStyle::value_mode`] toggles, and caches resolved plot layout
+/// (including Y-axis tick measurement) across hover sweeps and repaints.
 pub struct DepthChart {
     raw_bids: Vec<DepthLevel>,
     raw_asks: Vec<DepthLevel>,
     curve: Arc<DepthCurve>,
     style: Arc<DepthStyle>,
+    curve_revision: u64,
+    style_revision: u64,
     hovered: Option<DepthHoverInfo>,
     last_abs_pos: Option<(f32, f32)>,
     last_layout: Rc<Cell<Option<DepthLayout>>>,
+    cache: Rc<RefCell<Option<DepthLayoutCache>>>,
+    #[cfg(test)]
+    layout_rebuild_count: Rc<Cell<usize>>,
     on_hover: Option<DepthHoverCallback>,
     on_click: Option<DepthClickCallback>,
 }
 
 impl DepthChart {
     /// Creates a new [`DepthChart`] entity from L2 bid/ask snapshots and `style`.
+    ///
+    /// Accepts any `style` without calling [`DepthStyle::validate`]; if
+    /// invalid, painting is a silent no-op without painting a background until
+    /// a valid style is applied via [`Self::try_set_style`].
     #[must_use]
     pub fn new(
         bids: Vec<DepthLevel>,
@@ -663,9 +677,14 @@ impl DepthChart {
             raw_asks: asks,
             curve,
             style: Arc::new(style),
+            curve_revision: 1,
+            style_revision: 1,
             hovered: None,
             last_abs_pos: None,
             last_layout: Rc::new(Cell::new(None)),
+            cache: Rc::new(RefCell::new(None)),
+            #[cfg(test)]
+            layout_rebuild_count: Rc::new(Cell::new(0)),
             on_hover: None,
             on_click: None,
         }
@@ -685,8 +704,10 @@ impl DepthChart {
             &self.raw_asks,
             self.style.value_mode,
         ));
+        self.curve_revision = self.curve_revision.wrapping_add(1);
         self.last_abs_pos = None;
         self.last_layout.set(None);
+        self.cache.borrow_mut().take();
         if self.hovered.take().is_some() {
             self.fire_hover();
         }
@@ -709,18 +730,22 @@ impl DepthChart {
         let mode_changed = style.value_mode != self.style.value_mode;
         let layout_changed = style.show_spread != self.style.show_spread
             || style.label_font_size != self.style.label_font_size
+            || style.font_family != self.style.font_family
             || !opt_arc_eq(&style.volume_formatter, &self.style.volume_formatter);
         self.style = Arc::new(style);
+        self.style_revision = self.style_revision.wrapping_add(1);
         if mode_changed {
             self.curve = Arc::new(compute_depth_curve(
                 &self.raw_bids,
                 &self.raw_asks,
                 self.style.value_mode,
             ));
+            self.curve_revision = self.curve_revision.wrapping_add(1);
         }
         if layout_changed {
             self.last_abs_pos = None;
             self.last_layout.set(None);
+            self.cache.borrow_mut().take();
             if self.hovered.take().is_some() {
                 self.fire_hover();
             }
@@ -862,8 +887,13 @@ impl Render for DepthChart {
         let curve_paint = Arc::clone(&self.curve);
         let style_prepaint = Arc::clone(&self.style);
         let style_paint = Arc::clone(&self.style);
+        let curve_revision = self.curve_revision;
+        let style_revision = self.style_revision;
         let hover = self.hovered;
         let layout_prepaint = Rc::clone(&self.last_layout);
+        let cache_prepaint = Rc::clone(&self.cache);
+        #[cfg(test)]
+        let rebuild_counter = Rc::clone(&self.layout_rebuild_count);
         let weak_self = cx.entity().downgrade();
         let weak_for_sync = weak_self.clone();
 
@@ -877,10 +907,39 @@ impl Render for DepthChart {
                 canvas(
                     move |bounds, window, cx| {
                         let prev = layout_prepaint.get();
-                        let layout = if style_prepaint.validate().is_ok() {
-                            DepthLayout::compute(&curve_prepaint, &style_prepaint, bounds, window)
-                        } else {
-                            None
+                        let key = DepthLayoutCacheKey {
+                            curve_revision,
+                            style_revision,
+                            bounds_key: bounds_cache_key(bounds),
+                        };
+                        let cached_layout = {
+                            let borrow = cache_prepaint.borrow();
+                            borrow
+                                .as_ref()
+                                .filter(|entry| entry.key == key)
+                                .map(|entry| entry.layout)
+                        };
+                        let layout = match cached_layout {
+                            Some(hit) => hit,
+                            None => {
+                                let computed = if style_prepaint.validate().is_ok() {
+                                    #[cfg(test)]
+                                    rebuild_counter.set(rebuild_counter.get() + 1);
+                                    DepthLayout::compute(
+                                        &curve_prepaint,
+                                        &style_prepaint,
+                                        bounds,
+                                        window,
+                                    )
+                                } else {
+                                    None
+                                };
+                                *cache_prepaint.borrow_mut() = Some(DepthLayoutCache {
+                                    key,
+                                    layout: computed,
+                                });
+                                computed
+                            }
                         };
                         layout_prepaint.set(layout);
                         let geom_changed = match (prev, layout) {
@@ -1312,10 +1371,32 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("initial draw");
+        let builds_after_init = chart.read_with(cx, |c, _| c.layout_rebuild_count.get());
+        assert_eq!(builds_after_init, 1);
 
         // Hover on the left (bid) side and verify mirror point lands on the ask side.
         let bid_pt = point(px(180.0), px(200.0));
+        let bid_pt_2 = point(px(210.0), px(200.0));
         cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: bid_pt,
+                    pressed_button: None,
+                    modifiers: gpui_kit::Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let _ = window.draw(cx);
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: bid_pt_2,
+                    pressed_button: None,
+                    modifiers: gpui_kit::Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
             window.dispatch_event(
                 gpui_kit::MouseMoveEvent {
                     position: bid_pt,
@@ -1339,6 +1420,11 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("hover bid side");
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.layout_rebuild_count.get()),
+            builds_after_init,
+            "repeated hover moves must reuse cached DepthLayout"
+        );
 
         let hovered = chart
             .read_with(cx, |c, _| c.hovered().copied())

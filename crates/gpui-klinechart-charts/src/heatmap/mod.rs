@@ -12,7 +12,6 @@ mod paint;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::{
     App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
@@ -24,6 +23,7 @@ use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
 use self::paint::{
     HeatmapLayout, aggregate_monthly_from_daily, compute_heatmap_layout, paint_layout,
 };
+use crate::render_util::opt_arc_eq;
 use crate::{ChartsError, DivergingColorScale};
 
 const DEFAULT_FONT_FAMILY: &str = ".SystemUIFont";
@@ -31,14 +31,6 @@ const DEFAULT_CELL_GAP: f32 = 3.0;
 const DEFAULT_CELL_CORNER_RADIUS: f32 = 3.0;
 const DEFAULT_LABEL_FONT_SIZE: f32 = 11.5;
 const DEFAULT_MONTHLY_LIMIT: f64 = 0.08;
-
-fn formatter_eq(left: &Option<ValueFormatter>, right: &Option<ValueFormatter>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    }
-}
 
 /// Single monthly return observation used in [`ReturnsHeatmapData::Monthly`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +150,10 @@ pub struct HeatmapStyle {
     pub tooltip_bg: Color,
     /// Border color for the hover tooltip card.
     pub tooltip_border: Color,
+    /// Primary text color inside the hover tooltip card.
+    pub tooltip_text_color: Color,
+    /// Muted/secondary text color inside the hover tooltip card.
+    pub tooltip_muted_text_color: Color,
     /// Gap in logical pixels between adjacent cells.
     pub cell_gap: f32,
     /// Corner radius in logical pixels applied to rendered cells.
@@ -192,6 +188,8 @@ impl fmt::Debug for HeatmapStyle {
             .field("hover_border_color", &self.hover_border_color)
             .field("tooltip_bg", &self.tooltip_bg)
             .field("tooltip_border", &self.tooltip_border)
+            .field("tooltip_text_color", &self.tooltip_text_color)
+            .field("tooltip_muted_text_color", &self.tooltip_muted_text_color)
             .field("cell_gap", &self.cell_gap)
             .field("cell_corner_radius", &self.cell_corner_radius)
             .field("show_cell_values", &self.show_cell_values)
@@ -218,6 +216,8 @@ impl PartialEq for HeatmapStyle {
             && self.hover_border_color == other.hover_border_color
             && self.tooltip_bg == other.tooltip_bg
             && self.tooltip_border == other.tooltip_border
+            && self.tooltip_text_color == other.tooltip_text_color
+            && self.tooltip_muted_text_color == other.tooltip_muted_text_color
             && self.cell_gap == other.cell_gap
             && self.cell_corner_radius == other.cell_corner_radius
             && self.show_cell_values == other.show_cell_values
@@ -228,7 +228,7 @@ impl PartialEq for HeatmapStyle {
             && self.time_zone_offset_seconds == other.time_zone_offset_seconds
             && self.font_family == other.font_family
             && self.label_font_size == other.label_font_size
-            && formatter_eq(&self.value_formatter, &other.value_formatter)
+            && opt_arc_eq(&self.value_formatter, &other.value_formatter)
     }
 }
 
@@ -252,6 +252,8 @@ impl HeatmapStyle {
             hover_border_color: Color::from_rgb_hex(0xf0f6fc),
             tooltip_bg: Color::rgba(0x13, 0x19, 0x24, 244),
             tooltip_border: Color::from_rgb_hex(0x334155),
+            tooltip_text_color: Color::from_rgb_hex(0xf1f5f9),
+            tooltip_muted_text_color: Color::from_rgb_hex(0x94a3b8),
             cell_gap: DEFAULT_CELL_GAP,
             cell_corner_radius: DEFAULT_CELL_CORNER_RADIUS,
             show_cell_values: true,
@@ -279,6 +281,8 @@ impl HeatmapStyle {
             hover_border_color: Color::from_rgb_hex(0x111827),
             tooltip_bg: Color::rgba(0xff, 0xff, 0xff, 248),
             tooltip_border: Color::from_rgb_hex(0xcbd5e1),
+            tooltip_text_color: Color::from_rgb_hex(0x0f172a),
+            tooltip_muted_text_color: Color::from_rgb_hex(0x64748b),
             cell_gap: DEFAULT_CELL_GAP,
             cell_corner_radius: DEFAULT_CELL_CORNER_RADIUS,
             show_cell_values: true,
@@ -360,6 +364,22 @@ impl HeatmapStyle {
     #[must_use]
     pub const fn with_time_zone_offset_seconds(mut self, offset_seconds: i64) -> Self {
         self.time_zone_offset_seconds = offset_seconds;
+        self
+    }
+
+    /// Sets tooltip background, border, primary text, and muted text colors.
+    #[must_use]
+    pub const fn with_tooltip_colors(
+        mut self,
+        bg: Color,
+        border: Color,
+        text: Color,
+        muted_text: Color,
+    ) -> Self {
+        self.tooltip_bg = bg;
+        self.tooltip_border = border;
+        self.tooltip_text_color = text;
+        self.tooltip_muted_text_color = muted_text;
         self
     }
 
@@ -555,6 +575,10 @@ pub struct ReturnsHeatmapChart {
 
 impl ReturnsHeatmapChart {
     /// Creates a new interactive returns heatmap entity from `data` and `style`.
+    ///
+    /// Accepts any `style` without calling [`HeatmapStyle::validate`]; if
+    /// invalid, painting is a silent no-op without painting a background until
+    /// a valid style is applied via [`Self::try_set_style`].
     #[must_use]
     pub fn new(data: ReturnsHeatmapData, style: HeatmapStyle, _cx: &mut Context<Self>) -> Self {
         Self {
@@ -1037,6 +1061,8 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn serde_round_trip_data_and_style() {
+        use std::sync::Arc;
+
         let monthly = ReturnsHeatmapData::Monthly {
             cells: vec![
                 MonthlyReturnCell::new(2024, 12, 0.032),
@@ -1060,6 +1086,12 @@ mod tests {
 
         let style = HeatmapStyle::light()
             .with_color_domain(-0.10, 0.0, 0.12)
+            .with_tooltip_colors(
+                Color::rgba(0x10, 0x18, 0x28, 240),
+                Color::from_rgb_hex(0x334155),
+                Color::from_rgb_hex(0xf8fafc),
+                Color::from_rgb_hex(0x94a3b8),
+            )
             .with_cell_gap(4.0)
             .with_cell_corner_radius(2.0)
             .with_show_cell_values(false)
@@ -1073,6 +1105,13 @@ mod tests {
         let decoded: HeatmapStyle = serde_json::from_str(&s_json).unwrap();
         assert!(decoded.value_formatter.is_none());
         assert_eq!(decoded.color_scale, style.color_scale);
+        assert_eq!(decoded.tooltip_bg, style.tooltip_bg);
+        assert_eq!(decoded.tooltip_border, style.tooltip_border);
+        assert_eq!(decoded.tooltip_text_color, style.tooltip_text_color);
+        assert_eq!(
+            decoded.tooltip_muted_text_color,
+            style.tooltip_muted_text_color
+        );
         assert_eq!(decoded.cell_gap, 4.0);
         assert_eq!(decoded.cell_corner_radius, 2.0);
         assert!(!decoded.show_cell_values);
@@ -1249,12 +1288,26 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_contrast_uses_tooltip_bg_and_compounding_overflow_poisons_cell() {
-        // Light canvas with dark tooltip background must pick light tooltip text colors.
-        let mut style = HeatmapStyle::light();
-        style.tooltip_bg = Color::rgba(0x13, 0x19, 0x24, 244);
-        let (primary, muted) = paint::tooltip_text_colors(&style);
-        assert!(primary.r() > 200 && muted.r() > 100);
+    fn explicit_tooltip_colors_and_compounding_overflow_poisons_cell() {
+        let style = HeatmapStyle::light().with_tooltip_colors(
+            Color::rgba(0x13, 0x19, 0x24, 244),
+            Color::from_rgb_hex(0x334155),
+            Color::from_rgb_hex(0xf1f5f9),
+            Color::from_rgb_hex(0x94a3b8),
+        );
+        assert_eq!(style.tooltip_text_color, Color::from_rgb_hex(0xf1f5f9));
+        assert_eq!(
+            style.tooltip_muted_text_color,
+            Color::from_rgb_hex(0x94a3b8)
+        );
+        assert_eq!(
+            HeatmapStyle::dark().tooltip_text_color,
+            Color::from_rgb_hex(0xf1f5f9)
+        );
+        assert_eq!(
+            HeatmapStyle::light().tooltip_text_color,
+            Color::from_rgb_hex(0x0f172a)
+        );
 
         // Overflowing interior factor poisons monthly and YTD compounding instead of silently dropping it.
         let daily_overflow = vec![

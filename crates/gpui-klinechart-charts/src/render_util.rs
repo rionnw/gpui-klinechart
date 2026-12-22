@@ -1,15 +1,51 @@
 //! Internal rendering, typography, tooltip, tick-generation, formatting, and
 //! downsampling utilities shared across `gpui-klinechart-charts` modules.
-#![allow(dead_code)]
 
+#[cfg(any(feature = "sparkline", feature = "equity"))]
 use std::ops::Range;
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
+use std::sync::Arc;
 
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
+use gpui_kit::PathBuilder;
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
 use gpui_kit::{
-    App, Bounds, ContentMask, Corners, Edges, FontWeight, Hsla, PathBuilder, Pixels, ShapedLine,
-    SharedString, TextAlign, TextRun, Window, fill, font, point, px, rgba, size,
+    App, ContentMask, Corners, Edges, FontWeight, Pixels, ShapedLine, SharedString, TextAlign,
+    TextRun, font,
 };
-use gpui_klinechart::{Color, LinePattern, LineStyle};
+use gpui_kit::{Bounds, Hsla, Window, fill, point, px, rgba, size};
+use gpui_klinechart::Color;
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
+use gpui_klinechart::{LinePattern, LineStyle};
 
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
 pub(crate) const MAX_DASH_SEGMENTS: f64 = 2_048.0;
 
 #[inline]
@@ -17,6 +53,62 @@ pub(crate) fn color_to_hsla(color: Color) -> Hsla {
     Hsla::from(rgba(color.to_rgba_u32()))
 }
 
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
+#[inline]
+pub(crate) fn opt_arc_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+#[inline]
+pub(crate) fn bounds_cache_key(bounds: Bounds<Pixels>) -> [u32; 4] {
+    let norm = |p: Pixels| {
+        let v = f32::from(p);
+        if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    [
+        norm(bounds.origin.x),
+        norm(bounds.origin.y),
+        norm(bounds.size.width),
+        norm(bounds.size.height),
+    ]
+}
+
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
+#[inline]
+pub(crate) fn make_line(color: Color, width: f32, pattern: LinePattern) -> LineStyle {
+    let mut line = LineStyle::default();
+    line.color = color;
+    line.width = width;
+    line.pattern = pattern;
+    line
+}
+
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
 pub(crate) fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32, f32)> {
     let LinePattern::Dashed { dash, gap } = pattern else {
         return None;
@@ -33,6 +125,12 @@ pub(crate) fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> O
     Some((dash_clamped, gap_clamped))
 }
 
+#[cfg(any(
+    feature = "sparkline",
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure"
+))]
 pub(crate) fn paint_horizontal_line(
     window: &mut Window,
     x0: f64,
@@ -83,6 +181,7 @@ pub(crate) fn paint_horizontal_line(
     }
 }
 
+#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
 pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64, line: &LineStyle) {
     if !x.is_finite() || !y0.is_finite() || !y1.is_finite() {
         return;
@@ -127,41 +226,113 @@ pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64,
     }
 }
 
-pub(crate) fn paint_line_segment(
+#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+pub(crate) fn paint_dot(
     window: &mut Window,
-    p0: (f64, f64),
-    p1: (f64, f64),
-    line: &LineStyle,
+    x: f64,
+    y: f64,
+    radius: f32,
+    color: Color,
+    ring: Color,
+    ring_width: f32,
 ) {
-    if !p0.0.is_finite()
-        || !p0.1.is_finite()
-        || !p1.0.is_finite()
-        || !p1.1.is_finite()
-        || !(p0.0 as f32).is_finite()
-        || !(p0.1 as f32).is_finite()
-        || !(p1.0 as f32).is_finite()
-        || !(p1.1 as f32).is_finite()
+    let xf = x as f32;
+    let yf = y as f32;
+    if !xf.is_finite()
+        || !yf.is_finite()
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !ring_width.is_finite()
+        || ring_width < 0.0
     {
         return;
     }
-    let span = (p1.0 - p0.0).hypot(p1.1 - p0.1);
-    if !span.is_finite() || span <= 0.0 {
-        return;
+    if ring_width > 0.0 {
+        let outer_r = radius + ring_width;
+        window.paint_quad(
+            fill(
+                Bounds::new(
+                    point(px(xf - outer_r), px(yf - outer_r)),
+                    size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                ),
+                color_to_hsla(ring),
+            )
+            .corner_radii(Corners::all(px(outer_r))),
+        );
     }
-    let color = color_to_hsla(line.color);
-    let mut builder = PathBuilder::stroke(px(line.width.max(0.5)));
-    if matches!(line.pattern, LinePattern::Dashed { .. })
-        && let Some((dash, gap)) = resolve_dash_array(line.pattern, span)
-    {
-        builder = builder.dash_array(&[px(dash), px(gap)]);
-    }
-    builder.move_to(point(px(p0.0 as f32), px(p0.1 as f32)));
-    builder.line_to(point(px(p1.0 as f32), px(p1.1 as f32)));
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    window.paint_quad(
+        fill(
+            Bounds::new(
+                point(px(xf - radius), px(yf - radius)),
+                size(px(radius * 2.0), px(radius * 2.0)),
+            ),
+            color_to_hsla(color),
+        )
+        .corner_radii(Corners::all(px(radius))),
+    );
 }
 
+#[cfg(any(feature = "equity", feature = "term-structure"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_pill_badge(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    center_x: f32,
+    top_y: f32,
+    clamp_bounds: Bounds<Pixels>,
+    bg: Color,
+    border: Color,
+    fg: Color,
+    font_size: f32,
+    font_family: &str,
+) {
+    if text.is_empty() || !center_x.is_finite() || !top_y.is_finite() || font_size <= 0.0 {
+        return;
+    }
+    let shaped = shape_text(
+        window,
+        text,
+        font_size,
+        color_to_hsla(fg),
+        FontWeight::MEDIUM,
+        font_family,
+    );
+    let pad_x = 6.0_f32;
+    let pad_y = 2.0_f32;
+    let line_h = (font_size * 1.3).ceil();
+    let w = f32::from(shaped.width) + pad_x * 2.0;
+    let h = line_h + pad_y * 2.0;
+    let bx0 = f32::from(clamp_bounds.origin.x);
+    let by0 = f32::from(clamp_bounds.origin.y);
+    let bx1 = bx0 + f32::from(clamp_bounds.size.width);
+    let by1 = by0 + f32::from(clamp_bounds.size.height);
+    let tx = (center_x - w * 0.5).clamp(bx0 + 2.0, (bx1 - w - 2.0).max(bx0 + 2.0));
+    let ty = top_y.clamp(by0 + 2.0, (by1 - h - 2.0).max(by0 + 2.0));
+    let pill = Bounds::new(point(px(tx), px(ty)), size(px(w), px(h)));
+    window.paint_quad(
+        fill(pill, color_to_hsla(bg))
+            .corner_radii(Corners::all(px(4.0)))
+            .border_color(color_to_hsla(border))
+            .border_widths(Edges::all(px(1.0))),
+    );
+    let _ = shaped.paint(
+        point(px(tx + pad_x), px(ty + pad_y)),
+        px(line_h),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
 pub(crate) fn shape_text(
     window: &mut Window,
     text: &str,
@@ -186,6 +357,12 @@ pub(crate) fn shape_text(
         .shape_line(label, px(font_size.max(1.0)), &[run], None)
 }
 
+#[cfg(any(
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_text(
     window: &mut Window,
@@ -213,6 +390,13 @@ pub(crate) fn paint_text(
     );
 }
 
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_tooltip_card(
     window: &mut Window,
@@ -299,6 +483,7 @@ pub(crate) fn paint_tooltip_card(
 }
 
 /// Computes nicely rounded 1/2/5 × 10^k tick positions spanning `[min, max]`.
+#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
 pub(crate) fn nice_axis_ticks(min: f64, max: f64, max_ticks: usize) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || max <= min || max_ticks == 0 {
         return Vec::new();
@@ -350,6 +535,12 @@ pub(crate) fn nice_axis_ticks(min: f64, max: f64, max_ticks: usize) -> Vec<f64> 
     ticks
 }
 
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap"
+))]
 pub(crate) fn format_signed_pct(value: f64, input_is_percent: bool, decimals: usize) -> String {
     if !value.is_finite() {
         return "—".to_owned();
@@ -368,6 +559,7 @@ pub(crate) fn format_signed_pct(value: f64, input_is_percent: bool, decimals: us
     }
 }
 
+#[cfg(any(feature = "treemap", feature = "equity", feature = "depth"))]
 pub(crate) fn format_compact_number(value: f64) -> String {
     if !value.is_finite() {
         return "—".to_owned();
@@ -393,6 +585,7 @@ pub(crate) fn format_compact_number(value: f64) -> String {
     }
 }
 
+#[cfg(any(feature = "sparkline", feature = "equity"))]
 fn emit_run_verbatim(values: &[f64], run: Range<usize>, mut visit: impl FnMut(usize, f64)) {
     for (idx, &value) in values[run.clone()].iter().enumerate() {
         visit(run.start + idx, value);
@@ -401,6 +594,7 @@ fn emit_run_verbatim(values: &[f64], run: Range<usize>, mut visit: impl FnMut(us
 
 /// Zero-allocation overflow-safe Largest-Triangle-Three-Buckets (LTTB)
 /// downsampling over a contiguous finite slice `values[run]`.
+#[cfg(any(feature = "sparkline", feature = "equity"))]
 pub(crate) fn for_each_lttb_point(
     values: &[f64],
     run: Range<usize>,
@@ -485,37 +679,38 @@ pub(crate) fn for_each_lttb_point(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
+    #[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
     #[test]
     fn nice_axis_ticks_generates_clean_bounded_ticks() {
-        let ticks = nice_axis_ticks(-10.0, 24.0, 5);
+        let ticks = super::nice_axis_ticks(-10.0, 24.0, 5);
         assert!(!ticks.is_empty() && ticks.len() <= 9);
         assert!(ticks.windows(2).all(|w| w[0] < w[1]));
-        assert!(nice_axis_ticks(5.0, 5.0, 5).is_empty());
-        assert!(nice_axis_ticks(f64::NAN, 10.0, 5).is_empty());
-        assert_eq!(nice_axis_ticks(0.0, 10.0, 1), vec![5.0]);
+        assert!(super::nice_axis_ticks(5.0, 5.0, 5).is_empty());
+        assert!(super::nice_axis_ticks(f64::NAN, 10.0, 5).is_empty());
+        assert_eq!(super::nice_axis_ticks(0.0, 10.0, 1), vec![5.0]);
     }
 
+    #[cfg(any(feature = "treemap", feature = "equity", feature = "depth"))]
     #[test]
     fn format_helpers_handle_signs_zero_and_magnitudes() {
-        assert_eq!(format_signed_pct(2.345, true, 2), "+2.35%");
-        assert_eq!(format_signed_pct(-0.0001, true, 2), "0.00%");
-        assert_eq!(format_signed_pct(0.185, false, 1), "+18.5%");
-        assert_eq!(format_signed_pct(f64::NAN, false, 2), "—");
+        assert_eq!(super::format_signed_pct(2.345, true, 2), "+2.35%");
+        assert_eq!(super::format_signed_pct(-0.0001, true, 2), "0.00%");
+        assert_eq!(super::format_signed_pct(0.185, false, 1), "+18.5%");
+        assert_eq!(super::format_signed_pct(f64::NAN, false, 2), "—");
 
-        assert_eq!(format_compact_number(3_250_000_000_000.0), "3.25T");
-        assert_eq!(format_compact_number(4_200_000_000.0), "4.20B");
-        assert_eq!(format_compact_number(12_500_000.0), "12.50M");
-        assert_eq!(format_compact_number(8_400.0), "8.40K");
-        assert_eq!(format_compact_number(0.0), "0");
+        assert_eq!(super::format_compact_number(3_250_000_000_000.0), "3.25T");
+        assert_eq!(super::format_compact_number(4_200_000_000.0), "4.20B");
+        assert_eq!(super::format_compact_number(12_500_000.0), "12.50M");
+        assert_eq!(super::format_compact_number(8_400.0), "8.40K");
+        assert_eq!(super::format_compact_number(0.0), "0");
     }
 
+    #[cfg(any(feature = "sparkline", feature = "equity"))]
     #[test]
     fn lttb_handles_huge_spike_when_endpoints_are_zero() {
         let values = [0.0, 0.0, 1e308, 0.0, 0.0];
         let mut picked = Vec::new();
-        for_each_lttb_point(&values, 0..values.len(), 3, |idx, val| {
+        super::for_each_lttb_point(&values, 0..values.len(), 3, |idx, val| {
             picked.push((idx, val));
         });
         assert_eq!(picked, vec![(0, 0.0), (2, 1e308), (4, 0.0)]);

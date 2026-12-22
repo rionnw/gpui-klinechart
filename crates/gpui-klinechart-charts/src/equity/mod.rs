@@ -11,7 +11,6 @@ mod paint;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::{
     App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
@@ -22,10 +21,11 @@ use gpui_klinechart::core::align_timestamps_to_base;
 use gpui_klinechart::{Color, LinePattern, LineStyle, TimeFormatter, TrendPalette, ValueFormatter};
 
 use self::paint::{
-    EquityLayout, LegendChipHit, find_benchmark_index, find_primary_index, nearest_point_index,
-    paint_equity_curve_cached,
+    EquityCacheRef, EquityLayout, EquityRenderCache, LegendChipHit, find_benchmark_index,
+    find_primary_index, find_visible_ref_index, nearest_point_index, paint_equity_curve_cached,
 };
 use crate::ChartsError;
+use crate::render_util::opt_arc_eq;
 
 const DEFAULT_DRAWDOWN_RATIO: f32 = 0.28;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
@@ -259,6 +259,12 @@ impl EquitySelection {
             start_index,
             end_index,
         }
+    }
+
+    /// Returns `true` when the selection spans two distinct indices.
+    #[must_use]
+    pub const fn is_non_empty(&self) -> bool {
+        self.start_index != self.end_index
     }
 }
 
@@ -537,14 +543,6 @@ pub fn compute_period_metrics(
         max_drawdown,
         point_count: slice.len(),
     })
-}
-
-fn opt_arc_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-        (None, None) => true,
-        _ => false,
-    }
 }
 
 /// Visual, layout, and interaction configuration for [`EquityCurveChart`] and
@@ -925,7 +923,19 @@ pub fn paint_equity_curve(
     cx: &mut App,
 ) {
     let _ = paint_equity_curve_cached(
-        series, style, hover, selection, None, None, None, bounds, window, cx,
+        series,
+        style,
+        hover,
+        selection,
+        None,
+        None,
+        None,
+        None,
+        #[cfg(test)]
+        None,
+        bounds,
+        window,
+        cx,
     );
 }
 
@@ -935,12 +945,15 @@ type RangeSelectCallback = Box<dyn Fn(Option<&PeriodMetrics>) + 'static>;
 /// Interactive dual-pane equity curve and underwater drawdown chart entity.
 pub struct EquityCurveChart {
     series: Rc<[EquitySeries]>,
-    style: EquityCurveStyle,
+    visibility_mask: Rc<[bool]>,
+    series_sorted: Vec<bool>,
+    style: Rc<EquityCurveStyle>,
+    data_revision: u64,
+    style_revision: u64,
     primary_idx: Option<usize>,
     benchmark_idx: Option<usize>,
     drawdown_points: Rc<[EquityPoint]>,
     drawdown_summary: Option<DrawdownSummary>,
-    primary_sorted: bool,
     hover: Option<EquityHoverState>,
     selection: Option<EquitySelection>,
     selected_metrics: Option<PeriodMetrics>,
@@ -950,28 +963,34 @@ pub struct EquityCurveChart {
     on_hover: Option<HoverCallback>,
     on_range_select: Option<RangeSelectCallback>,
     last_layout: Rc<Cell<Option<EquityLayout>>>,
+    render_cache: Rc<RefCell<Option<EquityRenderCache>>>,
+    #[cfg(test)]
+    render_rebuild_count: Rc<Cell<usize>>,
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
 }
 
 impl EquityCurveChart {
     /// Creates a new interactive [`EquityCurveChart`] entity.
     ///
-    /// `style` is accepted without calling [`EquityCurveStyle::validate`]; if
-    /// invalid, painting returns early until a valid style is applied via
-    /// [`Self::try_set_style`].
+    /// Accepts any `style` without calling [`EquityCurveStyle::validate`]; if
+    /// invalid, painting is a silent no-op without painting a background until
+    /// a valid style is applied via [`Self::try_set_style`].
     pub fn new(
         series: Vec<EquitySeries>,
         style: EquityCurveStyle,
         _cx: &mut Context<Self>,
     ) -> Self {
         let mut chart = Self {
+            visibility_mask: series.iter().map(|s| s.visible).collect::<Vec<_>>().into(),
+            series_sorted: Vec::new(),
             series: Rc::from(series),
-            style,
+            style: Rc::new(style),
+            data_revision: 1,
+            style_revision: 1,
             primary_idx: None,
             benchmark_idx: None,
             drawdown_points: Rc::from([]),
             drawdown_summary: None,
-            primary_sorted: true,
             hover: None,
             selection: None,
             selected_metrics: None,
@@ -981,23 +1000,47 @@ impl EquityCurveChart {
             on_hover: None,
             on_range_select: None,
             last_layout: Rc::new(Cell::new(None)),
+            render_cache: Rc::new(RefCell::new(None)),
+            #[cfg(test)]
+            render_rebuild_count: Rc::new(Cell::new(0)),
             legend_hits: Rc::new(RefCell::new(Vec::new())),
         };
         chart.rebuild_cache();
         chart
     }
 
+    fn primary_visible(&self) -> bool {
+        self.primary_idx.is_some_and(|i| self.series[i].visible)
+    }
+
+    fn active_ref_series_idx(&self) -> Option<usize> {
+        find_visible_ref_index(&self.series, self.primary_idx)
+    }
+
     fn rebuild_cache(&mut self) {
         self.primary_idx = find_primary_index(&self.series);
         self.benchmark_idx = find_benchmark_index(&self.series);
+        self.visibility_mask = self
+            .series
+            .iter()
+            .map(|s| s.visible)
+            .collect::<Vec<_>>()
+            .into();
+        self.series_sorted = self
+            .series
+            .iter()
+            .map(|s| {
+                s.points
+                    .windows(2)
+                    .all(|w| w[0].timestamp <= w[1].timestamp)
+            })
+            .collect();
         if let Some(p_idx) = self.primary_idx {
             let pts = &self.series[p_idx].points;
-            self.primary_sorted = pts.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
             let (dd, summary) = underwater_drawdown(pts, self.style.input_is_return);
             self.drawdown_points = Rc::from(dd);
             self.drawdown_summary = summary;
         } else {
-            self.primary_sorted = true;
             self.drawdown_points = Rc::from([]);
             self.drawdown_summary = None;
         }
@@ -1005,7 +1048,11 @@ impl EquityCurveChart {
     }
 
     fn recompute_selected_metrics(&mut self) {
-        let Some(sel) = self.selection else {
+        if !self.primary_visible() {
+            self.selected_metrics = None;
+            return;
+        }
+        let Some(sel) = self.selection.filter(EquitySelection::is_non_empty) else {
             self.selected_metrics = None;
             return;
         };
@@ -1027,6 +1074,8 @@ impl EquityCurveChart {
     /// Replaces the displayed series and refreshes cached drawdown/metrics.
     pub fn set_series(&mut self, series: Vec<EquitySeries>, cx: &mut Context<Self>) {
         self.series = Rc::from(series);
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
         let had_sel = self.selection.take().is_some();
         let had_hover = self.hover.take().is_some();
         self.drag_anchor_index = None;
@@ -1054,7 +1103,9 @@ impl EquityCurveChart {
         style.validate()?;
         let mode_changed = style.input_is_return != self.style.input_is_return;
         let prev_metrics = self.selected_metrics;
-        self.style = style;
+        self.style = Rc::new(style);
+        self.style_revision = self.style_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
         if !self.style.show_legend {
             self.legend_hits.borrow_mut().clear();
         }
@@ -1091,9 +1142,59 @@ impl EquityCurveChart {
         let Some(idx) = self.series.iter().position(|s| s.id == id) else {
             return false;
         };
+        let was_primary_visible = self.primary_visible();
+        let prev_ref_idx = self.active_ref_series_idx();
         let mut next = self.series.to_vec();
         next[idx].visible = !next[idx].visible;
         self.series = Rc::from(next);
+        self.visibility_mask = self
+            .series
+            .iter()
+            .map(|s| s.visible)
+            .collect::<Vec<_>>()
+            .into();
+
+        let is_primary_visible = self.primary_visible();
+        if was_primary_visible && !is_primary_visible {
+            self.drag_anchor_index = None;
+            self.drag_moved = false;
+            let had_sel = self.selection.take().is_some() | self.selected_metrics.take().is_some();
+            if had_sel && let Some(cb) = &self.on_range_select {
+                cb(None);
+            }
+        }
+
+        let next_ref_idx = self.active_ref_series_idx();
+        if let Some(prev_hover) = self.hover {
+            match next_ref_idx {
+                None => {
+                    self.hover = None;
+                    if let Some(cb) = &self.on_hover {
+                        cb(None);
+                    }
+                }
+                Some(ref_idx) if Some(ref_idx) != prev_ref_idx => {
+                    let pts = &self.series[ref_idx].points;
+                    let sorted = self.series_sorted.get(ref_idx).copied().unwrap_or(false);
+                    let next_hover =
+                        nearest_point_index(pts, prev_hover.timestamp, sorted).map(|new_idx| {
+                            EquityHoverState::new(
+                                pts[new_idx].timestamp,
+                                new_idx,
+                                prev_hover.cursor_local,
+                            )
+                        });
+                    if self.hover != next_hover {
+                        self.hover = next_hover;
+                        if let Some(cb) = &self.on_hover {
+                            cb(self.hover.as_ref());
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
         cx.notify();
         true
     }
@@ -1125,10 +1226,19 @@ impl EquityCurveChart {
         }
     }
 
-    /// Returns the precomputed worst drawdown summary for the primary series.
+    /// Returns the precomputed worst drawdown summary for the primary series,
+    /// or `None` when no primary series exists or it is hidden.
     #[must_use]
     pub fn drawdown_summary(&self) -> Option<&DrawdownSummary> {
-        self.drawdown_summary.as_ref()
+        let primary_visible = self
+            .primary_idx
+            .and_then(|i| self.series.get(i))
+            .is_some_and(|s| s.visible);
+        if primary_visible {
+            self.drawdown_summary.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Returns performance metrics for the active selected range, if any.
@@ -1161,13 +1271,14 @@ impl EquityCurveChart {
         abs_x: f32,
         abs_y: f32,
     ) -> Option<EquityHoverState> {
-        let p_idx = self.primary_idx?;
-        let pts = &self.series[p_idx].points;
+        let ref_idx = self.active_ref_series_idx()?;
+        let pts = &self.series[ref_idx].points;
         if pts.is_empty() {
             return None;
         }
+        let sorted = self.series_sorted.get(ref_idx).copied().unwrap_or(false);
         let target_ts = layout.unmap_x_timestamp(f64::from(abs_x));
-        let index = nearest_point_index(pts, target_ts, self.primary_sorted)?;
+        let index = nearest_point_index(pts, target_ts, sorted)?;
         let ts = pts[index].timestamp;
         let cx_local = abs_x - f32::from(layout.container.origin.x);
         let cy_local = abs_y - f32::from(layout.container.origin.y);
@@ -1203,7 +1314,7 @@ impl EquityCurveChart {
             self.toggle_series_visible(&series_id, cx);
             return;
         }
-        if !self.style.enable_range_measure {
+        if !self.style.enable_range_measure || !self.primary_visible() {
             return;
         }
         let Some(layout) = self.last_layout.get() else {
@@ -1254,16 +1365,25 @@ impl EquityCurveChart {
         }
 
         if self.style.enable_range_measure
+            && self.primary_visible()
             && let (Some(anchor), Some(cur)) = (self.drag_anchor_index, next_hover)
             && (self.drag_moved || (abs_x - self.drag_anchor_x).abs() >= DRAG_THRESHOLD_PX)
         {
             self.drag_moved = true;
             let next_sel = EquitySelection::new(anchor, cur.index);
-            if self.selection != Some(next_sel) {
-                self.selection = Some(next_sel);
-                self.recompute_selected_metrics();
+            if next_sel.is_non_empty() {
+                if self.selection != Some(next_sel) {
+                    self.selection = Some(next_sel);
+                    self.recompute_selected_metrics();
+                    if let Some(cb) = &self.on_range_select {
+                        cb(self.selected_metrics.as_ref());
+                    }
+                    changed = true;
+                }
+            } else if self.selection.take().is_some() {
+                self.selected_metrics = None;
                 if let Some(cb) = &self.on_range_select {
-                    cb(self.selected_metrics.as_ref());
+                    cb(None);
                 }
                 changed = true;
             }
@@ -1304,13 +1424,19 @@ impl EquityCurveChart {
 impl Render for EquityCurveChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let series = Rc::clone(&self.series);
-        let style = self.style.clone();
+        let visibility_mask = Rc::clone(&self.visibility_mask);
+        let style = Rc::clone(&self.style);
+        let data_revision = self.data_revision;
+        let style_revision = self.style_revision;
         let hover = self.hover;
         let selection = self.selection;
         let dd_points = Rc::clone(&self.drawdown_points);
         let dd_summary = self.drawdown_summary;
         let sel_metrics = self.selected_metrics;
         let last_layout = Rc::clone(&self.last_layout);
+        let render_cache = Rc::clone(&self.render_cache);
+        #[cfg(test)]
+        let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
         let weak_self = cx.entity().downgrade();
         let id = format!("equity-curve-chart-{}", cx.entity_id());
@@ -1349,6 +1475,14 @@ impl Render for EquityCurveChart {
                             Some(&dd_points),
                             dd_summary.as_ref(),
                             sel_metrics.as_ref(),
+                            Some(EquityCacheRef {
+                                cache: &render_cache,
+                                data_revision,
+                                style_revision,
+                                visibility_mask: &visibility_mask,
+                            }),
+                            #[cfg(test)]
+                            Some(&rebuild_counter),
                             bounds,
                             window,
                             cx,
@@ -1505,8 +1639,8 @@ mod tests {
         bad_font.label_font_size = 0.0;
         assert!(bad_font.validate().is_err());
 
-        let fmt: ValueFormatter = Arc::new(|v| format!("{v:.2}"));
-        let s1 = EquityCurveStyle::dark().with_value_formatter(Some(Arc::clone(&fmt)));
+        let fmt: ValueFormatter = std::sync::Arc::new(|v| format!("{v:.2}"));
+        let s1 = EquityCurveStyle::dark().with_value_formatter(Some(std::sync::Arc::clone(&fmt)));
         let s2 = EquityCurveStyle::dark().with_value_formatter(Some(fmt));
         let s3 = EquityCurveStyle::dark();
         assert_eq!(s1, s2);
@@ -1520,7 +1654,7 @@ mod tests {
             .with_fill_mode(EquityFillMode::Area)
             .with_drawdown_height_ratio(0.32)
             .with_show_tooltip(false)
-            .with_value_formatter(Some(Arc::new(|v| format!("{v:.1}"))));
+            .with_value_formatter(Some(std::sync::Arc::new(|v| format!("{v:.1}"))));
         let json = serde_json::to_string(&style).expect("serialize style");
         let decoded: EquityCurveStyle = serde_json::from_str(&json).expect("deserialize style");
         let mut expected = style.clone();
@@ -1894,5 +2028,178 @@ mod tests {
         });
         assert_eq!(*hover_calls.borrow(), vec![false]);
         assert_eq!(*sel_calls.borrow(), vec![None]);
+    }
+
+    #[gpui_kit::test]
+    fn hidden_primary_hides_drawdown_clears_selection_and_switches_ref_series(
+        cx: &mut TestAppContext,
+    ) {
+        let strat_pts = pts(&[(0, 0.0), (1, 0.12), (2, -0.05), (3, 0.08), (4, 0.15)]);
+        let bench_pts = pts(&[(0, 0.0), (2, 0.04), (4, 0.09)]);
+        let hover_log = Rc::new(RefCell::new(Vec::<Option<i64>>::new()));
+        let sel_log = Rc::new(RefCell::new(Vec::<Option<usize>>::new()));
+        let hover_cb = Rc::clone(&hover_log);
+        let sel_cb = Rc::clone(&sel_log);
+        let slot: Rc<RefCell<Option<Entity<EquityCurveChart>>>> = Rc::new(RefCell::new(None));
+        let slot_init = Rc::clone(&slot);
+
+        let window = cx.open_window(size(px(800.0), px(420.0)), |_w, cx| {
+            let chart = cx.new(|cx| {
+                let mut c = EquityCurveChart::new(
+                    vec![
+                        EquitySeries::primary("strat", "Strategy", strat_pts),
+                        EquitySeries::benchmark("bench", "Benchmark", bench_pts),
+                    ],
+                    EquityCurveStyle::dark(),
+                    cx,
+                );
+                c.on_hover(move |h| hover_cb.borrow_mut().push(h.map(|v| v.timestamp)))
+                    .on_range_select(move |m| sel_cb.borrow_mut().push(m.map(|v| v.point_count)));
+                c
+            });
+            *slot_init.borrow_mut() = Some(chart.clone());
+            HostView { chart }
+        });
+
+        let chart = slot.borrow().clone().expect("chart");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("initial draw");
+        assert!(
+            chart.read_with(cx, |c, _| c.last_layout.get().unwrap().lower_plot.is_some()),
+            "drawdown pane must show when primary is visible"
+        );
+        let builds_after_init = chart.read_with(cx, |c, _| c.render_rebuild_count.get());
+
+        // Hover across points and verify repeated hover moves hit the LTTB/layout cache.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.pointer_move(point(px(220.0), px(150.0)), None, cx);
+            window.render_frame(cx);
+            window.pointer_move(point(px(360.0), px(150.0)), None, cx);
+            window.render_frame(cx);
+            window.pointer_move(point(px(500.0), px(150.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .expect("hover sweeps");
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.render_rebuild_count.get()),
+            builds_after_init,
+            "hover sweeps must not rebuild EquityRenderCache"
+        );
+
+        // Select a range on primary.
+        cx.update_window(window.into(), |_, window, cx| {
+            let p1 = point(px(120.0), px(150.0));
+            let p2 = point(px(520.0), px(150.0));
+            window.pointer_down(p1, MouseButton::Left, cx);
+            window.pointer_move(p2, Some(MouseButton::Left), cx);
+            window.pointer_up(p2, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .expect("drag range");
+        assert!(chart.read_with(cx, |c, _| c.selected_metrics().is_some()));
+
+        // Hiding primary clears selection (emitting None), drops drawdown pane, and switches ref to benchmark.
+        hover_log.borrow_mut().clear();
+        sel_log.borrow_mut().clear();
+        chart.update(cx, |c, cx| {
+            assert!(c.toggle_series_visible("strat", cx));
+        });
+        assert_eq!(*sel_log.borrow(), vec![None]);
+        assert!(chart.read_with(cx, |c, _| c.selected_metrics().is_none()));
+        assert!(chart.read_with(cx, |c, _| c.selection.is_none()));
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("draw without primary");
+        assert!(
+            chart.read_with(cx, |c, _| c.last_layout.get().unwrap().lower_plot.is_none()),
+            "drawdown pane must hide when primary is hidden"
+        );
+
+        // Hovering now snaps to visible benchmark timestamps (days 0, 2, 4).
+        let bench_ts = [
+            1_704_067_200_000_i64,
+            1_704_067_200_000 + 2 * DAY_MS,
+            1_704_067_200_000 + 4 * DAY_MS,
+        ];
+        cx.update_window(window.into(), |_, window, cx| {
+            window.pointer_move(point(px(220.0), px(150.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .expect("hover benchmark");
+        let snapped = chart.read_with(cx, |c, _| c.hover.map(|h| h.timestamp));
+        assert!(
+            snapped.is_some_and(|ts| bench_ts.contains(&ts)),
+            "expected benchmark timestamp, got {snapped:?}"
+        );
+
+        // Hiding the remaining benchmark series clears hover cleanly and emits None.
+        hover_log.borrow_mut().clear();
+        chart.update(cx, |c, cx| {
+            assert!(c.toggle_series_visible("bench", cx));
+        });
+        assert!(chart.read_with(cx, |c, _| c.hover.is_none()));
+        assert_eq!(*hover_log.borrow(), vec![None]);
+    }
+
+    #[gpui_kit::test]
+    fn single_point_drag_does_not_create_or_keep_selection(cx: &mut TestAppContext) {
+        assert!(!EquitySelection::new(2, 2).is_non_empty());
+        assert!(EquitySelection::new(2, 3).is_non_empty());
+
+        // Only 2 points far apart horizontally so moving >= DRAG_THRESHOLD_PX stays on index 0.
+        let strat_pts = pts(&[(0, 0.0), (1, 0.10)]);
+        let sel_log = Rc::new(RefCell::new(Vec::<Option<usize>>::new()));
+        let sel_cb = Rc::clone(&sel_log);
+        let slot: Rc<RefCell<Option<Entity<EquityCurveChart>>>> = Rc::new(RefCell::new(None));
+        let slot_init = Rc::clone(&slot);
+
+        let window = cx.open_window(size(px(800.0), px(360.0)), |_w, cx| {
+            let chart = cx.new(|cx| {
+                let mut c = EquityCurveChart::new(
+                    vec![EquitySeries::primary("strat", "Strategy", strat_pts)],
+                    EquityCurveStyle::dark(),
+                    cx,
+                );
+                c.on_range_select(move |m| sel_cb.borrow_mut().push(m.map(|v| v.point_count)));
+                c
+            });
+            *slot_init.borrow_mut() = Some(chart.clone());
+            HostView { chart }
+        });
+
+        let chart = slot.borrow().clone().expect("chart");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let p_start = point(px(60.0), px(140.0));
+            let p_same_idx = point(px(80.0), px(140.0)); // 20px > DRAG_THRESHOLD_PX, still snaps to index 0
+            window.pointer_down(p_start, MouseButton::Left, cx);
+            window.pointer_move(p_same_idx, Some(MouseButton::Left), cx);
+            window.pointer_up(p_same_idx, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .expect("single-point drag");
+        assert!(chart.read_with(cx, |c, _| c.selection.is_none()));
+        assert!(chart.read_with(cx, |c, _| c.selected_metrics().is_none()));
+        assert!(sel_log.borrow().is_empty());
+
+        // Drag to index 1, then collapse back to anchor index 0 -> clears selection and emits None.
+        cx.update_window(window.into(), |_, window, cx| {
+            let p_start = point(px(60.0), px(140.0));
+            let p_end = point(px(650.0), px(140.0));
+            window.pointer_down(p_start, MouseButton::Left, cx);
+            window.pointer_move(p_end, Some(MouseButton::Left), cx);
+            assert!(chart.read(cx).selected_metrics().is_some());
+            window.pointer_move(p_start, Some(MouseButton::Left), cx);
+            window.pointer_up(p_start, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .expect("collapse drag back to anchor");
+        assert!(chart.read_with(cx, |c, _| c.selection.is_none()));
+        assert!(chart.read_with(cx, |c, _| c.selected_metrics().is_none()));
+        assert_eq!(sel_log.borrow().as_slice(), &[Some(2), None]);
     }
 }
