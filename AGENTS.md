@@ -56,7 +56,7 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   overlays dep) toggling all 14 built-in indicators with live ticks and theme
   switching.
 - `crates/gpui-klinechart-overlays/examples/full_kline.rs`: full 4-crate
-  showcase combining indicators, 7 of the 10 overlay primitives, interactive
+  showcase combining indicators, 7 of the 11 overlay primitives, interactive
   shapes, trading lines, and dark/light theme switching.
 - `crates/gpui-klinechart-overlays/examples/pane_legend.rs`: interactive
   multi-pane legend demo (`LegendPrimitive` / `LegendLayout`, live updates,

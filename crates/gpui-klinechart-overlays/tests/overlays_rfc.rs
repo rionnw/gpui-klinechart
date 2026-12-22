@@ -2388,6 +2388,141 @@ mod shapes_rfc_tests {
         .unwrap();
     }
 
+    #[gpui_kit::test]
+    fn weak_magnet_skips_snapping_on_left_axis_and_without_projection(cx: &mut TestAppContext) {
+        use gpui_klinechart::core::ValueSeries;
+        use gpui_klinechart::{ChartHitRegion, SeriesAppearance, ValueScaleId};
+
+        let bars = sample_bars();
+        let mut store = BarStore::new();
+        store.try_replace_all(&bars).unwrap();
+        let mut left_series = ValueSeries::new();
+        let left_pts: Vec<(i64, Option<f64>)> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.timestamp, Some(50.0 + i as f64)))
+            .collect();
+        left_series.try_replace_all(&left_pts).unwrap();
+
+        let captured_left = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let captured_time_axis = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let left_cb = captured_left.clone();
+        let time_cb = captured_time_axis.clone();
+
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_series_on_scale(
+                        PaneId::Main,
+                        ValueScaleId::Left,
+                        left_series,
+                        SeriesAppearance::ThemeLine {
+                            palette_slot: 0,
+                            overrides: Default::default(),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if ev.region == ChartHitRegion::LeftValueAxis {
+                        *left_cb.borrow_mut() = Some(ev.clone());
+                    } else if ev.region == ChartHitRegion::TimeAxis {
+                        *time_cb.borrow_mut() = Some(ev.clone());
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            chart
+        });
+
+        let w_chart = chart.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(900.0), px(540.0)), move |_, _| Host {
+                chart: w_chart,
+            })
+            .into();
+
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let metrics = chart.read(cx).layout_metrics().unwrap();
+            let ox = f32::from(metrics.container_bounds.origin.x);
+            let oy = f32::from(metrics.container_bounds.origin.y);
+            let left_axis = metrics
+                .left_value_axis_bounds
+                .expect("left value axis must be visible");
+            let time_axis = metrics.time_axis_bounds.expect("time axis must be visible");
+            window.pointer_move(
+                point(
+                    px(ox + f32::from(left_axis.origin.x) + f32::from(left_axis.size.width) * 0.5),
+                    px(oy + f32::from(left_axis.origin.y) + f32::from(left_axis.size.height) * 0.5),
+                ),
+                None,
+                cx,
+            );
+            window.pointer_move(
+                point(
+                    px(ox + f32::from(time_axis.origin.x) + f32::from(time_axis.size.width) * 0.5),
+                    px(oy + f32::from(time_axis.origin.y) + f32::from(time_axis.size.height) * 0.5),
+                ),
+                None,
+                cx,
+            );
+        })
+        .unwrap();
+
+        let target_bar = &bars[30];
+        let raw_price = target_bar.high + 1.25;
+        let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+        let mut helper = ShapesInteractionHelper::new();
+        helper
+            .try_set_magnet_mode(MagnetMode::Weak {
+                max_distance_px: 500.0,
+            })
+            .unwrap();
+
+        // LeftValueAxis carries a Left-scale projection: fallback must NOT use it.
+        let mut left_ev = captured_left
+            .borrow()
+            .clone()
+            .expect("captured LeftValueAxis event");
+        assert!(left_ev.value_to_y(raw_price).is_some());
+        left_ev.kind = PointerEventKind::Down;
+        left_ev.button = Some(MouseButton::Left);
+        left_ev.pane = Some(PaneId::Main);
+        left_ev.timestamp = Some(target_bar.timestamp);
+        left_ev.value = Some(raw_price);
+        helper.set_tool(DrawingTool::HorizontalLine, &mut shapes);
+        let _ = helper.handle_pointer_event_with_store(&left_ev, &mut shapes, &store);
+        let left_id = shapes.selected().unwrap();
+        let left_price = shapes.get(left_id).unwrap().horizontal_price().unwrap();
+        assert!(
+            (left_price - raw_price).abs() < 1e-12,
+            "LeftValueAxis must skip weak-magnet fallback: placed={left_price}, raw={raw_price}"
+        );
+
+        // Event with value_to_y == None must skip snapping (never strong-snap).
+        let mut no_proj_ev = captured_time_axis
+            .borrow()
+            .clone()
+            .expect("captured TimeAxis event");
+        assert_eq!(no_proj_ev.value_to_y(raw_price), None);
+        no_proj_ev.kind = PointerEventKind::Down;
+        no_proj_ev.button = Some(MouseButton::Left);
+        no_proj_ev.pane = Some(PaneId::Main);
+        no_proj_ev.timestamp = Some(target_bar.timestamp);
+        no_proj_ev.value = Some(raw_price);
+        helper.set_tool(DrawingTool::HorizontalLine, &mut shapes);
+        let _ = helper.handle_pointer_event_with_store(&no_proj_ev, &mut shapes, &store);
+        let no_proj_id = shapes.selected().unwrap();
+        let no_proj_price = shapes.get(no_proj_id).unwrap().horizontal_price().unwrap();
+        assert!(
+            (no_proj_price - raw_price).abs() < 1e-12,
+            "missing projection must skip weak-magnet snapping: placed={no_proj_price}, raw={raw_price}"
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn new_drawing_tools_and_magnet_mode_serde_roundtrip() {
@@ -2684,6 +2819,8 @@ mod crosshair_action_tests {
         let json = serde_json::to_string(&style).unwrap();
         let back: CrosshairActionStyle = serde_json::from_str(&json).unwrap();
         assert_eq!(back, style);
+        let defaulted: CrosshairActionStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaulted, CrosshairActionStyle::default());
     }
 }
 

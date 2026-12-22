@@ -306,6 +306,7 @@ impl CrosshairActionPrimitive {
             || !sz.is_finite()
             || !margin.is_finite()
             || sz <= 0.0
+            || margin < 0.0
             || height < sz
             || width < sz + margin
         {
@@ -375,8 +376,18 @@ impl Primitive for CrosshairActionPrimitive {
         } else {
             self.style
                 .text_color
-                .or(chart_style.crosshair_label_text)
                 .map(|c| ctx.resolve_color(c))
+                .or_else(|| {
+                    self.style
+                        .background
+                        .is_some()
+                        .then(|| contrasting_text_color_over(bg, palette.panel_background))
+                })
+                .or_else(|| {
+                    chart_style
+                        .crosshair_label_text
+                        .map(|c| ctx.resolve_color(c))
+                })
                 .unwrap_or(palette.text)
         };
         let border = self
