@@ -6103,6 +6103,328 @@ fn entity_pinned_crosshair_validation_precedence_and_clear(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn entity_pointer_leave_consume_external_double_click_and_subpane_pin(cx: &mut TestAppContext) {
+    use crate::runtime::crosshair::resolve_pinned_crosshair;
+    use crate::{ChartEvent, CrosshairMode, PinnedCrosshair, PointerAction, PointerEventKind};
+
+    let harness = open_chart(cx);
+    let bars = demo_bars();
+    let emitted = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let emitted_cb = emitted.clone();
+    let intercepted = Rc::new(RefCell::new(Vec::<PointerEventKind>::new()));
+    let intercepted_cb = intercepted.clone();
+    let intercept_mode = Rc::new(RefCell::new("none"));
+    let im_cb = intercept_mode.clone();
+
+    cx.update(|cx| {
+        cx.subscribe(&harness.chart, move |_, ev: &ChartEvent, _| {
+            let tag = match ev {
+                ChartEvent::ViewportChanged { .. } => "viewport",
+                ChartEvent::CrosshairChanged(_) => "crosshair",
+                ChartEvent::Clicked(_) => "clicked",
+                ChartEvent::DoubleClicked(_) => "double_clicked",
+                ChartEvent::ContextMenu(_) => "context_menu",
+                ChartEvent::PointerLeft => "pointer_left",
+            };
+            emitted_cb.borrow_mut().push(tag);
+        })
+        .detach();
+        harness.chart.update(cx, |c, _| {
+            c.set_on_pointer_event(Some(Rc::new(move |ev| {
+                intercepted_cb.borrow_mut().push(ev.kind);
+                let mode = *im_cb.borrow();
+                match mode {
+                    "consume_up" if ev.kind == PointerEventKind::Up => PointerAction::Consume,
+                    "consume_right"
+                        if ev.kind == PointerEventKind::ContextMenu
+                            && ev.button == Some(MouseButton::Right) =>
+                    {
+                        PointerAction::Consume
+                    }
+                    "external_capture" if ev.kind == PointerEventKind::Down => {
+                        PointerAction::Consume
+                    }
+                    _ => PointerAction::Propagate,
+                }
+            })));
+        });
+    });
+
+    let (inside, outside, outside2) = with_window(cx, &harness, |_window, cx, chart| {
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let inside = point(
+            rects[0].1.origin.x + px(f32::from(rects[0].1.size.width) * 0.5),
+            rects[0].1.origin.y + px(f32::from(rects[0].1.size.height) * 0.5),
+        );
+        (
+            inside,
+            point(px(1400.0), px(1400.0)),
+            point(px(1500.0), px(1500.0)),
+        )
+    });
+
+    // (a) Normal drag exiting bounds + mouse_up_out emits PointerLeft/Leave exactly once.
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_up(outside, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (b) Implicit release outside during on_mouse_move emits PointerLeft/Leave exactly once.
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_move(outside2, None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (c) ExternalCapture release-out + subsequent hover-leave emits PointerLeft exactly once.
+    *intercept_mode.borrow_mut() = "external_capture";
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, chart| {
+        window.pointer_down(inside, MouseButton::Left, cx);
+        window.pointer_move(outside, Some(MouseButton::Left), cx);
+        window.pointer_up(outside, MouseButton::Left, cx);
+        chart.update(cx, |c, cx| {
+            c.on_hover(&false, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "pointer_left")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intercepted
+            .borrow()
+            .iter()
+            .filter(|&&k| k == PointerEventKind::Leave)
+            .count(),
+        1
+    );
+
+    // (d) Clicked / DoubleClicked suppressed when on_pointer_event consumes Up.
+    *intercept_mode.borrow_mut() = "consume_up";
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(1),
+            cx,
+        );
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!emitted.borrow().contains(&"clicked"));
+    assert!(!emitted.borrow().contains(&"double_clicked"));
+
+    // (e) ContextMenu suppressed when on_pointer_event consumes right-button Down.
+    *intercept_mode.borrow_mut() = "consume_right";
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.pointer_down(inside, MouseButton::Right, cx);
+        window.pointer_up(inside, MouseButton::Right, cx);
+    });
+    cx.run_until_parked();
+    assert!(!emitted.borrow().contains(&"context_menu"));
+
+    // (f) ExternalCapture delivers DoubleClick to on_pointer_event on count >= 2 within 3px,
+    //     and NOT when dragged > 3px (and never emits observer DoubleClicked).
+    *intercept_mode.borrow_mut() = "external_capture";
+    emitted.borrow_mut().clear();
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(point(px(300.0), px(240.0)))
+                .with_count(2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        intercepted
+            .borrow()
+            .contains(&PointerEventKind::DoubleClick)
+    );
+    assert!(!emitted.borrow().contains(&"double_clicked"));
+
+    intercepted.borrow_mut().clear();
+    with_window(cx, &harness, |window, cx, _chart| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position: inside,
+                click_count: 2,
+                ..Default::default()
+            }),
+            cx,
+        );
+        let dragged = point(inside.x + px(12.0), inside.y);
+        window.pointer_move(dragged, Some(MouseButton::Left), cx);
+        window.pointer_up(dragged, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !intercepted
+            .borrow()
+            .contains(&PointerEventKind::DoubleClick)
+    );
+
+    // Re-installing legacy viewport callback inside batch() must not suppress ViewportChanged.
+    emitted.borrow_mut().clear();
+    with_window(cx, &harness, |_window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.batch(cx, |c, cx| {
+                c.try_set_bar_spacing(11.0, cx).unwrap();
+                c.set_on_viewport_change(Some(Rc::new(|_, _| {})));
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        emitted
+            .borrow()
+            .iter()
+            .filter(|&&t| t == "viewport")
+            .count(),
+        1
+    );
+
+    // (g) resolve_pinned_crosshair on subpane, horizontal-only (ts out of range),
+    //     and vertical-only (value out of pane range).
+    let sub_id = PaneId::named("vol");
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_add_series(volume_series(&bars), sub_id.clone(), theme_hist(), cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        let state = chart.read(cx).state.borrow();
+        let (local_px, local_py, plot_w, plot_h) = state.plot_area().unwrap();
+        let rects = crate::layout::pane_rects(local_py, plot_h, &state.panes);
+        let tproj = state.model.time_projection(local_px, plot_w);
+        let sub_slot = state.pane_slot(&sub_id).unwrap();
+        let mid_vol = (state.panes[sub_slot].scale.min() + state.panes[sub_slot].scale.max()) * 0.5;
+
+        let sub_pin = PinnedCrosshair::new(sub_id.clone(), Some(bars[40].timestamp), mid_vol);
+        let sub_res = resolve_pinned_crosshair(
+            &sub_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(sub_res.pane_index, sub_slot);
+        assert!(sub_res.in_plot_x);
+        assert!(sub_res.show_horizontal);
+        assert_eq!(sub_res.value, Some(mid_vol));
+
+        // Out-of-range timestamp -> horizontal-only.
+        let horiz_pin =
+            PinnedCrosshair::new(sub_id.clone(), Some(bars[0].timestamp - 99_999), mid_vol);
+        let horiz_res = resolve_pinned_crosshair(
+            &horiz_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert!(!horiz_res.in_plot_x);
+        assert!(horiz_res.show_horizontal);
+
+        // Out-of-range value -> vertical-only.
+        let vert_pin = PinnedCrosshair::new(sub_id, Some(bars[40].timestamp), 1_000_000_000.0);
+        let vert_res = resolve_pinned_crosshair(
+            &vert_pin,
+            CrosshairMode::Normal,
+            local_px,
+            plot_w,
+            &state.model,
+            tproj.as_ref(),
+            &state.panes,
+            &rects,
+            state.main_series_style,
+            state.main_series_visible,
+            state.style.label_font_size,
+            |_| None,
+        )
+        .unwrap();
+        assert!(vert_res.in_plot_x);
+        assert!(!vert_res.show_horizontal);
+        assert_eq!(vert_res.value, None);
+        assert_eq!(vert_res.timestamp, Some(bars[40].timestamp));
+    });
+}
+
+#[gpui_kit::test]
 fn entity_hollow_candlestick_mode_leaves_chart_style_unchanged(cx: &mut TestAppContext) {
     use crate::{LineStyle, MainSeriesAppearance, MainSeriesStyle, SeriesStyle};
 

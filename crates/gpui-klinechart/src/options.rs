@@ -24,6 +24,9 @@ pub(crate) fn validate_padding(padding_fraction: f64) -> Result<(), ChartModelEr
 /// When set on [`crate::KLineChart`] or [`crate::ChartFrame`], the pinned
 /// crosshair takes precedence over both live cursor hover and synchronized
 /// external crosshairs without firing crosshair-change callbacks or events.
+/// If its target pane is removed or both `value` and `timestamp` fall outside
+/// the visible plot range, rendering falls back to the live cursor or external
+/// crosshair.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]

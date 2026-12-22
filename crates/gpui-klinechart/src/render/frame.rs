@@ -147,7 +147,9 @@ impl<'a> ChartFrame<'a> {
     }
 
     /// Sets an optional programmatically pinned crosshair (takes precedence
-    /// over both live cursor hover and synchronized external crosshairs).
+    /// over both live cursor hover and synchronized external crosshairs; falls
+    /// back to live cursor or external crosshair if the target pane is removed
+    /// or both `value` and `timestamp` fall outside the visible plot range).
     #[must_use]
     pub fn with_pinned_crosshair(mut self, pinned: Option<&'a PinnedCrosshair>) -> Self {
         self.pinned_crosshair = pinned;

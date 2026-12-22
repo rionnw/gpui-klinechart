@@ -325,7 +325,6 @@ fn paint_core(
             time_projection.as_ref(),
             plot_x,
             frame.style,
-            frame.style_revision,
             &mut cache.time_ticks_scratch,
         )
     } else {

@@ -1851,7 +1851,9 @@ impl KLineChart {
     /// Sets or clears a programmatically pinned crosshair that takes precedence
     /// over both live cursor hover and synchronized external crosshairs.
     ///
-    /// Never invokes `on_crosshair_change` or emits
+    /// If the target pane is removed or both `value` and `timestamp` fall
+    /// outside the visible plot range, rendering falls back to the live cursor
+    /// or external crosshair. Never invokes `on_crosshair_change` or emits
     /// [`ChartEvent::CrosshairChanged`].
     ///
     /// # Errors
@@ -1892,7 +1894,7 @@ impl KLineChart {
     /// panning, zooming, layout fits, and programmatic view mutations that
     /// change `(bar_spacing, right_offset)`.
     pub fn set_on_viewport_change(&mut self, callback: Option<ViewportCallback>) {
-        if callback.is_some() {
+        if callback.is_some() && self.batch_depth == 0 {
             self.last_viewport = Some(self.state.borrow().viewport_snapshot());
         }
         self.on_viewport_change = callback;
@@ -1904,7 +1906,7 @@ impl KLineChart {
     /// previously registered listener. The callback receives `None` when the
     /// cursor leaves the plot area.
     pub fn set_on_crosshair_change(&mut self, callback: Option<CrosshairCallback>) {
-        if callback.is_some() {
+        if callback.is_some() && self.batch_depth == 0 {
             self.last_crosshair = Some(self.state.borrow().crosshair_snapshot());
         }
         self.on_crosshair_change = callback;
@@ -2055,7 +2057,11 @@ impl KLineChart {
                 state.pointer.drag = ActiveDrag::ExternalCapture {
                     button: event.button,
                 };
-                state.pointer.press_origin = None;
+                state.pointer.press_origin = (event.button == MouseButton::Left).then_some((
+                    local.0,
+                    local.1,
+                    event.click_count,
+                ));
                 state.pointer.was_inside_bounds = true;
             }
             state.pointer.cursor_local = Some(local);
@@ -2188,6 +2194,7 @@ impl KLineChart {
                 let shift_changed = state.set_temporary_magnet(next_magnet);
                 if released {
                     state.pointer.drag = ActiveDrag::None;
+                    state.pointer.press_origin = None;
                 }
                 let pe = state.build_pointer_event(
                     if released {
@@ -2273,7 +2280,9 @@ impl KLineChart {
         let new_hover = hit.as_ref().and_then(|(_, h)| h.cursor);
         let (hover_changed, shift_changed, move_event) = {
             let mut state = self.state.borrow_mut();
-            state.pointer.was_inside_bounds = is_inside;
+            if drag_snapshot.is_none() || is_inside {
+                state.pointer.was_inside_bounds = is_inside;
+            }
             let hover_changed = state.pointer.hover_cursor != new_hover;
             state.pointer.hover_cursor = new_hover;
             let shift_changed = if is_inside || !drag_snapshot.is_none() {
@@ -2311,17 +2320,43 @@ impl KLineChart {
             }
         }
 
-        let changed = {
+        let (changed, implicit_leave) = {
             let mut state = self.state.borrow_mut();
             let now = state.elapsed_ms();
             let mut changed = false;
+            let mut implicit_leave = false;
             if !state.pointer.drag.is_none() && event.pressed_button != Some(MouseButton::Left) {
                 let _ = state.pointer_release(Some(local.0), now, cx.reduce_motion());
                 changed = true;
+                if !is_inside && state.pointer.was_inside_bounds {
+                    state.pointer.was_inside_bounds = false;
+                    state.pointer.cursor_local = None;
+                    state.pointer.hover_cursor = None;
+                    state.set_temporary_magnet(false);
+                    implicit_leave = true;
+                }
             }
-            changed |= state.pointer_move(local, now);
-            changed
+            if !implicit_leave {
+                changed |= state.pointer_move(local, now);
+            }
+            (changed, implicit_leave)
         };
+        if implicit_leave {
+            if self.on_pointer_event.is_some() {
+                let leave_event = self.state.borrow().build_pointer_event(
+                    PointerEventKind::Leave,
+                    None,
+                    event.modifiers,
+                    event.position,
+                    None,
+                );
+                let action = self.dispatch_pointer_intercept(&leave_event);
+                if action != PointerAction::Propagate {
+                    let _ = self.state.borrow_mut().refit_auto_panes();
+                }
+            }
+            cx.emit(ChartEvent::PointerLeft);
+        }
         if changed || force_notify {
             self.notify_after_change(cx);
         }
@@ -2338,6 +2373,18 @@ impl KLineChart {
                 ActiveDrag::ExternalCapture { button } if button == event.button
             ) {
                 state.pointer.drag = ActiveDrag::None;
+                let press_origin = if event.button == MouseButton::Left {
+                    state.pointer.press_origin.take()
+                } else {
+                    None
+                };
+                let double_click = !out
+                    && event.button == MouseButton::Left
+                    && matches!(
+                        (press_origin, local),
+                        (Some((ox, oy, count)), Some((lx, ly)))
+                            if count >= 2 && (lx - ox).hypot(ly - oy) <= 3.0
+                    );
                 let shift_changed = if out {
                     state.pointer.cursor_local = None;
                     state.pointer.hover_cursor = None;
@@ -2352,7 +2399,14 @@ impl KLineChart {
                 } else {
                     state.hit_test_primitives(event.position)
                 };
-                (true, false, shift_changed, None, hit, was_inside)
+                (
+                    true,
+                    false,
+                    shift_changed,
+                    double_click.then_some(PointerEventKind::DoubleClick),
+                    hit,
+                    was_inside,
+                )
             } else {
                 let was_dragging = !state.pointer.drag.is_none();
                 if event.button == MouseButton::Left && was_dragging {
@@ -2402,7 +2456,7 @@ impl KLineChart {
         };
 
         if was_external {
-            let up_event = self.state.borrow().build_pointer_event(
+            let mut up_event = self.state.borrow().build_pointer_event(
                 PointerEventKind::Up,
                 Some(event.button),
                 event.modifiers,
@@ -2410,6 +2464,10 @@ impl KLineChart {
                 hit,
             );
             let _ = self.dispatch_pointer_intercept(&up_event);
+            if click_kind == Some(PointerEventKind::DoubleClick) {
+                up_event.kind = PointerEventKind::DoubleClick;
+                let _ = self.dispatch_pointer_intercept(&up_event);
+            }
             if out {
                 if self.on_pointer_event.is_some() {
                     let leave_event = self.state.borrow().build_pointer_event(

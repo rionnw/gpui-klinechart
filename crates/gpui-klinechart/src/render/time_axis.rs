@@ -7,6 +7,8 @@ use gpui_kit::{App, Bounds, ContentMask, FontWeight, TextAlign, Window, fill, po
 use gpui_klinechart_core::{ChartModel, TimeProjection, TimeTickWeight, civil_time_parts};
 
 use crate::layout::infer_view_edge_steps;
+use std::sync::{Arc, Weak};
+
 use crate::style::{ChartStyle, format_time_tick_label};
 
 use super::context::RenderContext;
@@ -58,7 +60,7 @@ struct TimeTicksCacheKey {
     right_offset_bits: u64,
     max_label_width_bits: u64,
     tz_offset_seconds: i64,
-    tz_resolver_key: Option<(usize, u64)>,
+    has_tz_resolver: bool,
 }
 
 /// Reusable time-tick selection scratch buffers and viewport-keyed cache owned
@@ -72,6 +74,7 @@ pub(crate) struct TimeTickScratch {
     marks: Vec<(i64, TimeTickWeight)>,
     next_marks: Vec<(i64, TimeTickWeight)>,
     cache_key: Option<TimeTicksCacheKey>,
+    tz_resolver_weak: Option<Weak<dyn Fn(i64) -> i64 + Send + Sync>>,
     pub(super) cached_ticks: [SelectedTimeTick; MAX_TIME_TICKS],
     cached_count: usize,
     pub(super) cached_max_label_width: f64,
@@ -91,6 +94,7 @@ impl Default for TimeTickScratch {
             marks: Vec::new(),
             next_marks: Vec::new(),
             cache_key: None,
+            tz_resolver_weak: None,
             cached_ticks: [(0i64, TimeTickWeight::Second, 0.0_f64); MAX_TIME_TICKS],
             cached_count: 0,
             cached_max_label_width: 0.0,
@@ -271,11 +275,65 @@ fn resolve_local_boundary_utc(
     tz_offset_at: &impl Fn(i64) -> i64,
 ) -> i128 {
     let clamp_i64 = |v: i128| v.clamp((i64::MIN / 2) as i128, (i64::MAX / 2) as i128) as i64;
+    let local_at = |utc: i128| -> i128 {
+        utc.saturating_add(i128::from(tz_offset_at(clamp_i64(utc))) * 1_000)
+    };
     let approx = local_ms.saturating_sub(i128::from(hint_tz_seconds) * 1_000);
     let tz1 = tz_offset_at(clamp_i64(approx));
     let refined1 = local_ms.saturating_sub(i128::from(tz1) * 1_000);
     let tz2 = tz_offset_at(clamp_i64(refined1));
-    local_ms.saturating_sub(i128::from(tz2) * 1_000)
+    let tz_prev = tz_offset_at(clamp_i64(approx.saturating_sub(MS_PER_DAY)));
+    let tz_next = tz_offset_at(clamp_i64(approx.saturating_add(MS_PER_DAY)));
+
+    let mut best_valid: Option<i128> = None;
+    let mut best_invalid: Option<i128> = None;
+    for off in [hint_tz_seconds, tz1, tz2, tz_prev, tz_next] {
+        let cand = local_ms.saturating_sub(i128::from(off) * 1_000);
+        if local_at(cand) >= local_ms {
+            best_valid = Some(best_valid.map_or(cand, |b| b.min(cand)));
+        } else {
+            best_invalid = Some(best_invalid.map_or(cand, |b| b.max(cand)));
+        }
+    }
+
+    if let Some(mut hi) = best_valid {
+        if local_at(hi.saturating_sub(1)) < local_ms {
+            return hi;
+        }
+        if let Some(mut lo) = best_invalid
+            && lo < hi
+        {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if local_at(mid) >= local_ms {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        return hi;
+    }
+
+    let mut lo = best_invalid.unwrap_or(approx);
+    let mut hi = lo;
+    for _ in 0..4 {
+        hi = hi.saturating_add(MS_PER_DAY);
+        if local_at(hi) >= local_ms {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if local_at(mid) >= local_ms {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        lo = hi;
+    }
+    approx
 }
 
 fn classify_and_push_candidate(
@@ -546,7 +604,6 @@ pub(super) fn prepare_time_ticks(
     time_projection: Option<&TimeProjection>,
     plot_x: f64,
     style: &ChartStyle,
-    style_revision: u64,
     scratch: &mut TimeTickScratch,
 ) -> usize {
     let view_len = model.view_len();
@@ -584,12 +641,15 @@ pub(super) fn prepare_time_ticks(
         style.time_formatter.is_some(),
         finer_step(head_step, tail_step),
     );
-    let tz_resolver_key = style.time_zone_offset_resolver.as_ref().map(|r| {
-        (
-            std::sync::Arc::as_ptr(r) as *const () as usize,
-            style_revision,
-        )
-    });
+    let has_tz_resolver = style.time_zone_offset_resolver.is_some();
+    let resolver_matches = match (&style.time_zone_offset_resolver, &scratch.tz_resolver_weak) {
+        (None, None) => true,
+        (Some(r), Some(weak)) => {
+            weak.strong_count() > 0
+                && std::ptr::eq(weak.as_ptr().cast::<()>(), Arc::as_ptr(r).cast::<()>())
+        }
+        _ => false,
+    };
     let key = TimeTicksCacheKey {
         store_id: model.store().id(),
         is_scalar_main: model.is_scalar_main(),
@@ -606,9 +666,9 @@ pub(super) fn prepare_time_ticks(
         right_offset_bits: canonical_bits(model.time_scale().right_offset()),
         max_label_width_bits: canonical_bits(max_label_width),
         tz_offset_seconds: style.time_zone_offset_seconds,
-        tz_resolver_key,
+        has_tz_resolver,
     };
-    if scratch.cache_key == Some(key) {
+    if scratch.cache_key == Some(key) && resolver_matches {
         #[cfg(test)]
         {
             scratch.cache_hits = scratch.cache_hits.saturating_add(1);
@@ -633,6 +693,7 @@ pub(super) fn prepare_time_ticks(
         scratch,
     );
     scratch.cache_key = Some(key);
+    scratch.tz_resolver_weak = style.time_zone_offset_resolver.as_ref().map(Arc::downgrade);
     scratch.cached_count = count;
     scratch.cached_max_label_width = max_label_width;
     count
@@ -1818,7 +1879,7 @@ mod tests {
         let style = ChartStyle::dark();
         let mut scratch = super::TimeTickScratch::default();
         let proj = model.time_projection(0.0, 1_000.0).unwrap();
-        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         let ticks = &scratch.cached_ticks[..count];
         assert!(count >= 4);
         let millis_w = max_tick_label_width(style.small_font_size, false, Some(step));
@@ -1942,12 +2003,12 @@ mod tests {
         let mut scratch = super::TimeTickScratch::default();
 
         let proj = model.time_projection(0.0, 800.0).unwrap();
-        let c1 = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let c1 = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         assert!(c1 > 0);
         assert_eq!(scratch.cache_misses, 1);
         assert_eq!(scratch.cache_hits, 0);
 
-        let c2 = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let c2 = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         assert_eq!(c2, c1);
         assert_eq!(scratch.cache_misses, 1);
         assert_eq!(scratch.cache_hits, 1);
@@ -1957,7 +2018,7 @@ mod tests {
         updated.close = 100.8;
         updated.high = 101.2;
         model.store_mut().try_upsert_last(updated).unwrap();
-        let c_upsert = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let c_upsert = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         assert_eq!(c_upsert, c1);
         assert_eq!(scratch.cache_misses, 1);
         assert_eq!(scratch.cache_hits, 2);
@@ -1974,19 +2035,18 @@ mod tests {
         .unwrap();
         model.store_mut().try_upsert_last(appended).unwrap();
         let proj_appended = model.time_projection(0.0, 800.0).unwrap();
-        let _ =
-            super::prepare_time_ticks(&model, Some(&proj_appended), 0.0, &style, 0, &mut scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj_appended), 0.0, &style, &mut scratch);
         assert_eq!(scratch.cache_misses, 2);
 
         // Panning right_offset invalidates the cache.
         model.time_scale_mut().try_set_right_offset(-20.0).unwrap();
         let proj_pan = model.time_projection(0.0, 800.0).unwrap();
-        let _ = super::prepare_time_ticks(&model, Some(&proj_pan), 0.0, &style, 0, &mut scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj_pan), 0.0, &style, &mut scratch);
         assert_eq!(scratch.cache_misses, 3);
 
         // Changing timezone offset invalidates the cache even with identical projection.
         style.time_zone_offset_seconds = 8 * 3_600;
-        let _ = super::prepare_time_ticks(&model, Some(&proj_pan), 0.0, &style, 0, &mut scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj_pan), 0.0, &style, &mut scratch);
         assert_eq!(scratch.cache_misses, 4);
 
         // Changing view_time_ranges bumps view_revision and invalidates the cache.
@@ -1994,12 +2054,12 @@ mod tests {
             .try_set_view_time_ranges(&[(start, start + 120 * 300_000)])
             .unwrap();
         let proj_filter = model.time_projection(0.0, 800.0).unwrap();
-        let _ = super::prepare_time_ticks(&model, Some(&proj_filter), 0.0, &style, 0, &mut scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj_filter), 0.0, &style, &mut scratch);
         assert_eq!(scratch.cache_misses, 5);
 
         // Resizing plot width invalidates the cache for extrapolated empty regions.
         let proj_wide = model.time_projection(0.0, 1_100.0).unwrap();
-        let _ = super::prepare_time_ticks(&model, Some(&proj_wide), 0.0, &style, 0, &mut scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj_wide), 0.0, &style, &mut scratch);
         assert_eq!(scratch.cache_misses, 6);
 
         // Single-bar dataset must not fabricate extra extrapolated timestamps.
@@ -2013,14 +2073,8 @@ mod tests {
             .try_set_right_offset(20.0)
             .unwrap();
         let single_proj = single_model.time_projection(0.0, 800.0).unwrap();
-        let single_count = super::prepare_time_ticks(
-            &single_model,
-            Some(&single_proj),
-            0.0,
-            &style,
-            0,
-            &mut scratch,
-        );
+        let single_count =
+            super::prepare_time_ticks(&single_model, Some(&single_proj), 0.0, &style, &mut scratch);
         assert!(single_count <= 1);
         if single_count == 1 {
             assert_eq!(scratch.cached_ticks[0].0, bars[0].timestamp);
@@ -2068,7 +2122,7 @@ mod tests {
         // Right blank space only.
         model.time_scale_mut().try_set_right_offset(16.0).unwrap();
         let proj = model.time_projection(0.0, plot_w).unwrap();
-        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         let ticks = &scratch.cached_ticks[..count];
         let last_real_x = proj.bar_center_x(bars.len() - 1).unwrap();
         assert_selected_ticks_do_not_overlap(ticks, max_label_width);
@@ -2085,7 +2139,7 @@ mod tests {
         model.time_scale_mut().try_set_right_offset(-1.0).unwrap();
         let proj_left = model.time_projection(0.0, plot_w).unwrap();
         let count_left =
-            super::prepare_time_ticks(&model, Some(&proj_left), 0.0, &style, 0, &mut scratch);
+            super::prepare_time_ticks(&model, Some(&proj_left), 0.0, &style, &mut scratch);
         let ticks_left = &scratch.cached_ticks[..count_left];
         let first_real_x = proj_left.bar_center_x(0).unwrap();
         assert_selected_ticks_do_not_overlap(ticks_left, max_label_width);
@@ -2101,7 +2155,7 @@ mod tests {
         model.time_scale_mut().try_set_right_offset(10.0).unwrap();
         let proj_both = model.time_projection(0.0, plot_w).unwrap();
         let count_both =
-            super::prepare_time_ticks(&model, Some(&proj_both), 0.0, &style, 0, &mut scratch);
+            super::prepare_time_ticks(&model, Some(&proj_both), 0.0, &style, &mut scratch);
         let ticks_both = &scratch.cached_ticks[..count_both];
         let first_x = proj_both.bar_center_x(0).unwrap();
         let last_x = proj_both.bar_center_x(short_bars.len() - 1).unwrap();
@@ -2130,7 +2184,7 @@ mod tests {
         let proj = model.time_projection(0.0, 1_000.0).unwrap();
         let style = ChartStyle::dark();
         let mut scratch = super::TimeTickScratch::default();
-        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 0, &mut scratch);
+        let count = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut scratch);
         let right_ticks: Vec<i64> = scratch.cached_ticks[..count]
             .iter()
             .filter(|&&(ts, _, _)| ts > last_ts)
@@ -2681,7 +2735,8 @@ mod tests {
             assert!(fast_intra.windows(2).all(|p| p[0].0 < p[1].0));
         }
 
-        // Cache invalidation when swapping time_zone_offset_resolver (with style_revision bump).
+        // Cache invalidation when swapping time_zone_offset_resolver uses Weak identity
+        // (ABA-safe even without bumping style_revision).
         let bars: Vec<Bar> = sp_ts
             .iter()
             .map(|&ts| Bar::new(ts, 100.0, 101.0, 99.0, 100.5, 10.0).unwrap())
@@ -2693,17 +2748,171 @@ mod tests {
         let mut cache_scratch = super::TimeTickScratch::default();
 
         style.time_zone_offset_resolver = Some(us_eastern.clone());
-        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 1, &mut cache_scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
         assert_eq!(cache_scratch.cache_misses, 1);
         assert_eq!(cache_scratch.cache_hits, 0);
 
-        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 1, &mut cache_scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
         assert_eq!(cache_scratch.cache_misses, 1);
         assert_eq!(cache_scratch.cache_hits, 1);
 
         let utc_resolver: crate::style::TimeZoneOffsetResolver = Arc::new(|_| 0);
         style.time_zone_offset_resolver = Some(utc_resolver);
-        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, 2, &mut cache_scratch);
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
         assert_eq!(cache_scratch.cache_misses, 2);
+
+        style.time_zone_offset_resolver = None;
+        let _ = super::prepare_time_ticks(&model, Some(&proj), 0.0, &style, &mut cache_scratch);
+        assert_eq!(cache_scratch.cache_misses, 3);
+        assert!(cache_scratch.tz_resolver_weak.is_none());
+    }
+
+    #[test]
+    fn midnight_dst_fast_extrapolation_matches_direct_scan() {
+        // America/Havana midnight spring-forward: 2026-03-08 05:00 UTC jumps -05:00 -> -04:00
+        // (23:59:59.999 -05:00 -> 01:00:00.000 -04:00; 00:00 never occurs locally).
+        let havana_spring =
+            (super::days_from_civil(2026, 3, 8) * super::MS_PER_DAY) as i64 + 5 * 3_600_000;
+        let havana_tz = move |ts: i64| {
+            if ts >= havana_spring {
+                -4 * 3_600
+            } else {
+                -5 * 3_600
+            }
+        };
+        // Repeated midnight fall-back (e.g. Brazil): before 2026-02-15 03:00 UTC offset is -02:00
+        // (02:00 UTC = 00:00 -02:00); at/after 03:00 UTC offset is -03:00 (03:00 UTC = 00:00 -03:00).
+        let brazil_fall =
+            (super::days_from_civil(2026, 2, 15) * super::MS_PER_DAY) as i64 + 3 * 3_600_000;
+        let brazil_tz = move |ts: i64| {
+            if ts >= brazil_fall {
+                -3 * 3_600
+            } else {
+                -2 * 3_600
+            }
+        };
+
+        // Direct boundary helper checks.
+        let mar8_local = super::days_from_civil(2026, 3, 8) * super::MS_PER_DAY;
+        assert_eq!(
+            super::resolve_local_boundary_utc(mar8_local, -5 * 3_600, &havana_tz),
+            havana_spring as i128
+        );
+        assert_eq!(
+            super::resolve_local_boundary_utc(mar8_local, -4 * 3_600, &havana_tz),
+            havana_spring as i128
+        );
+        let feb15_local = super::days_from_civil(2026, 2, 15) * super::MS_PER_DAY;
+        let feb15_first = feb15_local + 2 * 3_600_000;
+        assert_eq!(
+            super::resolve_local_boundary_utc(feb15_local, -2 * 3_600, &brazil_tz),
+            feb15_first
+        );
+        assert_eq!(
+            super::resolve_local_boundary_utc(feb15_local, -3 * 3_600, &brazil_tz),
+            feb15_first
+        );
+
+        type TzFn<'a> = &'a dyn Fn(i64) -> i64;
+        // Fast vs direct scan parity for intraday (d < MS_PER_DAY), Day, Month, and Year paths.
+        let cases: &[(i64, i64, f64, i64, TzFn<'_>)] = &[
+            (
+                havana_spring - 48 * 3_600_000,
+                3_600_000,
+                1.0,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                havana_spring - 48 * 3_600_000,
+                3_600_000,
+                10.0,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                brazil_fall - 48 * 3_600_000,
+                3_600_000,
+                1.0,
+                6_000,
+                &brazil_tz,
+            ),
+            (
+                brazil_fall - 48 * 3_600_000,
+                3_600_000,
+                10.0,
+                6_000,
+                &brazil_tz,
+            ),
+            (
+                havana_spring - 30 * 86_400_000,
+                86_400_000,
+                0.8,
+                6_000,
+                &havana_tz,
+            ),
+            (
+                brazil_fall - 30 * 86_400_000,
+                7 * 86_400_000,
+                0.8,
+                6_000,
+                &brazil_tz,
+            ),
+        ];
+        for &(start, step, spacing, seg_len, tz_fn) in cases {
+            let max_w = max_tick_label_width(11.5, false, Some(step));
+            let m = (max_w / spacing).ceil().max(1.0) as i64;
+            let period = super::choose_intraday_period(Some(step), m);
+            let mut fast_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut fast_intra = Vec::new();
+            let mut direct_cal: [Vec<(i64, TimeTickWeight)>; super::CALENDAR_SLOT_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut direct_intra = Vec::new();
+            super::populate_extrapolated_candidates(
+                1,
+                seg_len,
+                0,
+                start,
+                step,
+                m,
+                period,
+                &|ts| tz_fn(ts),
+                &mut fast_cal,
+                &mut fast_intra,
+            );
+            for idx in 1..=seg_len {
+                super::push_extrapolated_candidate(
+                    idx,
+                    0,
+                    start,
+                    step,
+                    period,
+                    &|ts| tz_fn(ts),
+                    &mut direct_cal,
+                    &mut direct_intra,
+                );
+            }
+            let min_tick_ms = (m as i128) * (step as i128);
+            let check_from = if min_tick_ms >= 366 * super::MS_PER_DAY {
+                super::CALENDAR_SLOT_YEAR
+            } else if min_tick_ms >= 31 * super::MS_PER_DAY {
+                super::CALENDAR_SLOT_MONTH
+            } else {
+                super::CALENDAR_SLOT_DAY
+            };
+            for slot in check_from..super::CALENDAR_SLOT_COUNT {
+                assert_eq!(
+                    fast_cal[slot], direct_cal[slot],
+                    "calendar mismatch for start={start}, step={step}, spacing={spacing}, slot={slot}"
+                );
+            }
+            if min_tick_ms < 31 * super::MS_PER_DAY {
+                assert_eq!(
+                    fast_intra, direct_intra,
+                    "intraday mismatch for start={start}, step={step}, spacing={spacing}"
+                );
+            }
+        }
     }
 }
