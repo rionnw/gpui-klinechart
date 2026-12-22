@@ -1,0 +1,41 @@
+//! Error types returned by companion chart validation helpers.
+
+use gpui_klinechart::StyleError;
+use thiserror::Error;
+
+/// Errors returned when validating companion chart styles or inputs.
+#[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
+pub enum ChartsError {
+    /// A floating-point value that must be finite was `NaN` or infinite.
+    #[error("field '{field}' must be finite, got {value}")]
+    InvalidFiniteValue {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected value.
+        value: f64,
+    },
+    /// Padding fraction fell outside `[0.0, 0.5)` or was non-finite.
+    #[error("padding_fraction must be finite and in [0.0, 0.5), got {value}")]
+    InvalidPaddingFraction {
+        /// Rejected padding fraction.
+        value: f64,
+    },
+    /// Explicit vertical value range was non-finite or had `min >= max`.
+    #[error("value_range must be finite with min < max, got ({min}, {max})")]
+    InvalidValueRange {
+        /// Rejected lower bound.
+        min: f64,
+        /// Rejected upper bound.
+        max: f64,
+    },
+    /// Horizontal slot count was zero.
+    #[error("total_slots must be greater than zero, got {slots}")]
+    InvalidTotalSlots {
+        /// Rejected slot count.
+        slots: usize,
+    },
+    /// Underlying line or color style validation failed.
+    #[error(transparent)]
+    Style(#[from] StyleError),
+}

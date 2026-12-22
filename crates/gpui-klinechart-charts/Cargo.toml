@@ -1,0 +1,36 @@
+[package]
+name = "gpui-klinechart-charts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["gpui", "kline", "chart", "sparkline", "finance"]
+categories = ["gui", "visualization", "finance"]
+description = "Standalone companion financial charts for gpui-klinechart (watchlist sparklines, with future treemap and depth charts)"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["sparkline"]
+sparkline = []
+serde = ["dep:serde", "gpui-klinechart/serde"]
+
+[dependencies]
+gpui-klinechart.workspace = true
+gpui-kit.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support", "driver"] }
+serde_json.workspace = true
+
+[[example]]
+name = "watchlist_sparklines"
+required-features = ["sparkline"]
+
+[lints]
+workspace = true

@@ -75,5 +75,9 @@ required-features = ["volume-profile", "legend"]
 name = "subsecond_ticks"
 required-features = ["legend"]
 
+[[example]]
+name = "bar_replay"
+required-features = ["legend"]
+
 [lints]
 workspace = true

@@ -1051,6 +1051,46 @@ def run_subsecond_ticks(session: DriverSession, shots: ShotRecorder) -> None:
     shots.assert_changed("02_interacted.png", "03_light.png", min_diff_ratio=0.20)
 
 
+def run_watchlist_sparklines(session: DriverSession, shots: ShotRecorder) -> None:
+    session.find_bounds("watchlist-host")
+    shots.capture(session, "01_initial.png")
+
+    session.click_id("toggle-trend")
+    shots.capture(session, "02_green_up.png")
+    shots.assert_changed("01_initial.png", "02_green_up.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-ref")
+    session.click_id("toggle-intraday")
+    shots.capture(session, "03_toggled_options.png")
+    shots.assert_changed("02_green_up.png", "03_toggled_options.png", min_diff_ratio=0.002)
+
+    session.click_id("toggle-theme")
+    shots.capture(session, "04_light.png")
+    shots.assert_changed("03_toggled_options.png", "04_light.png", min_diff_ratio=0.20)
+
+
+def run_bar_replay(session: DriverSession, shots: ShotRecorder) -> None:
+    session.find_bounds("chart-host")
+    shots.capture(session, "01_initial.png")
+
+    session.click_id("replay-step1")
+    session.click_id("replay-step5")
+    shots.capture(session, "02_stepped.png")
+    shots.assert_changed("01_initial.png", "02_stepped.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-trend")
+    shots.capture(session, "03_red_up.png")
+    shots.assert_changed("02_stepped.png", "03_red_up.png", min_diff_ratio=0.002)
+
+    session.click_id("replay-reset")
+    shots.capture(session, "04_reset.png")
+    shots.assert_changed("03_red_up.png", "04_reset.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-theme")
+    shots.capture(session, "05_light.png")
+    shots.assert_changed("04_reset.png", "05_light.png", min_diff_ratio=0.20)
+
+
 EXAMPLE_SPECS: tuple[ExampleSpec, ...] = (
     # Core (Tier 1)
     ExampleSpec("drawing_tools", "gpui-klinechart-overlays", "gui", "core", run=run_drawing_tools),
@@ -1072,6 +1112,13 @@ EXAMPLE_SPECS: tuple[ExampleSpec, ...] = (
         run=run_annotations_and_bands,
     ),
     ExampleSpec("full_kline", "gpui-klinechart-overlays", "gui", "core", run=run_full_kline),
+    ExampleSpec(
+        "watchlist_sparklines",
+        "gpui-klinechart-charts",
+        "gui",
+        "core",
+        run=run_watchlist_sparklines,
+    ),
     # Extra GUI (Tier 2)
     ExampleSpec(
         "series_and_subpanes",
@@ -1118,6 +1165,9 @@ EXAMPLE_SPECS: tuple[ExampleSpec, ...] = (
     ),
     ExampleSpec(
         "subsecond_ticks", "gpui-klinechart-overlays", "gui", "extra", run=run_subsecond_ticks
+    ),
+    ExampleSpec(
+        "bar_replay", "gpui-klinechart-overlays", "gui", "extra", run=run_bar_replay
     ),
     # CLI (Tier 2)
     ExampleSpec("core_model_and_scales", "gpui-klinechart-core", "cli", "extra"),

@@ -5,6 +5,7 @@ members = [
   "crates/gpui-klinechart",
   "crates/gpui-klinechart-indicators",
   "crates/gpui-klinechart-overlays",
+  "crates/gpui-klinechart-charts",
 ]
 
 [workspace.package]

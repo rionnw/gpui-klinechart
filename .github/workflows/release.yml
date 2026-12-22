@@ -78,6 +78,13 @@ jobs:
           for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
             cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
           done
+      - name: Charts Feature Matrix
+        shell: bash
+        run: |
+          cargo test -p gpui-klinechart-charts --no-default-features
+          for feat in sparkline serde; do
+            cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
+          done
       - name: Doc tests
         run: cargo test --workspace --doc --all-features
       - name: Docs
