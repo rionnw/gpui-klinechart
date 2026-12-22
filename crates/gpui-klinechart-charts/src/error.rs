@@ -7,6 +7,14 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Error)]
 #[non_exhaustive]
 pub enum ChartsError {
+    /// A floating-point parameter that must be finite and strictly positive was invalid.
+    #[error("field '{field}' must be finite and positive, got {value}")]
+    InvalidPositiveValue {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+    },
     /// A floating-point value that must be finite was `NaN` or infinite.
     #[error("field '{field}' must be finite, got {value}")]
     InvalidFiniteValue {

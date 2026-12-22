@@ -10,9 +10,42 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::{Color, LinePattern, LineStyle, TrendPalette};
-use gpui_klinechart_charts::{SparklineStyle, sparkline};
+use gpui_klinechart_charts::{SparklineDownsample, SparklineStyle, sparkline};
 
 const INTRADAY_TOTAL_SLOTS: usize = 240;
+
+#[derive(Clone, Copy)]
+enum SampleMode {
+    Lttb,
+    MinMax,
+    Raw,
+}
+
+impl SampleMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Lttb => Self::MinMax,
+            Self::MinMax => Self::Raw,
+            Self::Raw => Self::Lttb,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lttb => "Sample: LTTB",
+            Self::MinMax => "Sample: MinMax",
+            Self::Raw => "Sample: Raw",
+        }
+    }
+
+    fn downsample(self) -> SparklineDownsample {
+        match self {
+            Self::Lttb => SparklineDownsample::default(),
+            Self::MinMax => SparklineDownsample::MinMax { bucket_px: 1.0 },
+            Self::Raw => SparklineDownsample::None,
+        }
+    }
+}
 
 struct WatchlistRow {
     symbol: &'static str,
@@ -36,6 +69,7 @@ struct WatchlistView {
     red_up: bool,
     show_ref_line: bool,
     show_intraday_slots: bool,
+    sample_mode: SampleMode,
 }
 
 impl WatchlistView {
@@ -46,6 +80,7 @@ impl WatchlistView {
             red_up: true,
             show_ref_line: true,
             show_intraday_slots: true,
+            sample_mode: SampleMode::Lttb,
         }
     }
 
@@ -66,6 +101,11 @@ impl WatchlistView {
 
     fn toggle_intraday(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_intraday_slots = !self.show_intraday_slots;
+        cx.notify();
+    }
+
+    fn toggle_sample(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.sample_mode = self.sample_mode.next();
         cx.notify();
     }
 
@@ -205,7 +245,8 @@ impl Render for WatchlistView {
             let badge_bg = c(trend_color.with_alpha(if self.dark { 40 } else { 28 }));
             let badge_fg = c(trend_color);
 
-            let mut spark_style = SparklineStyle::area_for_change(row.change_amt, palette);
+            let mut spark_style = SparklineStyle::area_for_change(row.change_amt, palette)
+                .with_downsample(self.sample_mode.downsample());
             if self.show_ref_line {
                 spark_style = spark_style.with_reference_line(row.prev_close, ref_line_style);
             }
@@ -363,6 +404,14 @@ impl Render for WatchlistView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .child(toolbar_button(
+                                "toggle-sample",
+                                self.sample_mode.label(),
+                                border,
+                                btn_bg,
+                                text,
+                                cx.listener(Self::toggle_sample),
+                            ))
                             .child(toolbar_button(
                                 "toggle-ref",
                                 ref_label,

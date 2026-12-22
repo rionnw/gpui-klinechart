@@ -32,15 +32,19 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   - `ChartsError` (`thiserror`, `#[non_exhaustive]`).
   - `sparkline` module: `SparklineStyle` (`area`, `area_for_change`, `line`,
     `line_for_change`, chainable builders including `with_fill_alpha` preserving
-    existing RGB, `with_reference_line`, `with_total_slots`, `validate`),
-    `paint_sparkline` (transparent background, alpha-0 vertical gradient fill,
-    `ContentMask` clipping, clamped dashed strokes with segment cap,
-    gap-aware column downsampling, `fitted_value_range` reuse, stroke inset),
-    and stateless `Sparkline<T>` / `sparkline(...)` `IntoElement` wrapper.
+    existing RGB, `with_reference_line`, `with_total_slots`, `with_downsample`,
+    `validate`), `SparklineDownsample` (default `Lttb { min_spacing_px: 2.5 }`,
+    `MinMax { bucket_px }`, `None`), `paint_sparkline` (transparent background,
+    alpha-0 vertical gradient fill, `ContentMask` clipping, clamped dashed
+    strokes with segment cap, streaming zero-allocation LTTB / min-max
+    downsampling aware of `total_slots` and `NaN` runs, `fitted_value_range`
+    reuse, stroke inset), and stateless `Sparkline<T>` / `sparkline(...)`
+    `IntoElement` wrapper.
   - `watchlist_sparklines` example showcasing a broker-style watchlist table
-    with zebra/highlighted transparent blending, `TrendPalette` Red-Up/Green-Up
-    toggle, gap-up coloring (`ANDD`), `NaN` gaps + intraday `total_slots`
-    (`TSLA`), neutral flat line (`FLAT`), and reference-line toggle.
+    with zebra/highlighted transparent blending, `Sample: LTTB / MinMax / Raw`
+    downsampling toggle, `TrendPalette` Red-Up/Green-Up toggle, gap-up coloring
+    (`ANDD`), `NaN` gaps + intraday `total_slots` (`TSLA`), neutral flat line
+    (`FLAT`), and reference-line toggle.
 - **Examples & tooling**:
   - `bar_replay` example in `gpui-klinechart-overlays` (pure host-side replay
     with `Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,

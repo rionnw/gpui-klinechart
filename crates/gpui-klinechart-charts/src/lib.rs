@@ -41,4 +41,4 @@ pub mod sparkline;
 
 pub use error::ChartsError;
 #[cfg(feature = "sparkline")]
-pub use sparkline::{Sparkline, SparklineStyle, paint_sparkline, sparkline};
+pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};

@@ -19,7 +19,45 @@ const DEFAULT_LINE_WIDTH: f32 = 1.5;
 const DEFAULT_FILL_TOP_ALPHA: u8 = 72;
 const DEFAULT_FILL_BOTTOM_ALPHA: u8 = 0;
 const DEFAULT_PADDING_FRACTION: f64 = 0.08;
+const DEFAULT_DOWNSAMPLE_SPACING_PX: f32 = 2.5;
 const MAX_DASH_SEGMENTS: f64 = 2_048.0;
+
+/// Downsampling strategy applied per contiguous finite run when painting a
+/// sparkline.
+///
+/// The default [`Self::Lttb`] mode targets roughly one real data vertex per
+/// `2.5` logical pixels, matching compact broker watchlist sparklines even when
+/// hundreds of intraday samples are supplied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum SparklineDownsample {
+    /// Draws every finite point verbatim with no aggregation.
+    None,
+    /// Trend-preserving Largest-Triangle-Three-Buckets (LTTB) downsampling
+    /// targeting at least `min_spacing_px` logical pixels between vertices
+    /// (default: `2.5`).
+    Lttb {
+        /// Minimum horizontal logical-pixel spacing between sampled vertices
+        /// (must be finite and `> 0.0`).
+        min_spacing_px: f32,
+    },
+    /// Strict per-bucket min/max envelope (`first`, `min`, `max`, `last`)
+    /// preserving every vertical spike inside each `bucket_px` slice.
+    MinMax {
+        /// Horizontal logical-pixel width of each envelope bucket
+        /// (must be finite and `> 0.0`).
+        bucket_px: f32,
+    },
+}
+
+impl Default for SparklineDownsample {
+    fn default() -> Self {
+        Self::Lttb {
+            min_spacing_px: DEFAULT_DOWNSAMPLE_SPACING_PX,
+        }
+    }
+}
 
 /// Styling and layout configuration for [`Sparkline`] and [`paint_sparkline`].
 ///
@@ -48,6 +86,8 @@ pub struct SparklineStyle {
     /// in partially completed intraday sessions. Clamped up to `values.len()`
     /// if smaller than the data slice.
     pub total_slots: Option<usize>,
+    /// Visual downsampling strategy applied per contiguous finite run.
+    pub downsample: SparklineDownsample,
 }
 
 impl Default for SparklineStyle {
@@ -69,6 +109,7 @@ impl SparklineStyle {
             value_range: None,
             reference_line: None,
             total_slots: None,
+            downsample: SparklineDownsample::default(),
         }
     }
 
@@ -89,6 +130,7 @@ impl SparklineStyle {
             value_range: None,
             reference_line: None,
             total_slots: None,
+            downsample: SparklineDownsample::default(),
         }
     }
 
@@ -160,12 +202,20 @@ impl SparklineStyle {
         self
     }
 
+    /// Sets [`Self::downsample`] strategy for dense series aggregation.
+    #[must_use]
+    pub const fn with_downsample(mut self, downsample: SparklineDownsample) -> Self {
+        self.downsample = downsample;
+        self
+    }
+
     /// Validates all numeric style fields and nested [`LineStyle`]s.
     ///
     /// # Errors
     ///
     /// Returns [`ChartsError`] if line styling, padding fraction, explicit
-    /// value range, reference line, or slot count is invalid.
+    /// value range, reference line, slot count, or downsampling config is
+    /// invalid.
     pub fn validate(&self) -> Result<(), ChartsError> {
         self.line.validate()?;
         if !self.padding_fraction.is_finite() || !(0.0..0.5).contains(&self.padding_fraction) {
@@ -191,6 +241,25 @@ impl SparklineStyle {
             && slots == 0
         {
             return Err(ChartsError::InvalidTotalSlots { slots });
+        }
+        match self.downsample {
+            SparklineDownsample::None => {}
+            SparklineDownsample::Lttb { min_spacing_px } => {
+                if !min_spacing_px.is_finite() || min_spacing_px <= 0.0 {
+                    return Err(ChartsError::InvalidPositiveValue {
+                        field: "downsample_min_spacing_px",
+                        value: min_spacing_px,
+                    });
+                }
+            }
+            SparklineDownsample::MinMax { bucket_px } => {
+                if !bucket_px.is_finite() || bucket_px <= 0.0 {
+                    return Err(ChartsError::InvalidPositiveValue {
+                        field: "downsample_bucket_px",
+                        value: bucket_px,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -283,59 +352,178 @@ fn envelope_points(
     (out, count)
 }
 
+fn emit_run_verbatim(values: &[f64], run: Range<usize>, mut visit: impl FnMut(usize, f64)) {
+    for (idx, &value) in values[run.clone()].iter().enumerate() {
+        visit(run.start + idx, value);
+    }
+}
+
+fn for_each_lttb_point(
+    values: &[f64],
+    run: Range<usize>,
+    target: usize,
+    mut visit: impl FnMut(usize, f64),
+) {
+    let run_len = run.len();
+    if run_len <= target {
+        emit_run_verbatim(values, run, visit);
+        return;
+    }
+    if target <= 2 {
+        visit(run.start, values[run.start]);
+        visit(run.end - 1, values[run.end - 1]);
+        return;
+    }
+
+    let first_val = values[run.start];
+    visit(run.start, first_val);
+    let mut prev_x = 0.0_f64;
+    let mut prev_y = first_val;
+
+    let buckets = target - 2;
+    let bucket_size = (run_len - 2) as f64 / buckets as f64;
+    let last_offset = run_len - 1;
+
+    for b in 0..buckets {
+        let cur_start = 1 + (b as f64 * bucket_size).floor() as usize;
+        let cur_end = (1 + ((b + 1) as f64 * bucket_size).floor() as usize)
+            .min(last_offset)
+            .max(cur_start + 1);
+
+        let (avg_x, avg_y) = if b + 1 == buckets {
+            (last_offset as f64, values[run.end - 1])
+        } else {
+            let next_start = cur_end;
+            let next_end = (1 + ((b + 2) as f64 * bucket_size).floor() as usize)
+                .min(last_offset)
+                .max(next_start + 1);
+            let mut mean_x = 0.0_f64;
+            let mut mean_y = 0.0_f64;
+            for (n, offset) in (next_start..next_end).enumerate() {
+                let c = (n + 1) as f64;
+                let keep = (c - 1.0) / c;
+                mean_x = mean_x * keep + (offset as f64) / c;
+                // Divide each term before summing so finite extremes (e.g. f64::MAX) cannot overflow.
+                mean_y = mean_y * keep + values[run.start + offset] / c;
+            }
+            (mean_x, mean_y)
+        };
+
+        let mut max_abs = prev_y.abs().max(avg_y.abs());
+        if max_abs > 1e150 {
+            for offset in cur_start..cur_end {
+                max_abs = max_abs.max(values[run.start + offset].abs());
+            }
+        }
+        let inv_scale = if max_abs > 1e150 { 1.0 / max_abs } else { 1.0 };
+        let py_s = prev_y * inv_scale;
+        let ay_s = avg_y * inv_scale;
+        let dx_pa = prev_x - avg_x;
+        let dy_ap = ay_s - py_s;
+
+        let mut best_offset = cur_start;
+        let mut best_val = values[run.start + cur_start];
+        let mut best_area = -1.0_f64;
+        for offset in cur_start..cur_end {
+            let val = values[run.start + offset];
+            let x = offset as f64;
+            let area = (dx_pa * (val * inv_scale - py_s) - (prev_x - x) * dy_ap).abs();
+            if area > best_area {
+                best_area = area;
+                best_offset = offset;
+                best_val = val;
+            }
+        }
+        visit(run.start + best_offset, best_val);
+        prev_x = best_offset as f64;
+        prev_y = best_val;
+    }
+
+    visit(run.end - 1, values[run.end - 1]);
+}
+
 fn for_each_run_point(
     values: &[f64],
     run: Range<usize>,
     denom: f64,
     width: f64,
+    downsample: SparklineDownsample,
     mut visit: impl FnMut(usize, f64),
 ) {
-    let downsample = width >= 1.0 && values.len() > (width * 2.0).ceil() as usize;
-    if !downsample || run.len() <= 2 {
-        for (idx, &value) in values[run.clone()].iter().enumerate() {
-            visit(run.start + idx, value);
-        }
+    let run_len = run.len();
+    if run_len <= 2 || width < 1.0 || matches!(downsample, SparklineDownsample::None) {
+        emit_run_verbatim(values, run, visit);
         return;
     }
 
-    let max_col = (width.floor() as usize).max(1).saturating_sub(1);
-    let mut current_col = usize::MAX;
-    let mut has_value = false;
-    let mut first = (0usize, 0.0_f64);
-    let mut min = (0usize, 0.0_f64);
-    let mut max = (0usize, 0.0_f64);
-    let mut last = (0usize, 0.0_f64);
+    let run_px = ((run_len - 1) as f64 / denom) * width;
+    match downsample {
+        SparklineDownsample::None => emit_run_verbatim(values, run, visit),
+        SparklineDownsample::Lttb { min_spacing_px } => {
+            let spacing = f64::from(min_spacing_px);
+            if !spacing.is_finite() || spacing <= 0.0 || !run_px.is_finite() {
+                emit_run_verbatim(values, run, visit);
+                return;
+            }
+            let raw_buckets = run_px / spacing;
+            if !raw_buckets.is_finite() || raw_buckets + 1.0 >= run_len as f64 {
+                emit_run_verbatim(values, run, visit);
+                return;
+            }
+            let target = (raw_buckets.floor() as usize).saturating_add(1).max(2);
+            for_each_lttb_point(values, run, target, visit);
+        }
+        SparklineDownsample::MinMax { bucket_px } => {
+            let bw = f64::from(bucket_px);
+            if !bw.is_finite() || bw <= 0.0 || !run_px.is_finite() {
+                emit_run_verbatim(values, run, visit);
+                return;
+            }
+            let bucket_count = (run_px / bw).floor().max(1.0);
+            if !bucket_count.is_finite() || bucket_count * 2.0 >= run_len as f64 {
+                emit_run_verbatim(values, run, visit);
+                return;
+            }
 
-    for (offset, &value) in values[run.clone()].iter().enumerate() {
-        let idx = run.start + offset;
-        let col = (((idx as f64 / denom) * width).floor() as usize).min(max_col);
-        if col != current_col {
+            let mut current_col = usize::MAX;
+            let mut has_value = false;
+            let mut first = (0usize, 0.0_f64);
+            let mut min = (0usize, 0.0_f64);
+            let mut max = (0usize, 0.0_f64);
+            let mut last = (0usize, 0.0_f64);
+
+            for (offset, &value) in values[run.clone()].iter().enumerate() {
+                let idx = run.start + offset;
+                let col = (((idx as f64 / denom) * width) / bw).floor().max(0.0) as usize;
+                if col != current_col {
+                    if has_value {
+                        let (pts, count) = envelope_points(first, min, max, last);
+                        for &(p_idx, p_val) in &pts[..count] {
+                            visit(p_idx, p_val);
+                        }
+                    }
+                    current_col = col;
+                    has_value = true;
+                    first = (idx, value);
+                    min = (idx, value);
+                    max = (idx, value);
+                    last = (idx, value);
+                } else {
+                    last = (idx, value);
+                    if value < min.1 {
+                        min = (idx, value);
+                    }
+                    if value > max.1 {
+                        max = (idx, value);
+                    }
+                }
+            }
             if has_value {
                 let (pts, count) = envelope_points(first, min, max, last);
                 for &(p_idx, p_val) in &pts[..count] {
                     visit(p_idx, p_val);
                 }
             }
-            current_col = col;
-            has_value = true;
-            first = (idx, value);
-            min = (idx, value);
-            max = (idx, value);
-            last = (idx, value);
-        } else {
-            last = (idx, value);
-            if value < min.1 {
-                min = (idx, value);
-            }
-            if value > max.1 {
-                max = (idx, value);
-            }
-        }
-    }
-    if has_value {
-        let (pts, count) = envelope_points(first, min, max, last);
-        for &(p_idx, p_val) in &pts[..count] {
-            visit(p_idx, p_val);
         }
     }
 }
@@ -357,6 +545,7 @@ fn estimate_curve_span(
     values: &[f64],
     denom: f64,
     width: f64,
+    downsample: SparklineDownsample,
     map_x: impl Fn(usize) -> f64,
     map_y: impl Fn(f64) -> f64,
     is_step: bool,
@@ -367,7 +556,7 @@ fn estimate_curve_span(
             return;
         }
         let mut prev: Option<(f64, f64)> = None;
-        for_each_run_point(values, run, denom, width, |idx, value| {
+        for_each_run_point(values, run, denom, width, downsample, |idx, value| {
             let x = map_x(idx);
             let y = map_y(value);
             if !x.is_finite() || !y.is_finite() {
@@ -482,7 +671,7 @@ pub fn paint_sparkline(
                 let mut prev_y = 0.0_f64;
                 let mut last_x = 0.0_f64;
                 let mut first_pt: Option<(f64, f64)> = None;
-                for_each_run_point(values, run, denom, width, |idx, value| {
+                for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
                     let x = map_x(idx);
                     let y = map_y(value);
                     if !x.is_finite() || !y.is_finite() {
@@ -538,7 +727,15 @@ pub fn paint_sparkline(
         let stroke_color = color_to_hsla(style.line.color);
         let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
         if matches!(style.line.pattern, LinePattern::Dashed { .. }) {
-            let curve_span = estimate_curve_span(values, denom, width, map_x, map_y, is_step);
+            let curve_span = estimate_curve_span(
+                values,
+                denom,
+                width,
+                style.downsample,
+                map_x,
+                map_y,
+                is_step,
+            );
             if let Some((dash, gap)) = resolve_dash_array(style.line.pattern, curve_span) {
                 stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
             }
@@ -571,7 +768,7 @@ pub fn paint_sparkline(
             }
             let mut run_points = 0usize;
             let mut prev_y = 0.0_f64;
-            for_each_run_point(values, run, denom, width, |idx, value| {
+            for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
                 let x = map_x(idx);
                 let y = map_y(value);
                 if !x.is_finite() || !y.is_finite() {
@@ -704,6 +901,31 @@ mod tests {
             ok.with_total_slots(0).validate(),
             Err(ChartsError::InvalidTotalSlots { slots: 0 })
         ));
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                ok.with_downsample(SparklineDownsample::Lttb {
+                    min_spacing_px: bad
+                })
+                .validate(),
+                Err(ChartsError::InvalidPositiveValue {
+                    field: "downsample_min_spacing_px",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                ok.with_downsample(SparklineDownsample::MinMax { bucket_px: bad })
+                    .validate(),
+                Err(ChartsError::InvalidPositiveValue {
+                    field: "downsample_bucket_px",
+                    ..
+                })
+            ));
+        }
+        assert!(
+            ok.with_downsample(SparklineDownsample::None)
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -770,14 +992,144 @@ mod tests {
         let width = 100.0;
         let (_, denom) = slot_denom(values.len(), None);
         let mut emitted = Vec::new();
-        for_each_run_point(&values, 0..values.len(), denom, width, |idx, val| {
-            emitted.push((idx, val));
-        });
+        for_each_run_point(
+            &values,
+            0..values.len(),
+            denom,
+            width,
+            SparklineDownsample::MinMax { bucket_px: 1.0 },
+            |idx, val| {
+                emitted.push((idx, val));
+            },
+        );
 
         assert!(emitted.len() <= (width.ceil() as usize) * 4);
         assert!(emitted.iter().any(|&(i, v)| i == 250 && v == 99.0));
         assert!(emitted.iter().any(|&(i, v)| i == 750 && v == -42.0));
         assert!(emitted.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn lttb_respects_total_slots_and_preserves_shape() {
+        let mut values = vec![10.0_f64; 160];
+        values[45] = 28.0;
+        values[115] = -6.0;
+        let width = 108.0;
+        let (_, denom) = slot_denom(values.len(), Some(240));
+        let mut emitted = Vec::new();
+        for_each_run_point(
+            &values,
+            0..values.len(),
+            denom,
+            width,
+            SparklineDownsample::Lttb {
+                min_spacing_px: 2.5,
+            },
+            |idx, val| emitted.push((idx, val)),
+        );
+        // 159 / 239 * 108 ≈ 71.8px -> floor(71.8 / 2.5) + 1 = 29 vertices.
+        assert_eq!(emitted.len(), 29);
+        assert_eq!(emitted.first().copied(), Some((0, 10.0)));
+        assert_eq!(emitted.last().copied(), Some((159, 10.0)));
+        assert!(emitted.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(emitted.iter().any(|&(_, v)| v == 28.0));
+        assert!(emitted.iter().any(|&(_, v)| v == -6.0));
+    }
+
+    #[test]
+    fn lttb_handles_short_flat_target2_gaps_and_extreme_values() {
+        // run.len() <= target emits verbatim.
+        let short = [1.0, 2.0, 3.0, 4.0];
+        let mut out = Vec::new();
+        for_each_run_point(
+            &short,
+            0..short.len(),
+            3.0,
+            100.0,
+            SparklineDownsample::Lttb {
+                min_spacing_px: 2.5,
+            },
+            |i, v| out.push((i, v)),
+        );
+        assert_eq!(out, vec![(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)]);
+
+        // target == 2 emits exact endpoints only.
+        let many = vec![5.0; 50];
+        out.clear();
+        for_each_run_point(
+            &many,
+            0..many.len(),
+            49.0,
+            2.0,
+            SparklineDownsample::Lttb {
+                min_spacing_px: 10.0,
+            },
+            |i, v| out.push((i, v)),
+        );
+        assert_eq!(out, vec![(0, 5.0), (49, 5.0)]);
+
+        // Flat values remain strictly ordered and preserve endpoints.
+        out.clear();
+        for_each_run_point(
+            &many,
+            0..many.len(),
+            49.0,
+            50.0,
+            SparklineDownsample::Lttb {
+                min_spacing_px: 5.0,
+            },
+            |i, v| out.push((i, v)),
+        );
+        assert_eq!(out.first().copied(), Some((0, 5.0)));
+        assert_eq!(out.last().copied(), Some((49, 5.0)));
+        assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // Extreme finite values must not overflow or panic.
+        let mut extreme = vec![0.0_f64; 80];
+        extreme[20] = f64::MAX;
+        extreme[55] = -f64::MAX;
+        out.clear();
+        for_each_run_point(
+            &extreme,
+            0..extreme.len(),
+            79.0,
+            60.0,
+            SparklineDownsample::Lttb {
+                min_spacing_px: 3.0,
+            },
+            |i, v| out.push((i, v)),
+        );
+        assert!(out.iter().any(|&(_, v)| v == f64::MAX));
+        assert!(out.iter().any(|&(_, v)| v == -f64::MAX));
+        assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // SparklineDownsample::None emits every point verbatim.
+        out.clear();
+        for_each_run_point(
+            &many,
+            0..many.len(),
+            49.0,
+            10.0,
+            SparklineDownsample::None,
+            |i, v| out.push((i, v)),
+        );
+        assert_eq!(out.len(), 50);
+
+        // MinMax triggers properly under total_slots and preserves extremes.
+        let mut partial = vec![10.0_f64; 160];
+        partial[80] = 44.0;
+        out.clear();
+        let (_, p_denom) = slot_denom(partial.len(), Some(240));
+        for_each_run_point(
+            &partial,
+            0..partial.len(),
+            p_denom,
+            108.0,
+            SparklineDownsample::MinMax { bucket_px: 1.0 },
+            |i, v| out.push((i, v)),
+        );
+        assert!(out.len() < partial.len());
+        assert!(out.iter().any(|&(i, v)| i == 80 && v == 44.0));
     }
 
     #[test]
@@ -838,9 +1190,16 @@ mod tests {
         let mut run_pts = Vec::new();
         for run in runs {
             let mut pts = Vec::new();
-            for_each_run_point(&values, run, denom, width, |idx, val| {
-                pts.push((idx, val));
-            });
+            for_each_run_point(
+                &values,
+                run,
+                denom,
+                width,
+                SparklineDownsample::MinMax { bucket_px: 1.0 },
+                |idx, val| {
+                    pts.push((idx, val));
+                },
+            );
             run_pts.push(pts);
         }
         assert!(run_pts[0].iter().any(|&(i, v)| i == 20 && v == 50.0));
@@ -875,13 +1234,26 @@ mod tests {
             .with_padding(0.12)
             .with_value_range(90.0, 110.0)
             .with_reference_line(100.0, ref_line)
-            .with_total_slots(240);
+            .with_total_slots(240)
+            .with_downsample(SparklineDownsample::MinMax { bucket_px: 1.5 });
         let json = serde_json::to_string(&style).unwrap();
         let decoded: SparklineStyle = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, style);
 
+        let none_json = serde_json::to_string(&SparklineDownsample::None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SparklineDownsample>(&none_json).unwrap(),
+            SparklineDownsample::None
+        );
+
         let default_decoded: SparklineStyle = serde_json::from_str("{}").unwrap();
         assert_eq!(default_decoded, SparklineStyle::default());
+        assert_eq!(
+            default_decoded.downsample,
+            SparklineDownsample::Lttb {
+                min_spacing_px: DEFAULT_DOWNSAMPLE_SPACING_PX
+            }
+        );
     }
 
     struct SmokeView {

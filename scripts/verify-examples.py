@@ -1055,18 +1055,22 @@ def run_watchlist_sparklines(session: DriverSession, shots: ShotRecorder) -> Non
     session.find_bounds("watchlist-host")
     shots.capture(session, "01_initial.png")
 
+    session.click_id("toggle-sample")
+    shots.capture(session, "02_minmax.png")
+    shots.assert_changed("01_initial.png", "02_minmax.png", require_any_diff=True)
+
     session.click_id("toggle-trend")
-    shots.capture(session, "02_green_up.png")
-    shots.assert_changed("01_initial.png", "02_green_up.png", min_diff_ratio=0.005)
+    shots.capture(session, "03_green_up.png")
+    shots.assert_changed("02_minmax.png", "03_green_up.png", min_diff_ratio=0.005)
 
     session.click_id("toggle-ref")
     session.click_id("toggle-intraday")
-    shots.capture(session, "03_toggled_options.png")
-    shots.assert_changed("02_green_up.png", "03_toggled_options.png", min_diff_ratio=0.002)
+    shots.capture(session, "04_toggled_options.png")
+    shots.assert_changed("03_green_up.png", "04_toggled_options.png", min_diff_ratio=0.002)
 
     session.click_id("toggle-theme")
-    shots.capture(session, "04_light.png")
-    shots.assert_changed("03_toggled_options.png", "04_light.png", min_diff_ratio=0.20)
+    shots.capture(session, "05_light.png")
+    shots.assert_changed("04_toggled_options.png", "05_light.png", min_diff_ratio=0.20)
 
 
 def run_bar_replay(session: DriverSession, shots: ShotRecorder) -> None:
