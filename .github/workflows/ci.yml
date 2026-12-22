@@ -53,7 +53,7 @@ jobs:
         shell: bash
         run: |
           cargo test -p gpui-klinechart-charts --no-default-features
-          for feat in sparkline serde; do
+          for feat in sparkline treemap equity depth heatmap term-structure serde; do
             cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
           done
       - name: Doc tests

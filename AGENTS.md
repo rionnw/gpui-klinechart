@@ -23,8 +23,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `VolumeProfilePrimitive`, `CrosshairActionPrimitive`, plus `ShapesPrimitive` /
   `DrawingTool` / `ShapesInteractionHelper` and `TradingPrimitive`).
 - `gpui-klinechart-charts`: standalone companion financial charts outside
-  `KLineChart` (feature-gated `sparkline`, ready for future `treemap`/`depth`;
-  shares `Color`, `LineStyle`, and `TrendPalette` from `gpui-klinechart`).
+  `KLineChart` (feature-gated `sparkline`, `treemap`, `equity`, `depth`,
+  `heatmap`, `term-structure`, shared `DivergingColorScale`; reuses `Color`,
+  `LineStyle`, `TrendPalette`, `ValueFormatter`, and `gpui_klinechart::core`).
 - `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
   walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
   error semantics), `ValueSeries`, `align_timestamps_to_base`,
@@ -98,10 +99,29 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
 - `crates/gpui-klinechart-overlays/examples/bar_replay.rs`: pure host-side bar
   replay workbench (`Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,
   `TrendPalette`, `fit_content`, indicators, and `LegendPrimitive`).
+- `crates/gpui-klinechart-overlays/examples/intraday_timesharing.rs`: zero-
+  kernel-change 1m intraday area time-sharing composition (`Vwap`, `Volume`,
+  `PriceLinePrimitive` `"Prev Close"`, `LegendPrimitive`, `Price / Chg %`
+  scale toggle, and deterministic `step-live`).
 - `crates/gpui-klinechart-charts/examples/watchlist_sparklines.rs`: broker-style
   watchlist table using stateless `sparkline(...)` with alpha-0 transparent
   gradient blending across zebra and highlighted rows, `TrendPalette` Red-Up/
   Green-Up toggle, `reference_line`, `total_slots`, `NaN` gaps, and flat rows.
+- `crates/gpui-klinechart-charts/examples/market_treemap.rs`: squarified
+  market-cap treemap (`TreemapChart`, 4-level LOD labels, sector headers,
+  click-to-drill-down with breadcrumbs, hover tooltip, theme/trend toggles).
+- `crates/gpui-klinechart-charts/examples/equity_curve.rs`: quantitative
+  backtest curve (`EquityCurveChart`, zero-baseline split fill, benchmark &
+  excess alpha, linked underwater drawdown, max-DD band, drag-to-measure).
+- `crates/gpui-klinechart-charts/examples/orderbook_depth.rs`: L2 order-book
+  market depth (`DepthChart`, stepped bid/ask curves, Qty/Notional toggle,
+  spread pill, equidistant mirror hover comparison).
+- `crates/gpui-klinechart-charts/examples/returns_heatmap.rs`: 5-year returns
+  heatmap (`ReturnsHeatmapChart`, monthly compounded grid + YTD and daily
+  calendar modes, shared `DivergingColorScale`).
+- `crates/gpui-klinechart-charts/examples/term_structure.rs`: yield curve,
+  futures term structure, and options IV smile (`TermStructureChart`,
+  Fritsch–Carlson monotone cubic spline, spread fill, `reference_x`).
 
 Keep documentation minimal and practical; do not add governance/process files
 or long design docs unless explicitly requested.
@@ -180,7 +200,8 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
     `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`,
     `band-fill`, `volume-profile`, `crosshair-action`).
   - `gpui-klinechart-charts`: standalone companion financial charts outside
-    `KLineChart` (`sparkline`; future `treemap`/`depth`).
+    `KLineChart` (`sparkline`, `treemap`, `equity`, `depth`, `heatmap`,
+    `term-structure`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
@@ -297,14 +318,14 @@ for feat in background watermark legend price-line marks shapes trading extremes
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
 cargo test -p gpui-klinechart-charts --no-default-features
-for feat in sparkline serde; do
+for feat in sparkline treemap equity depth heatmap term-structure serde; do
   cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
 done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py
 python3 scripts/verify-examples.py              # 8 core interactive GUI examples + GPU screenshots
-python3 scripts/verify-examples.py --suite all  # all 20 examples (18 GUI + 2 CLI; screenshots skipped on Windows)
+python3 scripts/verify-examples.py --suite all  # all 26 examples (24 GUI + 2 CLI; screenshots skipped on Windows)
 ```
 
 - Add unit tests for new behavior, error paths, and incremental-vs-rebuild

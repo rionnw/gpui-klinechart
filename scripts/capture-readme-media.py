@@ -310,6 +310,36 @@ def capture_annotations_and_bands(binary: pathlib.Path) -> None:
         _capture_png("annotations_and_bands", session, "annotations-and-bands.png", width=1200)
 
 
+def capture_market_treemap(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 740), timeout_s=30.0) as session:
+        session.find_bounds("treemap-chart-host")
+        _capture_png("market_treemap", session, "market-treemap.png", width=1200)
+
+
+def capture_equity_curve(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 740), timeout_s=30.0) as session:
+        session.find_bounds("toggle-theme")
+        _capture_png("equity_curve", session, "equity-curve.png", width=1200)
+
+
+def capture_orderbook_depth(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 720), timeout_s=30.0) as session:
+        session.find_bounds("toggle-theme")
+        _capture_png("orderbook_depth", session, "orderbook-depth.png", width=1200)
+
+
+def capture_returns_heatmap(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 620), timeout_s=30.0) as session:
+        session.find_bounds("heatmap-chart-host")
+        _capture_png("returns_heatmap", session, "returns-heatmap.png", width=1200)
+
+
+def capture_term_structure(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 720), timeout_s=30.0) as session:
+        session.find_bounds("toggle-theme")
+        _capture_png("term_structure", session, "term-structure.png", width=1200)
+
+
 TASKS: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
     ("hero", "full_kline", capture_hero),
     ("drawing", "drawing_tools", capture_drawing_tools),
@@ -318,6 +348,11 @@ TASKS: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
     ("volume_profile", "volume_profile", capture_volume_profile),
     ("watchlist", "watchlist_sparklines", capture_watchlist_sparklines),
     ("annotations", "annotations_and_bands", capture_annotations_and_bands),
+    ("treemap", "market_treemap", capture_market_treemap),
+    ("equity", "equity_curve", capture_equity_curve),
+    ("depth", "orderbook_depth", capture_orderbook_depth),
+    ("heatmap", "returns_heatmap", capture_returns_heatmap),
+    ("term_structure", "term_structure", capture_term_structure),
 ]
 
 
