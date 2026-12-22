@@ -1589,6 +1589,674 @@ mod shapes_rfc_tests {
         .unwrap();
     }
 
+    #[gpui_kit::test]
+    fn shapes_recorded_edit_methods_undo_redo_drag_draft_and_edge_cases(cx: &mut TestAppContext) {
+        let bars = sample_bars();
+        let dummy_prim = Rc::new(RefCell::new(
+            ShapesPrimitive::try_new(PaneId::Main).unwrap(),
+        ));
+        let event_template = Rc::new(RefCell::new(None::<ChartPointerEvent>));
+        let tpl_cb = event_template.clone();
+        let prim_id = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            let mut pid = None;
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                pid = Some(
+                    chart
+                        .try_add_primitive(Box::new(dummy_prim.clone()), cx)
+                        .unwrap(),
+                );
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if tpl_cb.borrow().is_none() {
+                        *tpl_cb.borrow_mut() = Some(ev.clone());
+                    }
+                    PointerAction::Propagate
+                })));
+            });
+            (chart, pid.unwrap())
+        });
+        let (chart, prim_id) = prim_id;
+        let w_chart = chart.clone();
+        let window = cx.open_window(size(px(800.0), px(480.0)), move |_, _| Host {
+            chart: w_chart,
+        });
+        let win: gpui_kit::AnyWindowHandle = window.into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_move(point(px(200.0), px(200.0)), None, cx);
+        })
+        .unwrap();
+        let tpl = event_template
+            .borrow()
+            .clone()
+            .expect("captured real ChartPointerEvent");
+        let mk_ev = |kind: PointerEventKind,
+                     button: Option<MouseButton>,
+                     ts: Option<i64>,
+                     price: Option<f64>,
+                     hit: Option<&str>| {
+            let mut ev = tpl.clone();
+            ev.kind = kind;
+            ev.button = button;
+            ev.pane = Some(PaneId::Main);
+            ev.timestamp = ts;
+            ev.value = price;
+            ev.hit = hit.map(|h| (prim_id, PrimitiveHit::new(h.to_owned(), None)));
+            ev
+        };
+
+        let mut shapes = ShapesPrimitive::try_new(PaneId::Main).unwrap();
+        let mut helper = ShapesInteractionHelper::new();
+        let missing = shapes
+            .try_add(ShapeEntity::new(ShapeKind::HorizontalLine { price: 1.0 }))
+            .unwrap();
+        let _ = shapes.remove(missing);
+
+        // Seed initial selection so we can verify try_add_recorded/try_mutate_recorded/duplicate_recorded
+        // do not alter shapes.selected().
+        let initial = shapes
+            .try_add_selected(ShapeEntity::new(ShapeKind::HorizontalLine { price: 90.0 }))
+            .unwrap();
+        assert_eq!(shapes.selected(), Some(initial));
+
+        // 1. try_add_recorded: valid (including locked) and invalid (atomic).
+        let locked_line = ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 })
+            .with_locked(true)
+            .with_style(ShapeStyle::default().with_label("L1"));
+        let (id1, add_out) = helper
+            .try_add_recorded(&mut shapes, locked_line.clone())
+            .unwrap();
+        assert_eq!(add_out.action, PointerAction::Consume);
+        assert_eq!(add_out.created, Some(id1));
+        assert_eq!(add_out.modified, None);
+        assert_eq!(add_out.deleted, None);
+        assert_eq!(add_out.selection_changed, None);
+        assert_eq!(add_out.tool_changed_to, None);
+        assert_eq!(shapes.selected(), Some(initial));
+        assert!(helper.can_undo());
+        assert!(!helper.can_redo());
+
+        // Undo then check redo is preserved across failed try_add_recorded.
+        assert!(helper.undo(&mut shapes));
+        assert!(shapes.get(id1).is_none());
+        assert!(helper.can_redo());
+
+        let invalid_add = helper.try_add_recorded(
+            &mut shapes,
+            ShapeEntity::new(ShapeKind::HorizontalLine { price: f64::NAN }),
+        );
+        assert!(matches!(
+            invalid_add,
+            Err(OverlayError::InvalidFiniteValue {
+                field: "horizontal_line.price",
+                ..
+            })
+        ));
+        assert!(helper.can_redo());
+        assert!(helper.redo(&mut shapes));
+        assert_eq!(shapes.get(id1), Some(&locked_line));
+
+        // 2. try_mutate_recorded: normal edit (even when locked), no-op, missing ID, validation error.
+        let mut_out = helper
+            .try_mutate_recorded(&mut shapes, id1, |e| {
+                let _ = e.set_horizontal_price(105.0);
+            })
+            .unwrap();
+        assert_eq!(mut_out.action, PointerAction::Consume);
+        assert_eq!(mut_out.modified, Some(id1));
+        assert_eq!(mut_out.created, None);
+        assert_eq!(mut_out.deleted, None);
+        assert_eq!(shapes.get(id1).unwrap().horizontal_price(), Some(105.0));
+
+        // Undo mutation to populate redo stack, then verify no-op does not push undo or clear redo.
+        assert!(helper.undo(&mut shapes));
+        assert_eq!(shapes.get(id1).unwrap().horizontal_price(), Some(100.0));
+        assert!(helper.can_redo());
+
+        let noop_out = helper
+            .try_mutate_recorded(&mut shapes, id1, |_| {})
+            .unwrap();
+        assert_eq!(noop_out, ShapeInteractionOutcome::default());
+        assert!(helper.can_redo());
+
+        // Missing ID returns ShapeNotFound without calling closure or clearing redo.
+        let called = Cell::new(false);
+        let missing_err = helper.try_mutate_recorded(&mut shapes, missing, |_| {
+            called.set(true);
+        });
+        assert_eq!(
+            missing_err,
+            Err(OverlayError::ShapeNotFound { shape_id: missing })
+        );
+        assert!(!called.get());
+        assert!(helper.can_redo());
+
+        // Validation error on try_mutate_recorded leaves shape and redo intact.
+        let bad_mut = helper.try_mutate_recorded(&mut shapes, id1, |e| {
+            e.style.width = -1.0;
+        });
+        assert!(matches!(
+            bad_mut,
+            Err(OverlayError::InvalidPositiveValue {
+                field: "shape.width",
+                ..
+            })
+        ));
+        assert_eq!(shapes.get(id1).unwrap().horizontal_price(), Some(100.0));
+        assert_eq!(shapes.get(id1).unwrap().style.width, 1.5);
+        assert!(helper.can_redo());
+
+        // Redo brings mutation back.
+        assert!(helper.redo(&mut shapes));
+        assert_eq!(shapes.get(id1).unwrap().horizontal_price(), Some(105.0));
+
+        // 3. duplicate_recorded: works on locked shape, keeps selection, supports undo/redo.
+        shapes.set_selected(Some(initial));
+        let (dup_id, dup_out) = helper.duplicate_recorded(&mut shapes, id1).unwrap();
+        assert_ne!(dup_id, id1);
+        assert_eq!(dup_out.action, PointerAction::Consume);
+        assert_eq!(dup_out.created, Some(dup_id));
+        assert_eq!(dup_out.selection_changed, None);
+        assert_eq!(shapes.selected(), Some(initial));
+        assert_eq!(shapes.get(dup_id), shapes.get(id1));
+
+        assert!(helper.undo(&mut shapes));
+        assert!(shapes.get(dup_id).is_none());
+        assert!(shapes.get(id1).is_some());
+        assert!(helper.redo(&mut shapes));
+        assert_eq!(shapes.get(dup_id), shapes.get(id1));
+
+        // Missing ID returns None without clearing redo.
+        assert!(helper.undo(&mut shapes));
+        assert!(helper.can_redo());
+        assert_eq!(helper.duplicate_recorded(&mut shapes, missing), None);
+        assert!(helper.can_redo());
+
+        // 4. remove_recorded: missing returns None; selected emits selection_changed = Some(None);
+        //    locked shapes are still removable programmatically; undo restores exact ShapeId.
+        assert_eq!(helper.remove_recorded(&mut shapes, missing), None);
+        assert!(helper.can_redo());
+
+        shapes.set_selected(Some(id1));
+        let rem_out = helper.remove_recorded(&mut shapes, id1).unwrap();
+        assert_eq!(rem_out.action, PointerAction::Consume);
+        assert_eq!(rem_out.deleted, Some(id1));
+        assert_eq!(rem_out.selection_changed, Some(None));
+        assert!(shapes.get(id1).is_none());
+
+        assert!(helper.undo(&mut shapes));
+        assert_eq!(shapes.get(id1).unwrap().horizontal_price(), Some(105.0));
+        assert!(helper.redo(&mut shapes));
+        assert!(shapes.get(id1).is_none());
+
+        // 5. Active drag interactions:
+        //    (a) validation error preserves active drag, shape, and redo stack.
+        //    (b) try_mutate_recorded returning to pre-drag snapshot clears drag without pushing undo.
+        //    (c) try_mutate_recorded to new value clears drag and undo restores PRE-drag snapshot.
+        //    (d) remove_recorded during drag clears drag and undo restores PRE-drag snapshot.
+        let drag_orig = ShapeEntity::new(ShapeKind::HorizontalLine { price: 120.0 });
+        let (drag_id, _) = helper
+            .try_add_recorded(&mut shapes, drag_orig.clone())
+            .unwrap();
+        let drag_body = format!("shape:{}:body", drag_id.get());
+        let start_drag = |helper: &mut ShapesInteractionHelper,
+                          shapes: &mut ShapesPrimitive,
+                          moved_price: f64| {
+            let down = helper.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Down,
+                    Some(MouseButton::Left),
+                    Some(100),
+                    Some(120.0),
+                    Some(&drag_body),
+                ),
+                shapes,
+                None,
+                None,
+            );
+            assert_eq!(down.action, PointerAction::Consume);
+            let mv = helper.handle_pointer_event_outcome(
+                &mk_ev(
+                    PointerEventKind::Move,
+                    Some(MouseButton::Left),
+                    Some(100),
+                    Some(moved_price),
+                    None,
+                ),
+                shapes,
+                None,
+                None,
+            );
+            assert_eq!(mv.action, PointerAction::Consume);
+            assert!(helper.is_dragging());
+            assert_eq!(
+                shapes.get(drag_id).unwrap().horizontal_price(),
+                Some(moved_price)
+            );
+        };
+
+        // (a) + (b): revert back to pre-drag snapshot preserves redo and does not push undo.
+        assert!(helper.undo(&mut shapes));
+        assert!(helper.redo(&mut shapes));
+        // Create a redo entry so we can verify redo survives error and revert-to-initial.
+        let _ = helper
+            .try_mutate_recorded(&mut shapes, drag_id, |e| {
+                let _ = e.set_horizontal_price(121.0);
+            })
+            .unwrap();
+        assert!(helper.undo(&mut shapes));
+        assert!(helper.can_redo());
+        start_drag(&mut helper, &mut shapes, 130.0);
+
+        assert!(matches!(
+            helper.try_mutate_recorded(&mut shapes, drag_id, |e| {
+                e.style.width = f32::NAN;
+            }),
+            Err(OverlayError::InvalidPositiveValue {
+                field: "shape.width",
+                ..
+            })
+        ));
+        assert!(helper.is_dragging());
+        assert_eq!(shapes.get(drag_id).unwrap().horizontal_price(), Some(130.0));
+        assert!(helper.can_redo());
+
+        let revert_out = helper
+            .try_mutate_recorded(&mut shapes, drag_id, |e| {
+                let _ = e.set_horizontal_price(120.0);
+            })
+            .unwrap();
+        assert_eq!(revert_out.action, PointerAction::Consume);
+        assert_eq!(revert_out.modified, None);
+        assert!(!helper.is_dragging());
+        assert!(helper.can_redo());
+
+        // (c): mutate to new value during drag -> undo restores 120.0 (pre-drag), not 135.0.
+        start_drag(&mut helper, &mut shapes, 135.0);
+        let drag_mut_out = helper
+            .try_mutate_recorded(&mut shapes, drag_id, |e| {
+                let _ = e.set_horizontal_price(140.0);
+            })
+            .unwrap();
+        assert_eq!(drag_mut_out.action, PointerAction::Consume);
+        assert_eq!(drag_mut_out.modified, Some(drag_id));
+        assert!(!helper.is_dragging());
+        assert!(!helper.can_redo());
+        assert!(helper.undo(&mut shapes));
+        assert_eq!(shapes.get(drag_id).unwrap().horizontal_price(), Some(120.0));
+        assert!(helper.redo(&mut shapes));
+        assert_eq!(shapes.get(drag_id).unwrap().horizontal_price(), Some(140.0));
+
+        // Reset drag_id back to 120.0 for (d).
+        assert!(helper.undo(&mut shapes));
+        assert_eq!(shapes.get(drag_id).unwrap().horizontal_price(), Some(120.0));
+        start_drag(&mut helper, &mut shapes, 150.0);
+        let drag_rem_out = helper.remove_recorded(&mut shapes, drag_id).unwrap();
+        assert_eq!(drag_rem_out.action, PointerAction::Consume);
+        assert_eq!(drag_rem_out.deleted, Some(drag_id));
+        assert_eq!(drag_rem_out.selection_changed, Some(None));
+        assert!(!helper.is_dragging());
+        assert!(shapes.get(drag_id).is_none());
+        assert!(helper.undo(&mut shapes));
+        assert_eq!(shapes.get(drag_id).unwrap().horizontal_price(), Some(120.0));
+
+        // 6. Uncommitted draft interactions:
+        //    keep a redo entry alive to prove draft mutations/removals/duplicates leave redo untouched.
+        assert!(helper.undo(&mut shapes));
+        assert!(helper.can_redo());
+
+        helper.set_tool(DrawingTool::TrendLine, &mut shapes);
+        let _ = helper.handle_pointer_event_outcome(
+            &mk_ev(
+                PointerEventKind::Down,
+                Some(MouseButton::Left),
+                Some(1_000),
+                Some(100.0),
+                None,
+            ),
+            &mut shapes,
+            None,
+            None,
+        );
+        let draft_id = helper.draft_shape_id().expect("active trendline draft");
+        assert!(helper.is_placing());
+        assert_eq!(shapes.selected(), Some(draft_id));
+
+        // duplicate_recorded rejects uncommitted draft.
+        assert_eq!(helper.duplicate_recorded(&mut shapes, draft_id), None);
+        assert!(helper.can_redo());
+
+        // try_mutate_recorded on invalid draft fails atomically.
+        assert!(matches!(
+            helper.try_mutate_recorded(&mut shapes, draft_id, |e| {
+                e.style.width = 0.0;
+            }),
+            Err(OverlayError::InvalidPositiveValue {
+                field: "shape.width",
+                ..
+            })
+        ));
+        assert!(helper.is_placing());
+        assert!(helper.can_redo());
+
+        // try_mutate_recorded on valid draft mutates without recording undo or clearing redo.
+        let draft_mut = helper
+            .try_mutate_recorded(&mut shapes, draft_id, |e| {
+                e.set_label_text(Some("Draft".to_owned()));
+            })
+            .unwrap();
+        assert_eq!(draft_mut, ShapeInteractionOutcome::default());
+        assert_eq!(shapes.get(draft_id).unwrap().label_text(), Some("Draft"));
+        assert!(helper.can_redo());
+
+        // remove_recorded cancels placement, deletes draft, leaves redo intact, and reports deleted: None.
+        let draft_rem = helper.remove_recorded(&mut shapes, draft_id).unwrap();
+        assert_eq!(draft_rem.action, PointerAction::Consume);
+        assert_eq!(draft_rem.deleted, None);
+        assert_eq!(draft_rem.selection_changed, Some(None));
+        assert_eq!(draft_rem.tool_changed_to, None);
+        assert_eq!(helper.tool(), DrawingTool::TrendLine);
+        assert!(!helper.is_placing());
+        assert_eq!(helper.draft_shape_id(), None);
+        assert!(shapes.get(draft_id).is_none());
+        assert!(helper.can_redo());
+    }
+
+    #[test]
+    fn shape_metadata_and_effective_fill_color_cover_all_variants() {
+        let a = ShapeAnchor::new(100, 100.0);
+        let b_up = ShapeAnchor::new(200, 120.0);
+        let b_flat = ShapeAnchor::new(200, 100.0);
+        let b_down = ShapeAnchor::new(200, 80.0);
+        let c = ShapeAnchor::new(300, 110.0);
+        let explicit_fill = Color::rgba(0x11, 0x22, 0x33, 200);
+        let custom_stroke = Color::rgba(0xAA, 0x55, 0x22, 200);
+
+        let all_cases = vec![
+            (
+                "TrendLine",
+                ShapeKind::TrendLine {
+                    start: a,
+                    end: b_up,
+                    extend_left: false,
+                    extend_right: false,
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "HorizontalRay",
+                ShapeKind::HorizontalRay { anchor: a },
+                false,
+                false,
+                true,
+            ),
+            (
+                "HorizontalLine",
+                ShapeKind::HorizontalLine { price: 100.0 },
+                false,
+                false,
+                true,
+            ),
+            (
+                "VerticalLine",
+                ShapeKind::VerticalLine { timestamp: 100 },
+                false,
+                false,
+                true,
+            ),
+            (
+                "Rect",
+                ShapeKind::Rect {
+                    start: a,
+                    end: b_up,
+                    fill_color: None,
+                    border_color: None,
+                    border_width: 1.5,
+                },
+                true,
+                true,
+                true,
+            ),
+            (
+                "ParallelChannel",
+                ShapeKind::parallel_channel(a, b_up, 5.0),
+                true,
+                true,
+                true,
+            ),
+            (
+                "FibRetracement",
+                ShapeKind::fib_retracement(a, b_up),
+                false,
+                true,
+                false,
+            ),
+            (
+                "FibExtension",
+                ShapeKind::fib_extension(a, b_up, c),
+                false,
+                true,
+                false,
+            ),
+            (
+                "TextCallout",
+                ShapeKind::TextCallout {
+                    anchor: a,
+                    text: "Note".to_owned(),
+                    fill_color: None,
+                },
+                true,
+                false,
+                true,
+            ),
+            (
+                "PriceDateRange",
+                ShapeKind::price_date_range(a, b_up),
+                true,
+                true,
+                false,
+            ),
+            (
+                "RiskReward",
+                ShapeKind::long_position(a, c, b_up),
+                false,
+                true,
+                true,
+            ),
+            ("Arrow", ShapeKind::arrow(a, b_up), false, false, true),
+            (
+                "Polyline",
+                ShapeKind::polyline(vec![a, b_up]),
+                false,
+                false,
+                true,
+            ),
+        ];
+
+        assert_eq!(all_cases.len(), 13);
+        let dark = ChartStyle::dark();
+        let light = ChartStyle::light();
+
+        for (name, kind, exp_fill, exp_alpha, exp_label) in all_cases {
+            assert_eq!(kind.supports_fill(), exp_fill, "{name} supports_fill");
+            assert_eq!(
+                kind.supports_fill_alpha(),
+                exp_alpha,
+                "{name} supports_fill_alpha"
+            );
+            assert_eq!(kind.supports_label(), exp_label, "{name} supports_label");
+
+            let mut entity = ShapeEntity::new(kind).with_style(
+                ShapeStyle::default()
+                    .with_color(custom_stroke)
+                    .with_fill_alpha(90),
+            );
+            assert_eq!(entity.supports_fill(), exp_fill, "{name} entity fill");
+            assert_eq!(
+                entity.supports_fill_alpha(),
+                exp_alpha,
+                "{name} entity fill_alpha"
+            );
+            assert_eq!(entity.supports_label(), exp_label, "{name} entity label");
+            assert_eq!(
+                entity.set_fill_color(Some(explicit_fill)),
+                exp_fill,
+                "{name} set_fill_color matches supports_fill"
+            );
+            if !exp_fill {
+                assert_eq!(entity.effective_fill_color(&dark), None, "{name} dark");
+                assert_eq!(entity.effective_fill_color(&light), None, "{name} light");
+            } else {
+                assert!(entity.effective_fill_color(&dark).is_some(), "{name} dark");
+                assert!(
+                    entity.effective_fill_color(&light).is_some(),
+                    "{name} light"
+                );
+            }
+        }
+
+        for style in [&dark, &light] {
+            // Rect: default multiplies fallback alpha by 0.18.
+            let rect_default = ShapeEntity::new(ShapeKind::Rect {
+                start: a,
+                end: b_up,
+                fill_color: None,
+                border_color: None,
+                border_width: 1.5,
+            });
+            assert_eq!(
+                rect_default.effective_fill_color(style),
+                Some(
+                    style
+                        .text
+                        .with_alpha((f32::from(style.text.a()) * 0.18).round() as u8)
+                )
+            );
+            let rect_styled = rect_default
+                .clone()
+                .with_style(ShapeStyle::default().with_color(custom_stroke));
+            assert_eq!(
+                rect_styled.effective_fill_color(style),
+                Some(custom_stroke.with_alpha((200.0_f32 * 0.18).round() as u8))
+            );
+            let rect_alpha_override = rect_default
+                .clone()
+                .with_style(ShapeStyle::default().with_fill_alpha(77));
+            assert_eq!(
+                rect_alpha_override.effective_fill_color(style),
+                Some(style.text.with_alpha(77))
+            );
+            let mut rect_explicit = rect_default;
+            assert!(rect_explicit.set_fill_color(Some(explicit_fill)));
+            assert_eq!(
+                rect_explicit.effective_fill_color(style),
+                Some(explicit_fill)
+            );
+            rect_explicit.style.fill_alpha = Some(55);
+            assert_eq!(
+                rect_explicit.effective_fill_color(style),
+                Some(explicit_fill.with_alpha(55))
+            );
+
+            // ParallelChannel: default multiplies fallback alpha by 0.14.
+            let chan_default = ShapeEntity::new(ShapeKind::parallel_channel(a, b_up, 5.0));
+            assert_eq!(
+                chan_default.effective_fill_color(style),
+                Some(
+                    style
+                        .text
+                        .with_alpha((f32::from(style.text.a()) * 0.14).round() as u8)
+                )
+            );
+            let mut chan_custom =
+                chan_default.with_style(ShapeStyle::default().with_color(custom_stroke));
+            assert_eq!(
+                chan_custom.effective_fill_color(style),
+                Some(custom_stroke.with_alpha((200.0_f32 * 0.14).round() as u8))
+            );
+            chan_custom.style.fill_alpha = Some(42);
+            assert_eq!(
+                chan_custom.effective_fill_color(style),
+                Some(custom_stroke.with_alpha(42))
+            );
+            assert!(chan_custom.set_fill_color(Some(explicit_fill)));
+            assert_eq!(
+                chan_custom.effective_fill_color(style),
+                Some(explicit_fill.with_alpha(42))
+            );
+
+            // TextCallout: ignores fill_alpha completely.
+            let callout_default = ShapeEntity::new(ShapeKind::TextCallout {
+                anchor: a,
+                text: "Hi".to_owned(),
+                fill_color: None,
+            })
+            .with_style(ShapeStyle::default().with_fill_alpha(12));
+            assert_eq!(
+                callout_default.effective_fill_color(style),
+                Some(style.panel_background)
+            );
+            let mut callout_explicit = callout_default;
+            assert!(callout_explicit.set_fill_color(Some(explicit_fill)));
+            assert_eq!(
+                callout_explicit.effective_fill_color(style),
+                Some(explicit_fill)
+            );
+
+            // PriceDateRange: semantic up/down/flat with non-multiplied default alpha 0.16.
+            let mut translucent_style = style.clone();
+            translucent_style.up_candle = style.up_candle.with_alpha(128);
+            translucent_style.down_candle = style.down_candle.with_alpha(100);
+            let expected_alpha = (0.16_f32 * 255.0).round() as u8;
+
+            let pdr_up = ShapeEntity::new(ShapeKind::price_date_range(a, b_up));
+            assert_eq!(
+                pdr_up.effective_fill_color(&translucent_style),
+                Some(translucent_style.up_candle.with_alpha(expected_alpha))
+            );
+            let pdr_flat = ShapeEntity::new(ShapeKind::price_date_range(a, b_flat));
+            assert_eq!(
+                pdr_flat.effective_fill_color(&translucent_style),
+                Some(translucent_style.up_candle.with_alpha(expected_alpha))
+            );
+            let pdr_down = ShapeEntity::new(ShapeKind::price_date_range(a, b_down));
+            assert_eq!(
+                pdr_down.effective_fill_color(&translucent_style),
+                Some(translucent_style.down_candle.with_alpha(expected_alpha))
+            );
+            let pdr_color = pdr_down
+                .clone()
+                .with_style(ShapeStyle::default().with_color(custom_stroke));
+            assert_eq!(
+                pdr_color.effective_fill_color(&translucent_style),
+                Some(custom_stroke.with_alpha(expected_alpha))
+            );
+            let pdr_alpha = pdr_color.with_style(
+                ShapeStyle::default()
+                    .with_color(custom_stroke)
+                    .with_fill_alpha(88),
+            );
+            assert_eq!(
+                pdr_alpha.effective_fill_color(&translucent_style),
+                Some(custom_stroke.with_alpha(88))
+            );
+            let mut pdr_explicit = pdr_down;
+            assert!(pdr_explicit.set_fill_color(Some(explicit_fill)));
+            assert_eq!(
+                pdr_explicit.effective_fill_color(&translucent_style),
+                Some(explicit_fill)
+            );
+            pdr_explicit.style.fill_alpha = Some(33);
+            assert_eq!(
+                pdr_explicit.effective_fill_color(&translucent_style),
+                Some(explicit_fill.with_alpha(33))
+            );
+        }
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn new_drawing_tools_and_magnet_mode_serde_roundtrip() {

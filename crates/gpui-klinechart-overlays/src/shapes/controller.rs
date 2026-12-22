@@ -472,6 +472,194 @@ impl ShapesInteractionHelper {
         self.redo_stack.clear();
     }
 
+    /// Validates and appends `entity` to `shapes` (without changing selection)
+    /// and records an undoable addition in history.
+    ///
+    /// Mirrors [`ShapesPrimitive::try_add`] semantics: does not alter
+    /// `shapes.selected()` and does not restrict `entity.locked`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError`] if `entity` is invalid, leaving `shapes` and
+    /// undo/redo history untouched.
+    pub fn try_add_recorded(
+        &mut self,
+        shapes: &mut ShapesPrimitive,
+        entity: ShapeEntity,
+    ) -> Result<(ShapeId, ShapeInteractionOutcome), OverlayError> {
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
+        let id = shapes.try_add(entity.clone())?;
+        self.record_command(ShapeCommand::Add(id, entity));
+        let mut outcome = ShapeInteractionOutcome {
+            action: PointerAction::Consume,
+            created: Some(id),
+            ..ShapeInteractionOutcome::default()
+        };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        Ok((id, outcome))
+    }
+
+    /// Atomically mutates an existing shape via `f` and records an undoable
+    /// modification when the committed entity differs from its pre-edit state.
+    ///
+    /// Mirrors [`ShapesPrimitive::try_mutate`] semantics: applies
+    /// programmatically regardless of `entity.locked` and does not alter
+    /// `shapes.selected()`.
+    ///
+    /// - If `id` is the active uncommitted draft ([`Self::draft_shape_id`]),
+    ///   `shapes.try_mutate(id, f)?` runs without pushing to undo history or
+    ///   clearing redo history, returning [`ShapeInteractionOutcome::default`].
+    /// - If `id` is currently being dragged, the drag is cleared on success and
+    ///   the pre-drag snapshot is used as the undo target; if the mutated
+    ///   entity matches the pre-drag snapshot, no history entry is pushed and
+    ///   [`PointerAction::Consume`] is returned with `modified: None`.
+    /// - Otherwise, if `f` leaves the entity unchanged, no history entry is
+    ///   pushed, redo history is preserved, and
+    ///   [`ShapeInteractionOutcome::default`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverlayError::ShapeNotFound`] if `id` is unknown (without
+    /// calling `f`), or a validation error if the mutated entity is invalid,
+    /// leaving `shapes`, active drags, and undo/redo history untouched.
+    pub fn try_mutate_recorded(
+        &mut self,
+        shapes: &mut ShapesPrimitive,
+        id: ShapeId,
+        f: impl FnOnce(&mut ShapeEntity),
+    ) -> Result<ShapeInteractionOutcome, OverlayError> {
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
+        let Some(before) = shapes.get(id).cloned() else {
+            return shapes
+                .try_mutate(id, f)
+                .map(|()| ShapeInteractionOutcome::default());
+        };
+        if self.draft_shape_id() == Some(id) {
+            shapes.try_mutate(id, f)?;
+            return Ok(ShapeInteractionOutcome::default());
+        }
+        shapes.try_mutate(id, f)?;
+        let Some(after) = shapes.get(id).cloned() else {
+            return Ok(ShapeInteractionOutcome::default());
+        };
+        let drag_targeted_id = self.drag.as_ref().is_some_and(|d| d.shape_id() == id);
+        let mut outcome = if drag_targeted_id {
+            let effective_before = self
+                .drag
+                .take()
+                .map(DragMode::into_initial_entity)
+                .unwrap_or(before);
+            let modified = if after != effective_before {
+                self.record_command(ShapeCommand::Modify {
+                    id,
+                    before: effective_before,
+                    after,
+                });
+                Some(id)
+            } else {
+                None
+            };
+            ShapeInteractionOutcome {
+                action: PointerAction::Consume,
+                modified,
+                ..ShapeInteractionOutcome::default()
+            }
+        } else if after != before {
+            self.record_command(ShapeCommand::Modify { id, before, after });
+            ShapeInteractionOutcome {
+                action: PointerAction::Consume,
+                modified: Some(id),
+                ..ShapeInteractionOutcome::default()
+            }
+        } else {
+            return Ok(ShapeInteractionOutcome::default());
+        };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        Ok(outcome)
+    }
+
+    /// Removes `id` from `shapes` and records an undoable removal for committed
+    /// shapes.
+    ///
+    /// Mirrors [`ShapesPrimitive::remove`] semantics: operates programmatically
+    /// regardless of `entity.locked` and clears selection only if `id` was
+    /// selected (reported in [`ShapeInteractionOutcome::selection_changed`]).
+    ///
+    /// - If `id` is the active uncommitted draft ([`Self::draft_shape_id`]),
+    ///   placement is cleared, the draft is removed without recording an undo
+    ///   entry, and `Some(outcome)` is returned with `deleted: None`.
+    /// - If `id` is currently being dragged, the drag is cleared and the
+    ///   pre-drag snapshot is recorded as the undo target.
+    /// - Returns `None` if `id` is unknown (and not the active draft).
+    pub fn remove_recorded(
+        &mut self,
+        shapes: &mut ShapesPrimitive,
+        id: ShapeId,
+    ) -> Option<ShapeInteractionOutcome> {
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
+        if self.draft_shape_id() == Some(id) {
+            self.placement = None;
+            shapes.remove(id);
+            let mut outcome = ShapeInteractionOutcome {
+                action: PointerAction::Consume,
+                deleted: None,
+                ..ShapeInteractionOutcome::default()
+            };
+            self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+            return Some(outcome);
+        }
+        shapes.get(id)?;
+        let initial_before_drag = if self.drag.as_ref().is_some_and(|d| d.shape_id() == id) {
+            self.drag.take().map(DragMode::into_initial_entity)
+        } else {
+            None
+        };
+        let removed = shapes.remove(id)?;
+        self.record_command(ShapeCommand::Remove(
+            id,
+            initial_before_drag.unwrap_or(removed),
+        ));
+        let mut outcome = ShapeInteractionOutcome {
+            action: PointerAction::Consume,
+            deleted: Some(id),
+            ..ShapeInteractionOutcome::default()
+        };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        Some(outcome)
+    }
+
+    /// Clones an existing committed shape under a fresh [`ShapeId`] (without
+    /// changing selection) and records an undoable addition in history.
+    ///
+    /// Mirrors [`ShapesPrimitive::duplicate`] semantics: operates
+    /// programmatically regardless of `entity.locked`. Returns `None` if `id`
+    /// is unknown or refers to the active uncommitted draft
+    /// ([`Self::draft_shape_id`]).
+    pub fn duplicate_recorded(
+        &mut self,
+        shapes: &mut ShapesPrimitive,
+        id: ShapeId,
+    ) -> Option<(ShapeId, ShapeInteractionOutcome)> {
+        if self.draft_shape_id() == Some(id) {
+            return None;
+        }
+        let prev_tool = self.tool;
+        let prev_selected = shapes.selected();
+        let new_id = shapes.duplicate(id)?;
+        let cloned = shapes.get(new_id)?.clone();
+        self.record_command(ShapeCommand::Add(new_id, cloned));
+        let mut outcome = ShapeInteractionOutcome {
+            action: PointerAction::Consume,
+            created: Some(new_id),
+            ..ShapeInteractionOutcome::default()
+        };
+        self.finalize_outcome(prev_tool, prev_selected, shapes, &mut outcome);
+        Some((new_id, outcome))
+    }
+
     /// Undoes the most recent committed shape mutation while preserving stable
     /// [`ShapeId`] references. Returns `false` while a multi-click draft is in
     /// progress or when the undo stack is empty.
