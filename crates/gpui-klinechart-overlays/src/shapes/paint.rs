@@ -9,7 +9,9 @@ use crate::error::ShapeId;
 use crate::stroke::{bounds_contains, paint_horizontal_line, paint_pill_label, paint_segment};
 
 use super::{
-    LINE_HIT_TOLERANCE, ShapeAnchor, ShapeEntity, ShapeKind, ShapeStyle, TIME_AXIS_TAG_GAP,
+    CHANNEL_DEFAULT_FILL_ALPHA, LINE_HIT_TOLERANCE, PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
+    RECT_DEFAULT_FILL_ALPHA, RISK_REWARD_DEFAULT_FILL_ALPHA, ShapeAnchor, ShapeEntity, ShapeKind,
+    ShapeStyle, TIME_AXIS_TAG_GAP,
 };
 
 fn resolved_label_font_size(style: &ShapeStyle, ctx: &PrimitivePaintContext<'_>) -> f32 {
@@ -708,7 +710,7 @@ pub(super) fn paint_shape(
                     *fill_color,
                     stroke_color,
                     entity.style.fill_alpha,
-                    0.18,
+                    RECT_DEFAULT_FILL_ALPHA,
                     true,
                     ctx,
                 );
@@ -804,7 +806,7 @@ pub(super) fn paint_shape(
                     *fill_color,
                     stroke_color,
                     entity.style.fill_alpha,
-                    0.14,
+                    CHANNEL_DEFAULT_FILL_ALPHA,
                     true,
                     ctx,
                 );
@@ -1018,7 +1020,7 @@ pub(super) fn paint_shape(
                     *fill_color,
                     accent,
                     entity.style.fill_alpha,
-                    0.16,
+                    PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
                     false,
                     ctx,
                 );
@@ -1175,7 +1177,7 @@ pub(super) fn paint_shape(
                     *profit_fill_color,
                     ctx.palette().up_candle,
                     entity.style.fill_alpha,
-                    0.18,
+                    RISK_REWARD_DEFAULT_FILL_ALPHA,
                     false,
                     ctx,
                 );
@@ -1183,7 +1185,7 @@ pub(super) fn paint_shape(
                     *loss_fill_color,
                     ctx.palette().down_candle,
                     entity.style.fill_alpha,
-                    0.18,
+                    RISK_REWARD_DEFAULT_FILL_ALPHA,
                     false,
                     ctx,
                 );

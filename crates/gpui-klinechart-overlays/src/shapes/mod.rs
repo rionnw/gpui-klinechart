@@ -46,6 +46,33 @@ pub(super) const DEFAULT_ARROW_HEAD_LENGTH: f32 = 10.0;
 pub(super) const LINE_HIT_TOLERANCE: f64 = 6.0;
 pub(super) const DEFAULT_AXIS_HIGHLIGHT_ALPHA: u8 = 56;
 pub(super) const TIME_AXIS_TAG_GAP: f64 = 2.0;
+pub(super) const RECT_DEFAULT_FILL_ALPHA: f32 = 0.18;
+pub(super) const CHANNEL_DEFAULT_FILL_ALPHA: f32 = 0.14;
+pub(super) const PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA: f32 = 0.16;
+pub(super) const RISK_REWARD_DEFAULT_FILL_ALPHA: f32 = 0.18;
+
+fn resolve_zone_fill_color(
+    explicit: Option<Color>,
+    fallback: Color,
+    fill_alpha: Option<u8>,
+    default_alpha: f32,
+    multiply_default: bool,
+) -> Color {
+    match explicit {
+        Some(c) => match fill_alpha {
+            Some(a) => c.with_alpha(a),
+            None => c,
+        },
+        None => {
+            let alpha = match fill_alpha {
+                Some(a) => a,
+                None if multiply_default => (f32::from(fallback.a()) * default_alpha).round() as u8,
+                None => (default_alpha * 255.0).round() as u8,
+            };
+            fallback.with_alpha(alpha)
+        }
+    }
+}
 
 /// Domain-anchored coordinate `(timestamp, price)` that survives panning,
 /// zooming, resizing, and history prepends with zero drift.
@@ -552,6 +579,78 @@ impl ShapeKind {
         Ok(())
     }
 
+    /// Returns `true` when this variant supports an explicit `fill_color` via
+    /// [`ShapeEntity::fill_color`] and [`ShapeEntity::set_fill_color`] (`Rect`,
+    /// `ParallelChannel`, `TextCallout`, `PriceDateRange`).
+    #[must_use]
+    pub fn supports_fill(&self) -> bool {
+        match self {
+            Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::TextCallout { .. }
+            | Self::PriceDateRange { .. } => true,
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::RiskReward { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => false,
+        }
+    }
+
+    /// Returns `true` when this variant applies [`ShapeStyle::fill_alpha`]
+    /// during rendering (`Rect`, `ParallelChannel`, `FibRetracement`,
+    /// `FibExtension`, `PriceDateRange`, `RiskReward`).
+    ///
+    /// Note that [`Self::TextCallout`] uses an opaque background fill by
+    /// default and ignores [`ShapeStyle::fill_alpha`].
+    #[must_use]
+    pub fn supports_fill_alpha(&self) -> bool {
+        match self {
+            Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::PriceDateRange { .. }
+            | Self::RiskReward { .. } => true,
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::TextCallout { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => false,
+        }
+    }
+
+    /// Returns `true` when the renderer displays this shape's label text
+    /// ([`ShapeEntity::label_text`]).
+    ///
+    /// Returns `false` for `FibRetracement`, `FibExtension`, and
+    /// `PriceDateRange`, which render computed level or metric text instead of
+    /// `ShapeStyle::label`.
+    #[must_use]
+    pub fn supports_label(&self) -> bool {
+        match self {
+            Self::TrendLine { .. }
+            | Self::HorizontalRay { .. }
+            | Self::HorizontalLine { .. }
+            | Self::VerticalLine { .. }
+            | Self::Rect { .. }
+            | Self::ParallelChannel { .. }
+            | Self::TextCallout { .. }
+            | Self::RiskReward { .. }
+            | Self::Arrow { .. }
+            | Self::Polyline { .. } => true,
+            Self::FibRetracement { .. }
+            | Self::FibExtension { .. }
+            | Self::PriceDateRange { .. } => false,
+        }
+    }
+
     /// Returns the raw `(min, max)` price span covered by this shape, if any.
     #[must_use]
     pub fn price_bounds(&self) -> Option<(f64, f64)> {
@@ -868,6 +967,90 @@ impl ShapeEntity {
     pub fn with_include_in_autoscale(mut self, include: bool) -> Self {
         self.include_in_autoscale = include;
         self
+    }
+
+    /// Returns `true` when this shape supports an explicit `fill_color` via
+    /// [`Self::fill_color`] and [`Self::set_fill_color`].
+    #[must_use]
+    pub fn supports_fill(&self) -> bool {
+        self.kind.supports_fill()
+    }
+
+    /// Returns `true` when this shape applies [`ShapeStyle::fill_alpha`] during
+    /// rendering.
+    #[must_use]
+    pub fn supports_fill_alpha(&self) -> bool {
+        self.kind.supports_fill_alpha()
+    }
+
+    /// Returns `true` when the renderer displays this shape's label text.
+    #[must_use]
+    pub fn supports_label(&self) -> bool {
+        self.kind.supports_label()
+    }
+
+    /// Returns the effective fill color rendered for fill-bearing shape kinds
+    /// (`Rect`, `ParallelChannel`, `TextCallout`, `PriceDateRange`) under
+    /// `style`, matching the renderer's fallback and `fill_alpha` rules.
+    ///
+    /// Returns `None` for variants where [`ShapeKind::supports_fill`] is
+    /// `false`. Alpha overrides and default opacity multipliers are rounded to
+    /// the nearest 8-bit `Color` alpha channel (`0..=255`).
+    #[must_use]
+    pub fn effective_fill_color(&self, style: &ChartStyle) -> Option<Color> {
+        match &self.kind {
+            ShapeKind::Rect { fill_color, .. } => {
+                let fallback = self.style.color.unwrap_or(style.text);
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    RECT_DEFAULT_FILL_ALPHA,
+                    true,
+                ))
+            }
+            ShapeKind::ParallelChannel { fill_color, .. } => {
+                let fallback = self.style.color.unwrap_or(style.text);
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    CHANNEL_DEFAULT_FILL_ALPHA,
+                    true,
+                ))
+            }
+            ShapeKind::TextCallout { fill_color, .. } => {
+                Some(fill_color.unwrap_or(style.panel_background))
+            }
+            ShapeKind::PriceDateRange {
+                start,
+                end,
+                fill_color,
+                ..
+            } => {
+                let fallback = self.style.color.unwrap_or(if end.price >= start.price {
+                    style.up_candle
+                } else {
+                    style.down_candle
+                });
+                Some(resolve_zone_fill_color(
+                    *fill_color,
+                    fallback,
+                    self.style.fill_alpha,
+                    PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA,
+                    false,
+                ))
+            }
+            ShapeKind::TrendLine { .. }
+            | ShapeKind::HorizontalRay { .. }
+            | ShapeKind::HorizontalLine { .. }
+            | ShapeKind::VerticalLine { .. }
+            | ShapeKind::FibRetracement { .. }
+            | ShapeKind::FibExtension { .. }
+            | ShapeKind::RiskReward { .. }
+            | ShapeKind::Arrow { .. }
+            | ShapeKind::Polyline { .. } => None,
+        }
     }
 
     /// Returns the explicit fill color for fill-bearing shape kinds (`Rect`,
