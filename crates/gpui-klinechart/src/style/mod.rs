@@ -11,6 +11,7 @@ mod format;
 mod histogram;
 mod line;
 mod series;
+mod trend;
 
 pub use chart::{ChartStyle, ChartStyleOverrides, TimeFormatter, ValueFormatter};
 pub use color::Color;
@@ -26,6 +27,7 @@ pub use series::{
     AreaStyle, BarColorOverride, BaselineStyle, MainSeriesAppearance, MainSeriesStyle,
     SeriesAppearance, SeriesStyle, ValueFormat,
 };
+pub use trend::TrendPalette;
 
 pub(super) fn check_positive(field: &'static str, value: f32) -> Result<(), StyleError> {
     if value.is_finite() && value > 0.0 {

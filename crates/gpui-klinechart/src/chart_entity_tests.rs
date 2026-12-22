@@ -7064,3 +7064,165 @@ fn entity_pane_weight_reports_main_subpane_updates_and_missing(cx: &mut TestAppC
         });
     });
 }
+
+#[gpui_kit::test]
+fn entity_read_only_bar_and_visible_range_queries_cover_all_modes(cx: &mut TestAppContext) {
+    use crate::{ChartStyleOverrides, SeriesStyle};
+
+    // 1. Empty / pre-layout chart returns None for all range/bar queries.
+    let empty_chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+    cx.update(|cx| {
+        let c = empty_chart.read(cx);
+        assert_eq!(c.bar_at_timestamp(0), None);
+        assert_eq!(c.bar_at_view_index(0), None);
+        assert_eq!(c.visible_bar_range(), None);
+        assert_eq!(c.visible_value_range(&PaneId::Main), None);
+        assert_eq!(c.visible_value_range(&PaneId::named("missing")), None);
+    });
+
+    // 2. Populated OHLCV chart with view-time filtering, subpane, hidden main, and manual zoom.
+    let bars = demo_bars();
+    let harness = open_chart(cx);
+    let sub_id = PaneId::named("vol");
+    with_window(cx, &harness, |window, cx, chart| {
+        // Exact timestamp lookup, miss, and view index match before filtering.
+        {
+            let c = chart.read(cx);
+            assert_eq!(c.bar_at_timestamp(bars[10].timestamp), Some(bars[10]));
+            assert_eq!(c.bar_at_timestamp(bars[10].timestamp + 1), None);
+            assert_eq!(c.bar_at_view_index(10), Some(bars[10]));
+            assert_eq!(c.bar_at_view_index(bars.len()), None);
+        }
+
+        // Visible bar range and raw unpadded visible value range vs padded scale range.
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(20.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let vis_range = chart.read(cx).visible_bar_range().expect("visible range");
+        assert!(!vis_range.is_empty());
+        assert!(vis_range.end <= bars.len());
+        let expected_lo = bars[vis_range.clone()]
+            .iter()
+            .map(|b| b.low)
+            .fold(f64::INFINITY, f64::min);
+        let expected_hi = bars[vis_range.clone()]
+            .iter()
+            .map(|b| b.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let raw = chart
+            .read(cx)
+            .visible_value_range(&PaneId::Main)
+            .expect("main visible value range");
+        assert!((raw.0 - expected_lo).abs() < 1e-9);
+        assert!((raw.1 - expected_hi).abs() < 1e-9);
+        let scale = chart
+            .read(cx)
+            .pane_scale_range(&PaneId::Main)
+            .expect("main scale range");
+        assert!(scale.0 < raw.0);
+        assert!(scale.1 > raw.1);
+        assert_eq!(
+            chart.read(cx).visible_value_range(&PaneId::named("absent")),
+            None
+        );
+
+        // Manual vertical zoom changes pane_scale_range while visible_value_range stays raw.
+        chart.update(cx, |c, cx| {
+            c.try_set_pane_range(&PaneId::Main, 50.0, 200.0, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            chart.read(cx).pane_scale_range(&PaneId::Main),
+            Some((50.0, 200.0))
+        );
+        assert_eq!(chart.read(cx).visible_value_range(&PaneId::Main), Some(raw));
+
+        // Secondary subpane reports raw series bounds across visible_bar_range.
+        chart.update(cx, |c, cx| {
+            c.try_add_series(volume_series(&bars), sub_id.clone(), theme_hist(), cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        let sub_vis_range = chart
+            .read(cx)
+            .visible_bar_range()
+            .expect("subpane visible range");
+        let sub_expected_lo = bars[sub_vis_range.clone()]
+            .iter()
+            .map(|b| b.volume)
+            .fold(f64::INFINITY, f64::min);
+        let sub_expected_hi = bars[sub_vis_range]
+            .iter()
+            .map(|b| b.volume)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let sub_raw = chart
+            .read(cx)
+            .visible_value_range(&sub_id)
+            .expect("subpane visible value range");
+        assert!((sub_raw.0 - sub_expected_lo).abs() < 1e-9);
+        assert!((sub_raw.1 - sub_expected_hi).abs() < 1e-9);
+
+        // Hiding main series excludes candles from Main visible_value_range.
+        chart.update(cx, |c, cx| {
+            assert!(c.set_main_series_visible(false, cx));
+        });
+        window.render_frame(cx);
+        assert_eq!(chart.read(cx).visible_value_range(&PaneId::Main), None);
+
+        // Restore main series visibility and verify view-time filter divergence.
+        chart.update(cx, |c, cx| {
+            c.set_main_series_visible(true, cx);
+            c.try_set_view_time_ranges(&[(bars[50].timestamp, bars[60].timestamp)], cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        {
+            let c = chart.read(cx);
+            assert_eq!(c.bar_at_timestamp(bars[10].timestamp), Some(bars[10]));
+            assert_eq!(c.bar_at_view_index(0), Some(bars[50]));
+            assert_eq!(c.bar_at_view_index(10), None);
+        }
+
+        // Hiding time axis renders cleanly without error.
+        chart.update(cx, |c, cx| {
+            c.try_apply_style_overrides(
+                &ChartStyleOverrides::default().with_show_time_axis(false),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+
+        // 3. Pure scalar main mode: bar lookups return None, visible_value_range uses scalar values.
+        let mut scalar = ValueSeries::new();
+        let pts: Vec<(i64, Option<f64>)> = (0..20)
+            .map(|i| (1_000 + i * 10, Some(10.0 + i as f64 * 2.0)))
+            .collect();
+        scalar.try_replace_all(&pts).unwrap();
+        chart.update(cx, |c, cx| {
+            c.clear_view_time_ranges(cx);
+            c.try_set_main_series(
+                scalar,
+                SeriesStyle::Line(crate::LineStyle::default()),
+                0.07,
+                cx,
+            )
+            .unwrap();
+            c.fit_content(cx);
+        });
+        window.render_frame(cx);
+        let c = chart.read(cx);
+        assert_eq!(c.bar_at_timestamp(1_000), None);
+        assert_eq!(c.bar_at_view_index(0), None);
+        let scalar_range = c.visible_bar_range().expect("scalar visible range");
+        assert_eq!(scalar_range, 0..20);
+        let scalar_vals = c
+            .visible_value_range(&PaneId::Main)
+            .expect("scalar visible value range");
+        assert!((scalar_vals.0 - 10.0).abs() < 1e-9);
+        assert!((scalar_vals.1 - 48.0).abs() < 1e-9);
+    });
+}

@@ -71,6 +71,6 @@ pub use style::{
     AreaStyle, BarColorOverride, BaselineStyle, ChartStyle, ChartStyleOverrides, Color,
     HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern, LineStyle,
     LineStyleOverrides, LineType, MainSeriesAppearance, MainSeriesStyle, PointShape,
-    SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, TimeZoneOffsetResolver, ValueFormat,
-    ValueFormatter,
+    SeriesAppearance, SeriesStyle, StyleError, TimeFormatter, TimeZoneOffsetResolver, TrendPalette,
+    ValueFormat, ValueFormatter,
 };

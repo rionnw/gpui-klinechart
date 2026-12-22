@@ -1,6 +1,7 @@
 //! GPUI chart component holding model, mounted series, primitives, styles, and repaint lifecycle.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -469,6 +470,30 @@ impl KLineChart {
         self.state.borrow().model.store().last()
     }
 
+    /// Returns the source bar whose timestamp exactly matches `timestamp`, or
+    /// `None` when absent or while in pure scalar main-series mode.
+    ///
+    /// Unlike [`Self::bar_at_view_index`], this queries the unfiltered source
+    /// [`BarStore`] directly.
+    #[must_use]
+    pub fn bar_at_timestamp(&self, timestamp: i64) -> Option<Bar> {
+        let state = self.state.borrow();
+        if state.model.is_scalar_main() {
+            return None;
+        }
+        let store = state.model.store();
+        let index = store.timestamps().binary_search(&timestamp).ok()?;
+        store.get(index)
+    }
+
+    /// Returns the bar at `view_index` in the current view, or `None` when out
+    /// of bounds or while in pure scalar main-series mode.
+    #[must_use]
+    pub fn bar_at_view_index(&self, view_index: usize) -> Option<Bar> {
+        let state = self.state.borrow();
+        state.model.view_bar(view_index)
+    }
+
     /// Number of bars visible in the current time-range view.
     #[must_use]
     pub fn view_bar_count(&self) -> usize {
@@ -669,6 +694,30 @@ impl KLineChart {
     #[must_use]
     pub fn visible_time_range(&self) -> Option<(i64, i64)> {
         self.state.borrow().visible_time_range()
+    }
+
+    /// Returns the discrete visible view-index range `start..end` for the
+    /// current viewport, or `None` when empty or not yet laid out.
+    #[must_use]
+    pub fn visible_bar_range(&self) -> Option<Range<usize>> {
+        let state = self.state.borrow();
+        state.visible_bar_range()
+    }
+
+    /// Returns the raw unpadded finite visible data bounds `(min, max)` on
+    /// `pane`'s primary right scale across [`Self::visible_bar_range`], or
+    /// `None` when the pane is absent, the chart is empty or not yet laid out,
+    /// or no finite values are visible.
+    ///
+    /// For [`PaneId::Main`], folds the visible main series (respecting
+    /// [`Self::is_main_series_visible`]) with visible external series and
+    /// primitive `autoscale_info` bounds on the primary right scale. Unlike
+    /// [`Self::pane_scale_range`], this omits padding, margins, manual zoom,
+    /// histogram baselines, and logarithmic/non-negative autoscaling clamps.
+    #[must_use]
+    pub fn visible_value_range(&self, pane: &PaneId) -> Option<(f64, f64)> {
+        let state = self.state.borrow();
+        state.visible_value_range(pane)
     }
 
     /// Updates `bar_spacing` and `right_offset` to fit logical range

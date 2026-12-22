@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{
     AreaStyle, BaselineStyle, Color, HistogramColorMode, HistogramStyle, HistogramStyleOverrides,
-    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver,
+    LinePattern, LineStyle, LineStyleOverrides, StyleError, TimeZoneOffsetResolver, TrendPalette,
     check_non_negative, check_positive,
 };
 
@@ -633,6 +633,32 @@ impl ChartStyle {
         Ok(style)
     }
 
+    /// Applies `palette` to `up_candle`, `down_candle`, and `default_histogram`
+    /// and returns `self`.
+    ///
+    /// Explicit `up_wick`, `down_wick`, `up_border`, `down_border`, and
+    /// `flat_candle` overrides are left untouched (when `None`, they keep
+    /// their existing fallback behavior).
+    #[must_use]
+    pub fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.up_candle = palette.up;
+        self.down_candle = palette.down;
+        self.default_histogram = self.default_histogram.with_trend_palette(palette);
+        self
+    }
+
+    /// Extracts the active [`TrendPalette`] from `up_candle`, `down_candle`,
+    /// and `flat_candle` (falling back to `default_histogram.neutral_color`).
+    #[must_use]
+    pub fn trend_palette(&self) -> TrendPalette {
+        TrendPalette::new(
+            self.up_candle,
+            self.down_candle,
+            self.flat_candle
+                .unwrap_or(self.default_histogram.neutral_color),
+        )
+    }
+
     /// Derives a theme-matched volume [`HistogramStyle`].
     ///
     /// Uses `baseline = 0.0` and [`HistogramColorMode::ByBarDirection`],
@@ -1062,6 +1088,20 @@ impl ChartStyleOverrides {
     #[must_use]
     pub fn with_down_candle(mut self, color: Color) -> Self {
         self.down_candle = Some(color);
+        self
+    }
+
+    /// Sets `up_candle` and `down_candle` and updates `default_histogram`
+    /// colors in place without overwriting any existing histogram `baseline`,
+    /// `width_ratio`, or `color_mode` overrides.
+    #[must_use]
+    pub fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
+        self.up_candle = Some(palette.up);
+        self.down_candle = Some(palette.down);
+        let hist = self
+            .default_histogram
+            .get_or_insert_with(HistogramStyleOverrides::default);
+        *hist = hist.with_trend_palette(palette);
         self
     }
 

@@ -624,7 +624,7 @@ fn paint_pane_separators(
                 hi.a = (hi.a * 0.45).clamp(0.0, 1.0);
                 window.paint_quad(fill(sep_bounds, hi));
             }
-        } else {
+        } else if ctx.style.show_time_axis {
             let thickness = ctx.hairline.max(1.0);
             window.paint_quad(fill(
                 Bounds::new(
