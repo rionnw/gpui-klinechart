@@ -131,13 +131,73 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev pkg-config
+      - name: Check unpublished crates on crates.io
+        id: check
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, urllib.error, urllib.request
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          headers = {
+              "User-Agent": "gpui-klinechart-release-ci (https://github.com/rionnw/gpui-klinechart)"
+          }
+          unpublished = []
+          for pkg in meta["packages"]:
+              publish = pkg.get("publish")
+              if publish is not None and len(publish) == 0:
+                  continue
+              name = pkg["name"]
+              version = pkg["version"]
+              url = f"https://crates.io/api/v1/crates/{name}/{version}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      if resp.status == 200:
+                          print(f"skipping {name} {version} (already published on crates.io)")
+                      else:
+                          sys.exit(f"unexpected HTTP {resp.status} while checking {url}")
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      print(f"pending publish: {name} {version}")
+                      unpublished.append(name)
+                  else:
+                      sys.exit(f"HTTP {err.code} while checking {url}: {err.reason}")
+              except Exception as err:
+                  sys.exit(f"failed to query {url}: {err}")
+
+          out_file = os.path.join(os.environ["RUNNER_TEMP"], "unpublished-crates.json")
+          with open(out_file, "w", encoding="utf-8") as fh:
+              json.dump(unpublished, fh)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
+              gh.write(f"has_unpublished={'true' if unpublished else 'false'}\n")
+          PY
       - name: Authenticate with crates.io (Trusted Publishing)
         id: auth
+        if: steps.check.outputs.has_unpublished == 'true'
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish workspace to crates.io
+      - name: Publish unpublished crates to crates.io
+        if: steps.check.outputs.has_unpublished == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --workspace --locked
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          in_file = os.path.join(os.environ["RUNNER_TEMP"], "unpublished-crates.json")
+          with open(in_file, encoding="utf-8") as fh:
+              unpublished = json.load(fh)
+          cmd = ["cargo", "publish", "--locked"]
+          for name in unpublished:
+              cmd.extend(["-p", name])
+          print("running:", " ".join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          PY
       - name: Extract changelog notes
         id: notes
         run: |
