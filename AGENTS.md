@@ -22,6 +22,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `MarksPrimitive`, `ExtremesPrimitive`, `BandFillPrimitive`,
   `VolumeProfilePrimitive`, `CrosshairActionPrimitive`, plus `ShapesPrimitive` /
   `DrawingTool` / `ShapesInteractionHelper` and `TradingPrimitive`).
+- `gpui-klinechart-charts`: standalone companion financial charts outside
+  `KLineChart` (feature-gated `sparkline`, ready for future `treemap`/`depth`;
+  shares `Color`, `LineStyle`, and `TrendPalette` from `gpui-klinechart`).
 - `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
   walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
   error semantics), `ValueSeries`, `align_timestamps_to_base`,
@@ -92,6 +95,13 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   sub-second (`500ms` / `100ms`) live tick stream with `100ms` tail upserts,
   uniform `HH:MM:SS.mmm` ticks/crosshair labels, live ms countdown subtitle,
   and `LegendPrimitive`.
+- `crates/gpui-klinechart-overlays/examples/bar_replay.rs`: pure host-side bar
+  replay workbench (`Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,
+  `TrendPalette`, `fit_content`, indicators, and `LegendPrimitive`).
+- `crates/gpui-klinechart-charts/examples/watchlist_sparklines.rs`: broker-style
+  watchlist table using stateless `sparkline(...)` with alpha-0 transparent
+  gradient blending across zebra and highlighted rows, `TrendPalette` Red-Up/
+  Green-Up toggle, `reference_line`, `total_slots`, `NaN` gaps, and flat rows.
 
 Keep documentation minimal and practical; do not add governance/process files
 or long design docs unless explicitly requested.
@@ -118,7 +128,7 @@ Prefer reusing existing types and adding narrowly scoped data.
 
 ## Architecture and dependency boundaries
 
-Enforced by `scripts/check-boundaries.py` (both 4-crate Cargo dependency
+Enforced by `scripts/check-boundaries.py` (both 5-crate Cargo dependency
 allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 
 - `gpui-klinechart-core`: no GPUI/UI dependency. The only required normal/build
@@ -134,6 +144,10 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
   `gpui-klinechart-core`; reuses `gpui_klinechart::core`); optional default-off
   `serde` is allowed. Integration tests live under
   `crates/gpui-klinechart-overlays/tests/`.
+- `gpui-klinechart-charts`: required normal/build dependencies limited to
+  `gpui-klinechart`, `gpui-kit`, and `thiserror` (no direct dependency on
+  `gpui-klinechart-core`; reuses `gpui_klinechart::core`); optional default-off
+  `serde` is allowed.
 - `gpui-kit` features must stay `default-features = false`; enable only the
   required engine feature (currently `gpui-pre`).
 - Never import `gpui_component`.
@@ -153,18 +167,20 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 
 ### Crate responsibility & internal layering
 
-- **4-crate boundary rule**:
+- **5-crate boundary rule**:
   - `gpui-klinechart-core`: pure single-timeline data & coordinate math (no UI,
     no pixel layout, no subpanes, no pointer state).
   - `gpui-klinechart`: multi-pane interactive chart kernel (canvas base, axes,
     6 base series renderers, crosshair & magnet snapping, `Primitive` extension
-    slot, pointer/modifier routing).
+    slot, pointer/modifier routing, shared `TrendPalette`).
   - `gpui-klinechart-indicators`: pure `Send` indicator formulas + optional
     `chart` adapter.
   - `gpui-klinechart-overlays`: official optional `Primitive` plugins built
     solely on `gpui-klinechart`'s public API (`background`, `watermark`,
     `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`,
     `band-fill`, `volume-profile`, `crosshair-action`).
+  - `gpui-klinechart-charts`: standalone companion financial charts outside
+    `KLineChart` (`sparkline`; future `treemap`/`depth`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
@@ -188,7 +204,7 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
 ## Data and update model
 
 - `BarStore` is columnar SoA (`timestamps/opens/highs/lows/closes/volumes`).
-- All `timestamp: i64` values across all 4 crates are **Unix milliseconds (`i64`)** (no `TimeUnit` enum); `ChartStyle::time_zone_offset_seconds: i64` stays in seconds and is converted internally via `i128::from(tz_offset_seconds) * 1_000`.
+- All `timestamp: i64` values across all 5 crates are **Unix milliseconds (`i64`)** (no `TimeUnit` enum); `ChartStyle::time_zone_offset_seconds: i64` stays in seconds and is converted internally via `i128::from(tz_offset_seconds) * 1_000`.
 - Fallible mutations are prefixed with `try_` and return `Result`:
   - `try_replace_all(&[Bar])`: atomic full replacement, reuses column capacity,
     bumps `revision` + `generation`.
@@ -280,11 +296,15 @@ cargo test -p gpui-klinechart-overlays --no-default-features
 for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
+cargo test -p gpui-klinechart-charts --no-default-features
+for feat in sparkline serde; do
+  cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
+done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py
-python3 scripts/verify-examples.py              # 7 core interactive GUI examples + GPU screenshots
-python3 scripts/verify-examples.py --suite all  # all 18 examples (16 GUI + 2 CLI; screenshots skipped on Windows)
+python3 scripts/verify-examples.py              # 8 core interactive GUI examples + GPU screenshots
+python3 scripts/verify-examples.py --suite all  # all 20 examples (18 GUI + 2 CLI; screenshots skipped on Windows)
 ```
 
 - Add unit tests for new behavior, error paths, and incremental-vs-rebuild

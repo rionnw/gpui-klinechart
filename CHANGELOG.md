@@ -6,6 +6,60 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- **`gpui-klinechart` (kernel)**:
+  - Shared `TrendPalette` (`up`, `down`, `neutral`, `#[non_exhaustive]`,
+    optional `serde(default)`) with `green_up_dark()`, `green_up_light()`,
+    `red_up_dark()`, `red_up_light()`, `swapped()`, `for_change()`, and
+    overflow-safe `for_values()`. Re-exported from `style`, crate root, and
+    `prelude`.
+  - `TrendPalette` integration methods: `ChartStyle::with_trend_palette`,
+    `ChartStyle::trend_palette`, `ChartStyleOverrides::with_trend_palette`
+    (preserving existing `default_histogram` overrides),
+    `HistogramStyle::with_trend_palette`,
+    `HistogramStyleOverrides::with_trend_palette`, and
+    `BaselineStyle::with_trend_palette` (preserving all 4 gradient stop alphas).
+  - Read-only chart data queries on `KLineChart`: `bar_at_timestamp`,
+    `bar_at_view_index`, `visible_bar_range`, and `visible_value_range`
+    (sharing `ChartRuntime::main_series_raw_bounds` with `fit_primary_pane`).
+- **`gpui-klinechart-charts` (new 5th workspace crate)**:
+  - Standalone companion financial charts outside `KLineChart` (feature-gated
+    with `default = ["sparkline"]` and optional default-off `serde`, structured
+    for future `treemap` and `depth` charts).
+  - `ChartsError` (`thiserror`, `#[non_exhaustive]`).
+  - `sparkline` module: `SparklineStyle` (`area`, `area_for_change`, `line`,
+    `line_for_change`, chainable builders including `with_fill_alpha` preserving
+    existing RGB, `with_reference_line`, `with_total_slots`, `validate`),
+    `paint_sparkline` (transparent background, alpha-0 vertical gradient fill,
+    `ContentMask` clipping, clamped dashed strokes with segment cap,
+    gap-aware column downsampling, `fitted_value_range` reuse, stroke inset),
+    and stateless `Sparkline<T>` / `sparkline(...)` `IntoElement` wrapper.
+  - `watchlist_sparklines` example showcasing a broker-style watchlist table
+    with zebra/highlighted transparent blending, `TrendPalette` Red-Up/Green-Up
+    toggle, gap-up coloring (`ANDD`), `NaN` gaps + intraday `total_slots`
+    (`TSLA`), neutral flat line (`FLAT`), and reference-line toggle.
+- **Examples & tooling**:
+  - `bar_replay` example in `gpui-klinechart-overlays` (pure host-side replay
+    with `Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,
+    `TrendPalette`, and `fit_content` framing).
+  - Red-Up / Green-Down `TrendPalette` toggle button in `full_kline.rs` (and
+    automated verification step in `scripts/verify-examples.py`).
+  - Visual README gallery (`assets/readme/` Hero GIF, 2 interactive GIFs, 4
+    high-DPI PNGs) and reproducible capture script
+    `scripts/capture-readme-media.py`.
+  - Updated `scripts/check-boundaries.py`, `.github/workflows/ci.yml`, and
+    `.github/workflows/release.yml` for the 5-crate workspace.
+
+### Fixed
+
+- Suppressed the stray 1px bottom border in `paint_pane_separators` when
+  `ChartStyle::show_time_axis` is `false`.
+- Upgraded GitHub Actions `actions/checkout` and `actions/setup-python` to `v7`
+  (Node 24 compatibility).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

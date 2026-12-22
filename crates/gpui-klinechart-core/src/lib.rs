@@ -26,7 +26,7 @@
 //!
 //! # Stability
 //!
-//! The crate is under active development (`0.2.0`); public APIs are not
+//! The crate is under active development (`0.3.0`); public APIs are not
 //! stable before `1.0.0`.
 
 // Deny unsafe operations inside `unsafe fn` across the crate; new `unsafe`

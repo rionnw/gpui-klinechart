@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart-core",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-charts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-indicators"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-overlays"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",

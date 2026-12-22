@@ -6,11 +6,82 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/rionnw/gpui-klinechart/blob/main/LICENSE)
 [![MSRV: 1.88+ (core/indicators); stable (GPUI)](https://img.shields.io/badge/MSRV-1.88%2B%20core%2Findicators%20%7C%20stable%20GPUI-orange.svg)](#development--verification)
 
-A standalone, embeddable **cross-platform GPUI K-line chart component library**
-for Rust desktop applications. It is independent of any trading terminal,
-broker integration, storage, or runtime.
+A standalone, embeddable **cross-platform GPUI K-line & financial chart library**
+for Rust desktop applications. Zero coupling to any trading terminal, broker
+integration, storage layer, or `gpui-component`.
 
-> Early development (`0.2.0`): public APIs are not stable before `1.0.0`.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/hero-showcase.gif" alt="gpui-klinechart live showcase — multi-pane K-line chart, crosshair legend, zoom, Red-Up/Green-Down TrendPalette, and light/dark themes" width="960" />
+</p>
+
+- **GPU-native & fast**: `1.27 ns/op` linear projection, `0.497 ms/frame` 10k-bar 3-pane hover render (`--release`), and high-density LOD conflation.
+- **5-crate modular architecture**: zero-UI engine (`core`) and indicators (`indicators`), clean chart kernel (`gpui-klinechart`), feature-gated `Primitive` overlays (`overlays`), and standalone companion charts (`charts`).
+- **19 incremental indicators**: `O(1)` tail updates with `generation`/`revision` tracking, `DerivedIndicator` smoothing, and `IndicatorOverlayController`.
+- **11 official overlays**: interactive drawing tools (`13 ShapeKind`s + Undo/Redo + Magnet + axis tags/tint), draggable orders/positions, VPVR, legends, clouds, marks, and crosshair `+` action.
+- **Unified `TrendPalette`**: one-line switching between international green-up/red-down, Asian red-up/green-down, and custom palettes across candles, histograms, baselines, trading cards, VPVR, and sparklines.
+- **Standalone companion charts (`gpui-klinechart-charts`)**: transparent alpha-0 watchlist sparklines with gap handling, intraday `total_slots` whitespace, and dashed reference lines (ready for future `treemap` and `depth` charts).
+
+> Early development (`0.3.0`): public APIs are not stable before `1.0.0`.
+
+## Visual Showcase
+
+### Interactive Workflows
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/drawing-tools.gif" alt="Interactive drawing tools with axis tags, live axis tinting, magnet snap, and undo/redo" width="100%" /><br />
+      <strong>Drawing Tools (13 ShapeKinds)</strong><br />
+      Magnet OHLC snap, live axis tinting, Undo/Redo, dark/light themes.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example drawing_tools</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/trading-orders.gif" alt="Interactive trading orders, outlined cards, crosshair plus button, and Escape drag restore" width="100%" /><br />
+      <strong>Trading Orders &amp; Crosshair Action</strong><br />
+      Draggable Limit/Stop orders, <code>Esc</code> restore, Solid/Outlined cards, <code>+</code> pin button.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example trading_orders</code>
+    </td>
+  </tr>
+</table>
+
+### Multi-Chart, Profiles, Companion Charts & Annotations
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/multi-chart-sync.png" alt="Synchronized 5m, 15m, and 1h charts with linked crosshair and legend" width="100%" /><br />
+      <strong>Linked Multi-Timeframe Sync (5m / 15m / 1h)</strong><br />
+      <code>EventEmitter&lt;ChartEvent&gt;</code> crosshair, viewport, and theme sync.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example multi_chart_sync</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/volume-profile.png" alt="Volume Profile VPVR with Value Area lines and POC price pill" width="100%" /><br />
+      <strong>Volume Profile (VPVR)</strong><br />
+      Visible range / fixed range / sessions, Value Area, POC line &amp; axis tag.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example volume_profile</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/watchlist-sparklines.png" alt="Watchlist sparklines with transparent alpha-0 gradient fills across zebra and highlighted rows" width="100%" /><br />
+      <strong>Watchlist Sparklines (<code>gpui-klinechart-charts</code>)</strong><br />
+      Alpha-0 transparent gradient blending, Red-Up <code>TrendPalette</code>, <code>NaN</code> gaps, intraday slots.<br />
+      <code>cargo run -p gpui-klinechart-charts --example watchlist_sparklines</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/annotations-and-bands.png" alt="Ichimoku Kumo cloud, Bollinger fills, slanted extremes, background bands, marks, and watermark" width="100%" /><br />
+      <strong>Bands, Clouds, Marks &amp; Slanted Extremes</strong><br />
+      Ichimoku Kumo + BOLL fills, background bands, watermark, event marks.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example annotations_and_bands</code>
+    </td>
+  </tr>
+</table>
+
+Reproduce all README media locally (uses `GPUI_KIT_DRIVER=stdin` + `ffmpeg`):
+
+```bash
+python3 scripts/capture-readme-media.py
+```
 
 ## GPUI & `gpui-kit` Compatibility
 
@@ -20,17 +91,18 @@ which resolves directly to crates.io `gpui 0.3.0` (`gpui_platform 0.3.0`,
 `gpui = "0.3"` applications can embed `Entity<KLineChart>` directly inside any
 GPUI view without adopting `gpui-kit` UI components.
 
-All styling is injected explicitly via `ChartStyle` / `ChartStyleOverrides`;
-the library never reads host or global theme state.
+All styling is injected explicitly via `ChartStyle` / `ChartStyleOverrides` /
+`TrendPalette`; the library never reads host or global theme state.
 
 ## Crates & Cargo Feature Flags
 
 | Crate | Links | Purpose | Required deps | Cargo features |
 | --- | --- | --- | --- | --- |
 | `gpui-klinechart-core` | [crates.io](https://crates.io/crates/gpui-klinechart-core) · [docs.rs](https://docs.rs/gpui-klinechart-core) | Framework-agnostic K-line engine: columnar `BarStore`, scalar `ValueSeries`, time/value scales & projections, view-time filtering | `thiserror` | `serde` |
-| `gpui-klinechart` | [crates.io](https://crates.io/crates/gpui-klinechart) · [docs.rs](https://docs.rs/gpui-klinechart) | GPUI component (`KLineChart`), multi-pane renderer, crosshair/magnet, `Primitive` extension slot, `ChartStyle`, `prelude` | `gpui-klinechart-core`, `gpui-kit` (no `component`), `thiserror` | `serde` (enables `gpui-klinechart-core/serde`) |
+| `gpui-klinechart` | [crates.io](https://crates.io/crates/gpui-klinechart) · [docs.rs](https://docs.rs/gpui-klinechart) | GPUI component (`KLineChart`), multi-pane renderer, crosshair/magnet, `Primitive` extension slot, `ChartStyle`, `TrendPalette`, `prelude` | `gpui-klinechart-core`, `gpui-kit` (no `component`), `thiserror` | `serde` (enables `gpui-klinechart-core/serde`) |
 | `gpui-klinechart-indicators` | [crates.io](https://crates.io/crates/gpui-klinechart-indicators) · [docs.rs](https://docs.rs/gpui-klinechart-indicators) | Pure `Send` incremental indicators (`Sma`, `Ema`, `Rsi`, `Atr`, `Boll`, `Volume`, `Macd`, `Kdj`, `Vwap`, `SuperTrend`, `Ichimoku`, `Cci`, `Obv`, `Donchian`, `StochRsi`, `Adx`, `ParabolicSar`, `KeltnerChannel`, `WilliamsR`), `DerivedIndicator`, and `IndicatorManager` | `gpui-klinechart-core`, `thiserror` (zero GPUI) | `chart` (`IndicatorOverlayController`, enables `gpui-klinechart` + `gpui-kit`) |
 | `gpui-klinechart-overlays` | [crates.io](https://crates.io/crates/gpui-klinechart-overlays) · [docs.rs](https://docs.rs/gpui-klinechart-overlays) | Official `Primitive` overlays built solely on `gpui-klinechart`'s public API | `gpui-klinechart`, `gpui-kit`, `thiserror` | `serde` (enables `gpui-klinechart/serde`); default-on overlay features: `background`, `watermark`, `legend`, `price-line`, `marks`, `shapes`, `trading`, `extremes`, `band-fill`, `volume-profile`, `crosshair-action` |
+| `gpui-klinechart-charts` | [crates.io](https://crates.io/crates/gpui-klinechart-charts) · [docs.rs](https://docs.rs/gpui-klinechart-charts) | Standalone companion financial charts outside `KLineChart` (watchlist sparklines; future `treemap`, `depth`) | `gpui-klinechart`, `gpui-kit`, `thiserror` | `serde` (enables `gpui-klinechart/serde`); default-on chart features: `sparkline` |
 
 ## Quick Start (5 minutes)
 
@@ -39,12 +111,14 @@ Add the chart crate and `gpui-kit` (engine only, no `component` feature) to
 
 ```toml
 [dependencies]
-gpui-klinechart = "0.2"
+gpui-klinechart = "0.3"
+gpui-klinechart-charts = "0.3" # optional: standalone watchlist sparklines
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 ```
 
 Create a `KLineChart` entity, load Unix-millisecond `Bar`s, apply explicit
-styling, and render it inside any GPUI view:
+styling (with optional Asian red-up/green-down `TrendPalette`), and render it
+inside any GPUI view:
 
 ```rust
 use gpui_kit::{
@@ -66,11 +140,12 @@ impl ChartView {
                 .expect("valid bar"),
         ];
 
+        // Switch globally between green_up_dark() and red_up_dark() (or custom colors)
+        let style = ChartStyle::dark().with_trend_palette(TrendPalette::green_up_dark());
+
         let chart = cx.new(|_| KLineChart::new());
         chart.update(cx, |chart, cx| {
-            chart
-                .try_set_style(ChartStyle::dark(), cx)
-                .expect("valid style");
+            chart.try_set_style(style, cx).expect("valid style");
             chart
                 .try_set_bars(&bars, 0.07, cx)
                 .expect("valid sorted bars");
@@ -105,6 +180,22 @@ fn main() {
 }
 ```
 
+Share the same `TrendPalette` with a stateless watchlist sparkline (zero `Entity`, transparent alpha-0 gradient fill):
+
+```rust
+use std::sync::Arc;
+use gpui_kit::{div, px, ParentElement, Styled};
+use gpui_klinechart::TrendPalette;
+use gpui_klinechart_charts::{SparklineStyle, sparkline};
+
+let palette = TrendPalette::red_up_dark();
+let prices: Arc<[f64]> = Arc::from([12.18, 12.60, 12.42, 13.00]);
+let cell = div().w(px(108.0)).h(px(36.0)).child(sparkline(
+    prices,
+    SparklineStyle::area_for_change(0.82, palette),
+));
+```
+
 ## Examples
 
 ### `gpui-klinechart-core` (zero UI)
@@ -134,7 +225,7 @@ cargo run -p gpui-klinechart-indicators --features chart --example chart_indicat
 ### `gpui-klinechart-overlays`
 
 ```bash
-cargo run -p gpui-klinechart-overlays --example full_kline               # Full 4-crate showcase with indicators and core overlays
+cargo run -p gpui-klinechart-overlays --example full_kline               # Full showcase with indicators, core overlays, and TrendPalette toggle
 cargo run -p gpui-klinechart-overlays --example pane_legend              # Multi-pane LegendPrimitive, crosshair tracking, pane reordering
 cargo run -p gpui-klinechart-overlays --example multi_chart_sync         # Linked 5m/15m/1h charts via EventEmitter<ChartEvent> (crosshair, viewport, theme)
 cargo run -p gpui-klinechart-overlays --example history_pagination       # Lazy left-edge try_prepend_bars and session time-range filtering
@@ -143,6 +234,13 @@ cargo run -p gpui-klinechart-overlays --example trading_orders           # Tradi
 cargo run -p gpui-klinechart-overlays --example annotations_and_bands    # BackgroundBands, Watermark, Marks, Extremes, and BandFill clouds
 cargo run -p gpui-klinechart-overlays --example volume_profile           # VPVR (VisibleRange/Range/Sessions, Left/Right, POC tag, Log/invert)
 cargo run -p gpui-klinechart-overlays --example subsecond_ticks          # 500ms/100ms live tick stream, HH:MM:SS.mmm axis, ms countdown
+cargo run -p gpui-klinechart-overlays --example bar_replay               # Pure host-side bar replay (Play/Pause, Step +1/+5, 1x/2x/4x, Reset, TrendPalette)
+```
+
+### `gpui-klinechart-charts` (standalone companion charts)
+
+```bash
+cargo run -p gpui-klinechart-charts --example watchlist_sparklines       # Broker-style watchlist table with transparent sparklines, NaN gaps, intraday slots, and TrendPalette
 ```
 
 ## Performance
@@ -167,10 +265,10 @@ cargo test --release -p gpui-klinechart --lib entity_multi_pane_10k_bars_hover_a
 
 `gpui-klinechart-core` and `gpui-klinechart-indicators` declare
 `rust-version = "1.88"` as the Rust 2024 `let`-chains language floor.
-`gpui-klinechart` and `gpui-klinechart-overlays` omit `rust-version` because
-upstream `gpui 0.3.0` tracks current stable Rust. CI currently validates on
-`stable` (`rustc 1.100.1` locally). The commands below mirror
-`.github/workflows/ci.yml`:
+`gpui-klinechart`, `gpui-klinechart-overlays`, and `gpui-klinechart-charts`
+omit `rust-version` because upstream `gpui 0.3.0` tracks current stable Rust.
+CI currently validates on `stable` (`rustc 1.100.1` locally). The commands
+below mirror `.github/workflows/ci.yml`:
 
 ```bash
 cargo fmt --all -- --check
@@ -183,9 +281,14 @@ cargo test -p gpui-klinechart-overlays --no-default-features
 for feat in background watermark legend price-line marks shapes trading extremes band-fill volume-profile crosshair-action serde; do
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
+cargo test -p gpui-klinechart-charts --no-default-features
+for feat in sparkline serde; do
+  cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
+done
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 python3 scripts/check-boundaries.py
+python3 scripts/verify-examples.py --suite all
 ```
 
 ## License
