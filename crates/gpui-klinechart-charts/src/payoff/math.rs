@@ -11,8 +11,8 @@ use crate::ChartsError;
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 const DAYS_PER_YEAR: f64 = 365.0;
 const SLOPE_EPS: f64 = 1e-12;
-const DEFAULT_FALLBACK_SPAN_FRAC: f64 = 0.4;
-const AUTO_RANGE_PAD_FRAC: f64 = 0.12;
+const DEFAULT_FALLBACK_SPAN_FRAC: f64 = 0.24;
+const AUTO_RANGE_PAD_FRAC: f64 = 0.08;
 
 /// Abramowitz–Stegun 7.1.26 approximation for `erf(x)` (max error `<= 1.5e-7`).
 #[inline]
@@ -626,9 +626,12 @@ pub fn compute_payoff_summary(
     })
 }
 
-/// Computes an automatic underlying price domain covering `spot`, option
-/// strikes, breakevens, and `±2σ` expected-move bounds, guaranteed non-negative
-/// and strictly ordered (`min < max`).
+/// Computes an automatic underlying price domain focused tightly around `spot`,
+/// option strikes, breakevens, and `±1σ` expected-move bounds, guaranteed
+/// non-negative and strictly ordered (`min < max`).
+///
+/// Outer tails (such as `±2σ` bands) remain accessible by zooming out or via
+/// [`PayoffEvalParams::price_range`].
 #[must_use]
 pub fn default_price_range(
     legs: &[PayoffLeg],
@@ -662,15 +665,20 @@ pub fn default_price_range(
     for &be in &summary.breakevens {
         include(be);
     }
-    if let Some((e_lo, e_hi)) = summary.expected_move_2sd {
+    if let Some((e_lo, e_hi)) = summary.expected_move_1sd {
         include(e_lo);
         include(e_hi);
     }
 
     let raw_span = hi - lo;
     if !raw_span.is_finite() || raw_span < spot * 0.08 {
+        let center = if lo.is_finite() && hi.is_finite() && hi > lo {
+            0.5 * (lo + hi)
+        } else {
+            spot
+        };
         let half = (spot * DEFAULT_FALLBACK_SPAN_FRAC * 0.5).max(1.0);
-        return ((spot - half).max(0.0), spot + half);
+        return ((center - half).max(0.0), center + half);
     }
 
     let pad = raw_span * AUTO_RANGE_PAD_FRAC;

@@ -1332,8 +1332,8 @@ impl OptionPayoffChart {
         self
     }
 
-    /// Resets the X price viewport to the automatic range covering spot,
-    /// strikes, breakevens, and `±2σ` expected move.
+    /// Resets the X price viewport to the automatic range focused around spot,
+    /// strikes, breakevens, and `±1σ` expected move.
     pub fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.reset_view_internal();
         self.clear_hover_without_notify();
@@ -1713,12 +1713,17 @@ mod tests {
         let s_sc = compute_payoff_summary(&sc, &params).expect("valid");
         assert!(matches!(s_sc.max_loss, PayoffLimit::Unlimited));
 
-        // Spread (no breakeven if both legs profitable? Actually long 90 / short 105 call has 1 breakeven).
+        // Spread: default_price_range focuses tightly around spot, strikes, breakevens, and ±1σ.
         let bs = bull_call_spread(95.0, 7.60, 108.0, 1.90, 100.0);
         let s_bs = compute_payoff_summary(&bs, &params).expect("valid");
         assert_eq!(s_bs.breakevens.len(), 1);
         let expected_be = 95.0 + (7.60 - 1.90) + 5.20 / 100.0;
         assert!((s_bs.breakevens[0] - expected_be).abs() < 1e-9);
+        let (r_lo, r_hi) = default_price_range(&bs, &params, &s_bs);
+        assert!(
+            r_lo > 88.0 && r_hi < 114.0,
+            "spread default range should stay focused near strikes/BE/±1σ, got ({r_lo}, {r_hi})"
+        );
 
         // Per-leg calendar DTE: theoretical curve uses nearest leg dte.
         let cal = vec![

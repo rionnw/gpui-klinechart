@@ -216,7 +216,10 @@ fn build_reference_lines(dark: bool) -> Vec<PayoffReferenceLine> {
 /// downside strikes, slightly lower IV on upside strikes).
 fn build_vol_smile_curve(legs: &[PayoffLeg], params: &PayoffEvalParams, dark: bool) -> PayoffCurve {
     let summary = compute_payoff_summary(legs, params).expect("valid preset");
-    let (x_min, x_max) = default_price_range(legs, params, &summary);
+    let (base_min, base_max) = default_price_range(legs, params, &summary);
+    let span = (base_max - base_min).max(1.0);
+    let x_min = (base_min - span * 0.5).max(0.0);
+    let x_max = base_max + span * 0.5;
     let n = 120usize;
     let rem_t = (params.default_days_to_expiry - params.eval_days_elapsed).max(0.0) / 365.0;
     let mut points = Vec::with_capacity(n);
