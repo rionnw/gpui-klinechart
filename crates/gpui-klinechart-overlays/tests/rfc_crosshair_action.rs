@@ -281,4 +281,64 @@ mod crosshair_action_tests {
         let defaulted: CrosshairActionStyle = serde_json::from_str("{}").unwrap();
         assert_eq!(defaulted, CrosshairActionStyle::default());
     }
+
+    #[gpui_kit::test]
+    fn crosshair_action_plus_icon_is_geometrically_centered(cx: &mut TestAppContext) {
+        let bars = sample_bars();
+        let action_prim = Rc::new(RefCell::new(CrosshairActionPrimitive::new()));
+        let chart = cx.update(|cx| {
+            let chart = cx.new(|_| KLineChart::new());
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).unwrap();
+                chart
+                    .try_add_primitive(Box::new(action_prim.clone()), cx)
+                    .unwrap();
+                chart
+                    .try_set_pinned_crosshair(
+                        Some(PinnedCrosshair::at_value(PaneId::Main, bars[25].close)),
+                        cx,
+                    )
+                    .unwrap();
+            });
+            chart
+        });
+
+        let win = cx.open_window(size(px(800.0), px(480.0)), |_w, _cx| Host {
+            chart: chart.clone(),
+        });
+        cx.update_window(win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let sf = window.scale_factor();
+            let quads = window.painted_quads();
+            let btn_idx = quads
+                .iter()
+                .rposition(|q| {
+                    (q.bounds.size.width.0 / sf - 18.0).abs() < 0.25
+                        && (q.bounds.size.height.0 / sf - 18.0).abs() < 0.25
+                })
+                .expect("expected 18x18 crosshair action button quad");
+            assert!(
+                btn_idx + 2 < quads.len(),
+                "expected 2 plus icon bar quads immediately after button frame"
+            );
+            let btn = quads[btn_idx].bounds;
+            let h_bar = quads[btn_idx + 1].bounds;
+            let v_bar = quads[btn_idx + 2].bounds;
+
+            let btn_cx = btn.origin.x.0 + btn.size.width.0 * 0.5;
+            let btn_cy = btn.origin.y.0 + btn.size.height.0 * 0.5;
+            let h_cx = h_bar.origin.x.0 + h_bar.size.width.0 * 0.5;
+            let h_cy = h_bar.origin.y.0 + h_bar.size.height.0 * 0.5;
+            let v_cx = v_bar.origin.x.0 + v_bar.size.width.0 * 0.5;
+            let v_cy = v_bar.origin.y.0 + v_bar.size.height.0 * 0.5;
+
+            assert!((h_cx - btn_cx).abs() < 1e-3, "h_cx={h_cx} btn_cx={btn_cx}");
+            assert!((h_cy - btn_cy).abs() < 1e-3, "h_cy={h_cy} btn_cy={btn_cy}");
+            assert!((v_cx - btn_cx).abs() < 1e-3, "v_cx={v_cx} btn_cx={btn_cx}");
+            assert!((v_cy - btn_cy).abs() < 1e-3, "v_cy={v_cy} btn_cy={btn_cy}");
+            assert!((h_bar.size.width.0 - v_bar.size.height.0).abs() < 1e-3);
+            assert!((h_bar.size.height.0 - v_bar.size.width.0).abs() < 1e-3);
+        })
+        .unwrap();
+    }
 }

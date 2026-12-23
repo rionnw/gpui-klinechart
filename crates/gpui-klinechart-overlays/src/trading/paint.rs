@@ -590,7 +590,7 @@ pub(super) fn paint_position(
                 window.paint_quad(fill(btn, btn_bg).corner_radii(right_edge_corners(true, radius)));
             }
         }
-        paint_centered_label(
+        paint_button_glyph(
             ctx,
             window,
             cx,
@@ -665,7 +665,7 @@ pub(super) fn paint_order(
                 window.paint_quad(fill(btn, btn_bg).corner_radii(right_edge_corners(true, radius)));
             }
         }
-        paint_centered_label(
+        paint_button_glyph(
             ctx,
             window,
             cx,
@@ -675,5 +675,46 @@ pub(super) fn paint_order(
             fg,
             true,
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_button_glyph(
+    ctx: &PrimitivePaintContext<'_>,
+    window: &mut Window,
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    label: &str,
+    font_size: f32,
+    fg: Hsla,
+    bold: bool,
+) {
+    if matches!(label.trim(), "x" | "X" | "×") {
+        paint_close_icon(window, bounds, fg);
+    } else {
+        paint_centered_label(ctx, window, cx, bounds, label, font_size, fg, bold);
+    }
+}
+
+/// Paints a font-independent, geometrically centered `×` icon inside `bounds`.
+fn paint_close_icon(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let inner = (bw.min(bh) - 4.0).max(4.0);
+    let span = (inner * 0.50).clamp(5.0, 14.0);
+    let half = span * 0.5;
+    let thickness = (span * 0.17).clamp(1.25, 2.0);
+    let cx = bx + bw * 0.5;
+    let cy = by + bh * 0.5;
+
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(point(px(cx - half), px(cy - half)));
+    builder.line_to(point(px(cx + half), px(cy + half)));
+    builder.move_to(point(px(cx + half), px(cy - half)));
+    builder.line_to(point(px(cx - half), px(cy + half)));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
     }
 }

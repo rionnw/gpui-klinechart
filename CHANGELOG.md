@@ -150,6 +150,10 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   diagonal corner resize cursors match standard `nwse`/`nesw` semantics;
   `invert_value_y` and `invert_time_x` guard close log spans, extreme `f64::MAX`,
   and `i128` overflow; multi-item drag deletion preserves pre-drag snapshots.
+- `CrosshairActionPrimitive` now renders its default `"+"` button as a
+  font-independent, geometrically centered vector `+` icon, and
+  `TradingPrimitive` renders `"x"`/`"×"` close/cancel buttons as geometrically
+  centered vector `×` icons instead of baseline-dependent text glyphs.
 - `gpui-klinechart-charts`: `OptionPayoffChart` now enforces zero-quad parity
   on invalid `params`/`legs`, clears stale hover across zoom/pan/reset/legend
   toggles, omits hidden `Exp P&L` tooltip rows, and avoids clamping custom
