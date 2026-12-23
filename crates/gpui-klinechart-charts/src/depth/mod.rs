@@ -18,7 +18,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
-use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
+use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
 use self::paint::{DepthLayout, paint_depth_with_layout};
 use crate::ChartsError;
@@ -614,11 +614,20 @@ pub fn paint_depth_chart(
     cx: &mut App,
 ) {
     let layout = if style.validate().is_ok() {
-        DepthLayout::compute(curve, style, bounds, window)
+        DepthLayout::compute(curve, style, bounds, None, window)
     } else {
         None
     };
-    paint_depth_with_layout(curve, style, hover, layout.as_ref(), bounds, window, cx);
+    paint_depth_with_layout(
+        curve,
+        style,
+        hover,
+        layout.as_ref(),
+        bounds,
+        None,
+        window,
+        cx,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -652,6 +661,7 @@ pub struct DepthChart {
     last_abs_pos: Option<(f32, f32)>,
     last_layout: Rc<Cell<Option<DepthLayout>>>,
     cache: Rc<RefCell<Option<DepthLayoutCache>>>,
+    text_cache: Rc<ChartRenderCache>,
     #[cfg(test)]
     layout_rebuild_count: Rc<Cell<usize>>,
     on_hover: Option<DepthHoverCallback>,
@@ -683,6 +693,7 @@ impl DepthChart {
             last_abs_pos: None,
             last_layout: Rc::new(Cell::new(None)),
             cache: Rc::new(RefCell::new(None)),
+            text_cache: Rc::new(ChartRenderCache::new()),
             #[cfg(test)]
             layout_rebuild_count: Rc::new(Cell::new(0)),
             on_hover: None,
@@ -892,6 +903,8 @@ impl Render for DepthChart {
         let hover = self.hovered;
         let layout_prepaint = Rc::clone(&self.last_layout);
         let cache_prepaint = Rc::clone(&self.cache);
+        let text_cache_prepaint = Rc::clone(&self.text_cache);
+        let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.layout_rebuild_count);
         let weak_self = cx.entity().downgrade();
@@ -929,6 +942,7 @@ impl Render for DepthChart {
                                         &curve_prepaint,
                                         &style_prepaint,
                                         bounds,
+                                        Some(text_cache_prepaint.as_ref()),
                                         window,
                                     )
                                 } else {
@@ -984,6 +998,7 @@ impl Render for DepthChart {
                             hover.as_ref(),
                             layout.as_ref(),
                             bounds,
+                            Some(text_cache_paint.as_ref()),
                             window,
                             cx,
                         );

@@ -120,6 +120,24 @@ pub(super) fn paint_baseline_series(
     let inverted = projection.is_inverted();
     let mut top_stroke_open = false;
     let mut bottom_stroke_open = false;
+    let mut top_fill_open = false;
+    let mut bottom_fill_open = false;
+    let mut last_top_x = 0.0_f64;
+    let mut last_bottom_x = 0.0_f64;
+    let close_top_fill = |builder: &mut PathBuilder, open: &mut bool, last_x: f64| {
+        if *open {
+            builder.line_to(point(px(last_x as f32), px(base_y as f32)));
+            builder.close();
+            *open = false;
+        }
+    };
+    let close_bottom_fill = |builder: &mut PathBuilder, open: &mut bool, last_x: f64| {
+        if *open {
+            builder.line_to(point(px(last_x as f32), px(base_y as f32)));
+            builder.close();
+            *open = false;
+        }
+    };
     let mut prev: Option<(f64, f64)> = None;
     for_each_polyline_point(values, projection, stroke_visible, ctx, |pt| match pt {
         Some(curr) => {
@@ -129,7 +147,6 @@ pub(super) fn paint_baseline_series(
                     let s = point(px(seg.start.0 as f32), px(seg.start.1 as f32));
                     let e = point(px(seg.end.0 as f32), px(seg.end.1 as f32));
                     let s_base = point(px(seg.start.0 as f32), px(base_y as f32));
-                    let e_base = point(px(seg.end.0 as f32), px(base_y as f32));
                     match seg.region {
                         BaselineRegion::Top => {
                             if !top_stroke_open {
@@ -139,11 +156,20 @@ pub(super) fn paint_baseline_series(
                             top_stroke.line_to(e);
                             bottom_stroke_open = false;
                             has_top_stroke = true;
-                            top_fill.move_to(s_base);
-                            top_fill.line_to(s);
+                            close_bottom_fill(
+                                &mut bottom_fill,
+                                &mut bottom_fill_open,
+                                last_bottom_x,
+                            );
+                            if !top_fill_open {
+                                top_fill.move_to(s_base);
+                                if (seg.start.1 - base_y).abs() > 0.0 {
+                                    top_fill.line_to(s);
+                                }
+                                top_fill_open = true;
+                            }
                             top_fill.line_to(e);
-                            top_fill.line_to(e_base);
-                            top_fill.close();
+                            last_top_x = seg.end.0;
                             has_top_fill = true;
                         }
                         BaselineRegion::Bottom => {
@@ -154,11 +180,16 @@ pub(super) fn paint_baseline_series(
                             bottom_stroke.line_to(e);
                             top_stroke_open = false;
                             has_bottom_stroke = true;
-                            bottom_fill.move_to(s_base);
-                            bottom_fill.line_to(s);
+                            close_top_fill(&mut top_fill, &mut top_fill_open, last_top_x);
+                            if !bottom_fill_open {
+                                bottom_fill.move_to(s_base);
+                                if (seg.start.1 - base_y).abs() > 0.0 {
+                                    bottom_fill.line_to(s);
+                                }
+                                bottom_fill_open = true;
+                            }
                             bottom_fill.line_to(e);
-                            bottom_fill.line_to(e_base);
-                            bottom_fill.close();
+                            last_bottom_x = seg.end.0;
                             has_bottom_fill = true;
                         }
                     }
@@ -170,8 +201,12 @@ pub(super) fn paint_baseline_series(
             prev = None;
             top_stroke_open = false;
             bottom_stroke_open = false;
+            close_top_fill(&mut top_fill, &mut top_fill_open, last_top_x);
+            close_bottom_fill(&mut bottom_fill, &mut bottom_fill_open, last_bottom_x);
         }
     });
+    close_top_fill(&mut top_fill, &mut top_fill_open, last_top_x);
+    close_bottom_fill(&mut bottom_fill, &mut bottom_fill_open, last_bottom_x);
 
     if has_top_fill && let Ok(path) = top_fill.build() {
         let (s0, s1) = if inverted {

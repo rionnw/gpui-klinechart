@@ -517,7 +517,72 @@ fn compute_volume_profile_from_indices(
     if total_volume <= 0.0 || max_bin_volume <= 0.0 || !total_volume.is_finite() {
         return None;
     }
+    Some(finalize_volume_profile_bins(
+        bins,
+        min_price,
+        max_price,
+        total_volume,
+        max_bin_volume,
+        value_area_percent,
+    ))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn accumulate_bar_into_bins(
+    bins: &mut [VolumeProfileBin],
+    min_price: f64,
+    bin_height: f64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    vol: f64,
+) {
+    if !vol.is_finite()
+        || vol <= 0.0
+        || !low.is_finite()
+        || !high.is_finite()
+        || !open.is_finite()
+        || !close.is_finite()
+    {
+        return;
+    }
+    let row_count = bins.len();
+    let is_up = close >= open;
+    if high <= low {
+        let k = (((low - min_price) / bin_height).floor() as usize).min(row_count - 1);
+        if is_up {
+            bins[k].up_volume += vol;
+        } else {
+            bins[k].down_volume += vol;
+        }
+    } else {
+        let bar_span = high - low;
+        let first = (((low - min_price) / bin_height).floor() as usize).min(row_count - 1);
+        let last = (((high - min_price) / bin_height).floor() as usize).min(row_count - 1);
+        for bin in &mut bins[first..=last] {
+            let overlap = high.min(bin.high) - low.max(bin.low);
+            if overlap > 0.0 {
+                let share = vol * (overlap / bar_span);
+                if is_up {
+                    bin.up_volume += share;
+                } else {
+                    bin.down_volume += share;
+                }
+            }
+        }
+    }
+}
+
+fn finalize_volume_profile_bins(
+    bins: Vec<VolumeProfileBin>,
+    min_price: f64,
+    max_price: f64,
+    total_volume: f64,
+    max_bin_volume: f64,
+    value_area_percent: f32,
+) -> VolumeProfileSnapshot {
+    let row_count = bins.len();
     // Tie-break POC to the bin closest to the middle index (then lower index).
     let mid_f = row_count.saturating_sub(1) as f64 * 0.5;
     let tie_eps = 1e-12 * max_bin_volume;
@@ -567,7 +632,7 @@ fn compute_volume_profile_from_indices(
         }
     }
 
-    Some(VolumeProfileSnapshot {
+    VolumeProfileSnapshot {
         min_price,
         max_price,
         total_volume,
@@ -579,7 +644,60 @@ fn compute_volume_profile_from_indices(
         value_area_low: bins[lo].low,
         value_area_high: bins[hi].high,
         bins,
-    })
+    }
+}
+
+fn finalize_from_bins(
+    bins: Vec<VolumeProfileBin>,
+    min_price: f64,
+    max_price: f64,
+    value_area_percent: f32,
+) -> Option<VolumeProfileSnapshot> {
+    let mut total_volume = 0.0_f64;
+    let mut max_bin_volume = 0.0_f64;
+    for bin in &bins {
+        let vol = bin.total_volume();
+        total_volume += vol;
+        if vol > max_bin_volume {
+            max_bin_volume = vol;
+        }
+    }
+    if total_volume <= 0.0 || max_bin_volume <= 0.0 || !total_volume.is_finite() {
+        return None;
+    }
+    Some(finalize_volume_profile_bins(
+        bins,
+        min_price,
+        max_price,
+        total_volume,
+        max_bin_volume,
+        value_area_percent,
+    ))
+}
+
+fn build_empty_bins(
+    min_price: f64,
+    max_price: f64,
+    row_count: usize,
+) -> (Vec<VolumeProfileBin>, f64) {
+    let price_span = max_price - min_price;
+    let bin_height = price_span / row_count as f64;
+    let mut bins = Vec::with_capacity(row_count);
+    for k in 0..row_count {
+        let lo = min_price + (k as f64) * bin_height;
+        let hi = if k + 1 == row_count {
+            max_price
+        } else {
+            min_price + ((k + 1) as f64) * bin_height
+        };
+        bins.push(VolumeProfileBin {
+            low: lo,
+            high: hi,
+            up_volume: 0.0,
+            down_volume: 0.0,
+        });
+    }
+    (bins, bin_height)
 }
 
 #[inline]
@@ -613,10 +731,22 @@ struct SessionCacheMeta {
     va_pct_bits: u32,
 }
 
+#[derive(Debug, Clone)]
+struct VisibleTailBase {
+    min_price: f64,
+    max_price: f64,
+    bin_height: f64,
+    base_bins: Vec<VolumeProfileBin>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct VolumeProfileScratch {
     key: Option<CacheKey>,
     snapshot: Option<Rc<VolumeProfileSnapshot>>,
+    last_store_len: usize,
+    last_view_len: usize,
+    last_tail_ts: Option<i64>,
+    tail_base: Option<VisibleTailBase>,
     session_meta: Option<SessionCacheMeta>,
     session_last_revision: u64,
     session_last_len: usize,
@@ -628,6 +758,10 @@ impl VolumeProfileScratch {
     fn clear(&mut self) {
         self.key = None;
         self.snapshot = None;
+        self.last_store_len = 0;
+        self.last_view_len = 0;
+        self.last_tail_ts = None;
+        self.tail_base = None;
         self.session_meta = None;
         self.session_last_revision = 0;
         self.session_last_len = 0;
@@ -649,6 +783,10 @@ pub struct VolumeProfilePrimitive {
     style: VolumeProfileStyle,
     layer: PrimitiveLayer,
     scratch: RefCell<VolumeProfileScratch>,
+    #[cfg(test)]
+    full_recompute_count: std::cell::Cell<usize>,
+    #[cfg(test)]
+    tail_update_count: std::cell::Cell<usize>,
 }
 
 impl Default for VolumeProfilePrimitive {
@@ -671,6 +809,10 @@ impl VolumeProfilePrimitive {
             style: VolumeProfileStyle::default(),
             layer: PrimitiveLayer::BehindSeries,
             scratch: RefCell::new(VolumeProfileScratch::default()),
+            #[cfg(test)]
+            full_recompute_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            tail_update_count: std::cell::Cell::new(0),
         }
     }
 
@@ -796,22 +938,26 @@ impl VolumeProfilePrimitive {
         self.layer = layer;
     }
 
-    fn single_snapshot_for_ctx(
+    fn single_snapshot_for_model(
         &self,
-        ctx: &PrimitivePaintContext<'_>,
+        model: &ChartModel,
+        visible_range: Range<usize>,
     ) -> Option<Rc<VolumeProfileSnapshot>> {
-        let model = ctx.model();
         if model.is_scalar_main() {
             return None;
         }
         let store = model.store();
         let (scope_tag, range_start, range_end, view_range) = match &self.scope {
             VolumeProfileScope::VisibleRange => {
-                let visible = ctx.visible_range();
-                if visible.is_empty() {
+                if visible_range.is_empty() {
                     return None;
                 }
-                (0u8, visible.start as i64, visible.end as i64, visible)
+                (
+                    0u8,
+                    visible_range.start as i64,
+                    visible_range.end as i64,
+                    visible_range,
+                )
             }
             VolumeProfileScope::Range { start, end } => {
                 let v0 = model.view_lower_bound_timestamp(*start);
@@ -824,6 +970,9 @@ impl VolumeProfilePrimitive {
             VolumeProfileScope::Sessions(_) => return None,
         };
 
+        let store_len = store.len();
+        let view_len = model.view_len();
+        let curr_last_ts = store.timestamps().last().copied();
         let key = CacheKey {
             scope_tag,
             store_id: store.id(),
@@ -836,29 +985,155 @@ impl VolumeProfilePrimitive {
             va_pct_bits: canonical_f32_bits(self.style.value_area_percent),
         };
 
-        let cached = {
-            let scratch = self.scratch.borrow();
-            if scratch.key == Some(key) {
-                Some(scratch.snapshot.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(hit) = cached {
-            return hit;
+        enum CacheDecision {
+            Hit(Option<Rc<VolumeProfileSnapshot>>),
+            TailUpdate(VisibleTailBase),
+            Recompute,
         }
 
-        let computed = compute_volume_profile_for_view(
-            model,
-            view_range,
-            self.style.row_count,
-            self.style.value_area_percent,
-        )
-        .map(Rc::new);
-        let mut scratch = self.scratch.borrow_mut();
-        scratch.key = Some(key);
-        scratch.snapshot.clone_from(&computed);
-        computed
+        let decision = {
+            let scratch = self.scratch.borrow();
+            if scratch.key == Some(key) {
+                CacheDecision::Hit(scratch.snapshot.clone())
+            } else if let Some(prev) = scratch.key
+                && prev.scope_tag == key.scope_tag
+                && prev.store_id == key.store_id
+                && prev.generation == key.generation
+                && prev.view_revision == key.view_revision
+                && prev.range_start == key.range_start
+                && prev.range_end == key.range_end
+                && prev.row_count == key.row_count
+                && prev.va_pct_bits == key.va_pct_bits
+            {
+                if scope_tag == 1
+                    && store_len >= scratch.last_store_len
+                    && view_len >= scratch.last_view_len
+                    && scratch.last_tail_ts.is_some_and(|t| t >= range_end)
+                    && curr_last_ts.is_some_and(|t| t >= range_end)
+                {
+                    // Fixed historical [start, end) range cannot be affected by a
+                    // live tail upsert/append at timestamp >= end.
+                    CacheDecision::Hit(scratch.snapshot.clone())
+                } else if scope_tag == 0
+                    && store_len >= scratch.last_store_len
+                    && view_len >= scratch.last_view_len
+                    && view_range.end < scratch.last_view_len
+                    && view_range.end < view_len
+                {
+                    // Tail bar sits strictly past the visible window.
+                    CacheDecision::Hit(scratch.snapshot.clone())
+                } else if scope_tag == 0
+                    && store_len >= scratch.last_store_len
+                    && view_len == scratch.last_view_len
+                    && view_range.end == view_len
+                    && store_len > 0
+                    && model
+                        .view_source_index(view_len - 1)
+                        .is_some_and(|last_view_src| last_view_src != store_len - 1)
+                {
+                    // Tail bar is excluded by view_time_ranges, so live tail
+                    // upserts cannot affect any bar in the active view.
+                    CacheDecision::Hit(scratch.snapshot.clone())
+                } else if scope_tag == 0
+                    && store_len == scratch.last_store_len
+                    && view_len == scratch.last_view_len
+                    && view_range.end == view_len
+                    && let Some(tail_idx) = store_len.checked_sub(1)
+                    && model.view_source_index(view_range.end - 1) == Some(tail_idx)
+                    && let Some(ref base) = scratch.tail_base
+                    && let Some(tail) = store.get(tail_idx)
+                    && tail.open.is_finite()
+                    && tail.high.is_finite()
+                    && tail.low.is_finite()
+                    && tail.close.is_finite()
+                    && tail.volume.is_finite()
+                    && tail.volume >= 0.0
+                    && tail.low >= base.min_price
+                    && tail.high <= base.max_price
+                {
+                    CacheDecision::TailUpdate(base.clone())
+                } else {
+                    CacheDecision::Recompute
+                }
+            } else {
+                CacheDecision::Recompute
+            }
+        };
+
+        match decision {
+            CacheDecision::Hit(hit) => {
+                let mut scratch = self.scratch.borrow_mut();
+                scratch.key = Some(key);
+                scratch.last_store_len = store_len;
+                scratch.last_view_len = view_len;
+                scratch.last_tail_ts = curr_last_ts;
+                hit
+            }
+            CacheDecision::TailUpdate(base) => {
+                #[cfg(test)]
+                self.tail_update_count.set(self.tail_update_count.get() + 1);
+                let mut bins = base.base_bins.clone();
+                let tail = store.get(store_len - 1).expect("tail index valid");
+                accumulate_bar_into_bins(
+                    &mut bins,
+                    base.min_price,
+                    base.bin_height,
+                    tail.open,
+                    tail.high,
+                    tail.low,
+                    tail.close,
+                    tail.volume,
+                );
+                let computed = finalize_from_bins(
+                    bins,
+                    base.min_price,
+                    base.max_price,
+                    self.style.value_area_percent,
+                )
+                .map(Rc::new);
+                let mut scratch = self.scratch.borrow_mut();
+                scratch.key = Some(key);
+                scratch.snapshot.clone_from(&computed);
+                scratch.last_store_len = store_len;
+                scratch.last_view_len = view_len;
+                scratch.last_tail_ts = curr_last_ts;
+                computed
+            }
+            CacheDecision::Recompute => {
+                #[cfg(test)]
+                self.full_recompute_count
+                    .set(self.full_recompute_count.get() + 1);
+                let tail_src = (scope_tag == 0
+                    && view_range.end == view_len
+                    && view_range.len() >= 2
+                    && store_len > 0
+                    && model.view_source_index(view_range.end - 1) == Some(store_len - 1))
+                .then_some(store_len - 1);
+                let (computed, tail_base) = compute_volume_profile_for_view_with_tail_base(
+                    model,
+                    view_range,
+                    self.style.row_count,
+                    self.style.value_area_percent,
+                    tail_src,
+                );
+                let computed = computed.map(Rc::new);
+                let mut scratch = self.scratch.borrow_mut();
+                scratch.key = Some(key);
+                scratch.snapshot.clone_from(&computed);
+                scratch.last_store_len = store_len;
+                scratch.last_view_len = view_len;
+                scratch.last_tail_ts = curr_last_ts;
+                scratch.tail_base = tail_base;
+                computed
+            }
+        }
+    }
+
+    fn single_snapshot_for_ctx(
+        &self,
+        ctx: &PrimitivePaintContext<'_>,
+    ) -> Option<Rc<VolumeProfileSnapshot>> {
+        self.single_snapshot_for_model(ctx.model(), ctx.visible_range())
     }
 
     fn sync_session_cache(&self, model: &ChartModel) {
@@ -1114,6 +1389,113 @@ fn compute_volume_profile_for_view(
         row_count,
         value_area_percent,
     )
+}
+
+fn compute_volume_profile_for_view_with_tail_base(
+    model: &ChartModel,
+    view_range: Range<usize>,
+    row_count: usize,
+    value_area_percent: f32,
+    tail_src: Option<usize>,
+) -> (Option<VolumeProfileSnapshot>, Option<VisibleTailBase>) {
+    let Some(tail_idx) = tail_src else {
+        return (
+            compute_volume_profile_for_view(model, view_range, row_count, value_area_percent),
+            None,
+        );
+    };
+    if row_count == 0 || !value_area_percent.is_finite() || view_range.is_empty() {
+        return (None, None);
+    }
+    let store = model.store();
+    let opens = store.opens();
+    let highs = store.highs();
+    let lows = store.lows();
+    let closes = store.closes();
+    let volumes = store.volumes();
+
+    let mut base_min = f64::INFINITY;
+    let mut base_max = f64::NEG_INFINITY;
+    let mut has_base_positive_volume = false;
+    model.for_each_source_index_in_view(view_range.clone(), |_, idx| {
+        if idx == tail_idx {
+            return;
+        }
+        let vol = volumes[idx];
+        let low = lows[idx];
+        let high = highs[idx];
+        let open = opens[idx];
+        let close = closes[idx];
+        if vol.is_finite()
+            && vol > 0.0
+            && low.is_finite()
+            && high.is_finite()
+            && open.is_finite()
+            && close.is_finite()
+        {
+            base_min = base_min.min(low);
+            base_max = base_max.max(high);
+            has_base_positive_volume = true;
+        }
+    });
+
+    let tail_valid = volumes[tail_idx].is_finite()
+        && volumes[tail_idx] >= 0.0
+        && lows[tail_idx].is_finite()
+        && highs[tail_idx].is_finite()
+        && opens[tail_idx].is_finite()
+        && closes[tail_idx].is_finite();
+    let tail_fits_base = has_base_positive_volume
+        && base_min.is_finite()
+        && base_max.is_finite()
+        && base_max > base_min
+        && (base_max - base_min).is_finite()
+        && tail_valid
+        && lows[tail_idx] >= base_min
+        && highs[tail_idx] <= base_max;
+
+    if !tail_fits_base {
+        return (
+            compute_volume_profile_for_view(model, view_range, row_count, value_area_percent),
+            None,
+        );
+    }
+
+    let (mut base_bins, bin_height) = build_empty_bins(base_min, base_max, row_count);
+    model.for_each_source_index_in_view(view_range, |_, idx| {
+        if idx == tail_idx {
+            return;
+        }
+        accumulate_bar_into_bins(
+            &mut base_bins,
+            base_min,
+            bin_height,
+            opens[idx],
+            highs[idx],
+            lows[idx],
+            closes[idx],
+            volumes[idx],
+        );
+    });
+    let mut full_bins = base_bins.clone();
+    accumulate_bar_into_bins(
+        &mut full_bins,
+        base_min,
+        bin_height,
+        opens[tail_idx],
+        highs[tail_idx],
+        lows[tail_idx],
+        closes[tail_idx],
+        volumes[tail_idx],
+    );
+    let snap = finalize_from_bins(full_bins, base_min, base_max, value_area_percent);
+    let base = VisibleTailBase {
+        min_price: base_min,
+        max_price: base_max,
+        bin_height,
+        base_bins,
+    };
+    (snap, Some(base))
 }
 
 fn visible_session_start(prefix_max_end: &[i64], vis_lo_ts: i64) -> usize {
@@ -1514,5 +1896,161 @@ mod tests {
         );
         assert!((s1_tick.total_volume - 600.0).abs() < 1e-9);
         assert_eq!(canonical_f32_bits(-0.0), canonical_f32_bits(0.0));
+    }
+
+    #[test]
+    fn volume_profile_range_skips_recompute_on_live_tail_and_updates_on_prepend_or_inside_range() {
+        let mut model = ChartModel::default();
+        let bars = vec![
+            bar(100, 100.0, 110.0, 95.0, 105.0, 100.0),
+            bar(200, 105.0, 112.0, 98.0, 108.0, 150.0),
+            bar(300, 108.0, 115.0, 102.0, 111.0, 200.0),
+            bar(400, 111.0, 116.0, 106.0, 114.0, 250.0),
+        ];
+        model.store_mut().try_replace_all(&bars).unwrap();
+
+        let mut vp = VolumeProfilePrimitive::new();
+        vp.try_set_profile_scope(VolumeProfileScope::Range {
+            start: 100,
+            end: 300,
+        })
+        .unwrap();
+
+        let snap0 = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        assert!((snap0.total_volume - 250.0).abs() < 1e-9);
+
+        // Live tail tick strictly past `end` (400 > 300) must skip recompute.
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 111.0, 120.0, 106.0, 118.0, 900.0))
+            .unwrap();
+        let snap1 = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        assert!(Rc::ptr_eq(&snap0, &snap1));
+
+        // Prepending older history bumps generation and forces recompute.
+        model
+            .store_mut()
+            .try_prepend(bar(50, 98.0, 104.0, 94.0, 101.0, 80.0))
+            .unwrap();
+        let snap2 = vp.single_snapshot_for_model(&model, 0..5).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 2);
+        assert!(!Rc::ptr_eq(&snap0, &snap2));
+
+        // When tail bar sits inside [start, end), live tail upsert must recompute.
+        vp.try_set_profile_scope(VolumeProfileScope::Range {
+            start: 100,
+            end: 500,
+        })
+        .unwrap();
+        let snap3 = vp.single_snapshot_for_model(&model, 0..5).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 3);
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 111.0, 122.0, 106.0, 120.0, 1_100.0))
+            .unwrap();
+        let snap4 = vp.single_snapshot_for_model(&model, 0..5).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 4);
+        assert!((snap4.total_volume - snap3.total_volume - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn volume_profile_visible_range_skips_outside_tail_and_updates_tail_incrementally() {
+        let mut model = ChartModel::default();
+        let bars = vec![
+            bar(100, 100.0, 120.0, 90.0, 110.0, 100.0),
+            bar(200, 110.0, 125.0, 95.0, 115.0, 150.0),
+            bar(300, 115.0, 118.0, 100.0, 112.0, 200.0),
+            bar(400, 112.0, 116.0, 104.0, 114.0, 250.0),
+        ];
+        model.store_mut().try_replace_all(&bars).unwrap();
+
+        let vp = VolumeProfilePrimitive::new();
+
+        // When tail bar (index 3) is outside visible range 0..3, tail tick skips recompute.
+        let hist0 = vp.single_snapshot_for_model(&model, 0..3).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 112.0, 130.0, 104.0, 128.0, 500.0))
+            .unwrap();
+        let hist1 = vp.single_snapshot_for_model(&model, 0..3).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        assert!(Rc::ptr_eq(&hist0, &hist1));
+
+        // When tail bar is inside visible range 0..4: first compute has high=130 > base_max=125
+        // so tail_base is not built; after bringing tail back inside base [90, 125], subsequent
+        // live tail upserts use the incremental tail update path with exact parity.
+        let _ = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 2);
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 112.0, 120.0, 102.0, 118.0, 700.0))
+            .unwrap();
+        let full_base = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 3);
+        assert_eq!(vp.tail_update_count.get(), 0);
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 112.0, 122.0, 101.0, 121.0, 750.0))
+            .unwrap();
+        let inc1 = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 3);
+        assert_eq!(vp.tail_update_count.get(), 1);
+        let expected = compute_volume_profile(model.store(), 0..4, 24, 70.0).unwrap();
+        assert!((inc1.total_volume - expected.total_volume).abs() < 1e-9);
+        assert_eq!(inc1.poc_index, expected.poc_index);
+        assert_eq!(inc1.value_area_low_index, expected.value_area_low_index);
+        assert_eq!(inc1.value_area_high_index, expected.value_area_high_index);
+        assert!(!Rc::ptr_eq(&full_base, &inc1));
+
+        // Expanding tail bar past base high (125 -> 160) falls back cleanly to full recompute.
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 112.0, 160.0, 102.0, 155.0, 900.0))
+            .unwrap();
+        let fallback = vp.single_snapshot_for_model(&model, 0..4).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 4);
+        assert!((fallback.max_price - 160.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn volume_profile_visible_range_skips_tail_excluded_by_view_time_ranges() {
+        let mut model = ChartModel::default();
+        let bars = vec![
+            bar(100, 100.0, 110.0, 95.0, 105.0, 100.0),
+            bar(200, 105.0, 115.0, 98.0, 108.0, 150.0),
+            bar(300, 108.0, 118.0, 102.0, 112.0, 200.0),
+            bar(400, 112.0, 120.0, 106.0, 115.0, 250.0),
+        ];
+        model.store_mut().try_replace_all(&bars).unwrap();
+        model.try_set_view_time_ranges(&[(100, 350)]).unwrap();
+        assert_eq!(model.view_len(), 3);
+
+        let vp = VolumeProfilePrimitive::new();
+        let snap0 = vp.single_snapshot_for_model(&model, 0..3).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        assert!((snap0.total_volume - 450.0).abs() < 1e-9);
+
+        // Live tail upsert on excluded bar (ts=400 >= 350) must skip recompute.
+        model
+            .store_mut()
+            .try_upsert_last(bar(400, 112.0, 130.0, 106.0, 128.0, 900.0))
+            .unwrap();
+        let snap1 = vp.single_snapshot_for_model(&model, 0..3).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 1);
+        assert!(Rc::ptr_eq(&snap0, &snap1));
+
+        // Appending a bar outside the view range bumps ChartModel::view_revision()
+        // when the view cache rebuilds, triggering one recompute with unchanged volume.
+        model
+            .store_mut()
+            .try_append(bar(500, 128.0, 135.0, 120.0, 132.0, 400.0))
+            .unwrap();
+        assert_eq!(model.view_len(), 3);
+        let snap2 = vp.single_snapshot_for_model(&model, 0..3).unwrap();
+        assert_eq!(vp.full_recompute_count.get(), 2);
+        assert!((snap2.total_volume - 450.0).abs() < 1e-9);
     }
 }

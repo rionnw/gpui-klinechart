@@ -1,8 +1,10 @@
 //! Bar markers and time-axis event badges (`MarksPrimitive`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::{
     App, Bounds, Corners, CursorStyle, FontWeight, Hsla, PathBuilder, Pixels, Point, TextAlign,
@@ -127,6 +129,28 @@ impl<'a> MarkHit<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimescaleClustersKey {
+    store_id: u64,
+    generation: u64,
+    revision: u64,
+    view_revision: u64,
+    view_len: usize,
+    visible_start: usize,
+    visible_end: usize,
+    first_x_bits: Option<u64>,
+    last_x_bits: Option<u64>,
+    plot_bounds_bits: [u32; 4],
+    marks_revision: u64,
+    radius_bits: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedTimescaleClusters {
+    key: Option<TimescaleClustersKey>,
+    clusters: Rc<[(usize, f64, f64, usize)]>,
+}
+
 /// Pane-scoped `AboveSeries` primitive for bar markers and in-plot bottom
 /// event bubbles.
 #[derive(Debug, Clone)]
@@ -135,6 +159,7 @@ pub struct MarksPrimitive {
     visible: bool,
     bar_marks: Vec<BarMark>,
     timescale_marks: Vec<TimescaleMark>,
+    marks_revision: u64,
     hovered_timescale_id: Option<String>,
     hovered_bar_id: Option<String>,
     show_bar_marks: bool,
@@ -147,6 +172,9 @@ pub struct MarksPrimitive {
     timescale_bubble_radius: f32,
     bar_mark_font_size: Option<f32>,
     bar_mark_text_color: Option<Color>,
+    cached_clusters: RefCell<CachedTimescaleClusters>,
+    #[cfg(test)]
+    cluster_build_count: std::cell::Cell<usize>,
 }
 
 impl MarksPrimitive {
@@ -162,6 +190,7 @@ impl MarksPrimitive {
             visible: true,
             bar_marks: Vec::new(),
             timescale_marks: Vec::new(),
+            marks_revision: 0,
             hovered_timescale_id: None,
             hovered_bar_id: None,
             show_bar_marks: true,
@@ -174,6 +203,9 @@ impl MarksPrimitive {
             timescale_bubble_radius: DEFAULT_TIMESCALE_BUBBLE_RADIUS,
             bar_mark_font_size: None,
             bar_mark_text_color: None,
+            cached_clusters: RefCell::new(CachedTimescaleClusters::default()),
+            #[cfg(test)]
+            cluster_build_count: std::cell::Cell::new(0),
         })
     }
 
@@ -223,6 +255,8 @@ impl MarksPrimitive {
         }
         marks.sort_by_key(|m| m.timestamp);
         self.timescale_marks = marks;
+        self.marks_revision = self.marks_revision.wrapping_add(1);
+        self.cached_clusters.borrow_mut().key = None;
         Ok(())
     }
 
@@ -386,6 +420,8 @@ impl MarksPrimitive {
     pub fn clear(&mut self) {
         self.bar_marks.clear();
         self.timescale_marks.clear();
+        self.marks_revision = self.marks_revision.wrapping_add(1);
+        self.cached_clusters.borrow_mut().key = None;
         self.hovered_timescale_id = None;
         self.hovered_bar_id = None;
     }
@@ -558,6 +594,82 @@ fn visible_timescale_clusters(
         clusters.push((idx, x, cy, 1));
     }
     clusters
+}
+
+#[inline]
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+#[inline]
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+impl MarksPrimitive {
+    fn timescale_clusters_cached(
+        &self,
+        radius: f64,
+        ctx: &PrimitivePaintContext<'_>,
+    ) -> Rc<[(usize, f64, f64, usize)]> {
+        let model = ctx.model();
+        let store = model.store();
+        let visible = ctx.visible_range();
+        let plot = ctx.plot_bounds();
+        let (first_x_bits, last_x_bits) = if visible.is_empty() {
+            (None, None)
+        } else {
+            (
+                ctx.index_to_x(visible.start).map(canonical_f64_bits),
+                ctx.index_to_x(visible.end - 1).map(canonical_f64_bits),
+            )
+        };
+        let key = TimescaleClustersKey {
+            store_id: store.id(),
+            generation: store.generation(),
+            revision: store.revision(),
+            view_revision: model.view_revision(),
+            view_len: model.view_len(),
+            visible_start: visible.start,
+            visible_end: visible.end,
+            first_x_bits,
+            last_x_bits,
+            plot_bounds_bits: [
+                canonical_f32_bits(f32::from(plot.origin.x)),
+                canonical_f32_bits(f32::from(plot.origin.y)),
+                canonical_f32_bits(f32::from(plot.size.width)),
+                canonical_f32_bits(f32::from(plot.size.height)),
+            ],
+            marks_revision: self.marks_revision,
+            radius_bits: canonical_f64_bits(radius),
+        };
+        {
+            let cache = self.cached_clusters.borrow();
+            if cache.key == Some(key) {
+                return Rc::clone(&cache.clusters);
+            }
+        }
+        #[cfg(test)]
+        self.cluster_build_count
+            .set(self.cluster_build_count.get() + 1);
+        let built: Rc<[(usize, f64, f64, usize)]> = Rc::from(visible_timescale_clusters(
+            &self.timescale_marks,
+            radius,
+            ctx,
+        ));
+        let mut cache = self.cached_clusters.borrow_mut();
+        cache.key = Some(key);
+        cache.clusters = Rc::clone(&built);
+        built
+    }
 }
 
 fn paint_mark_glyph(
@@ -742,7 +854,7 @@ impl Primitive for MarksPrimitive {
 
         if self.show_timescale_marks {
             let radius = f64::from(self.timescale_bubble_radius);
-            let clusters = visible_timescale_clusters(&self.timescale_marks, radius, ctx);
+            let clusters = self.timescale_clusters_cached(radius, ctx);
             if !clusters.is_empty() {
                 let plot = ctx.plot_bounds();
                 let plot_x0 = f32::from(plot.origin.x) as f64;
@@ -753,7 +865,7 @@ impl Primitive for MarksPrimitive {
                 let font_size = timescale_bubble_font_size(self.timescale_bubble_radius);
                 let line_h = f64::from(font_size * 1.25);
 
-                for (idx, bx, by, _count) in clusters {
+                for &(idx, bx, by, _count) in clusters.iter() {
                     if bx < plot_x0 - radius || bx > plot_x1 + radius {
                         continue;
                     }
@@ -766,19 +878,17 @@ impl Primitive for MarksPrimitive {
                     if is_hovered {
                         let mut guide_color = base_color;
                         guide_color.a *= 0.75;
-                        let mut y = plot_y0;
                         let y_end = by - radius;
-                        let sx = ctx.snap(bx);
-                        while y < y_end {
-                            let seg_h = (y_end - y).min(4.0);
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(sx as f32), px(y as f32)),
-                                    size(px(ctx.hairline() as f32), px(seg_h as f32)),
-                                ),
-                                guide_color,
-                            ));
-                            y += 8.0;
+                        if y_end > plot_y0 {
+                            let sx = ctx.snap(bx);
+                            let stroke_w = ctx.hairline().max(1.0) as f32;
+                            let mut builder =
+                                PathBuilder::stroke(px(stroke_w)).dash_array(&[px(4.0), px(4.0)]);
+                            builder.move_to(point(px(sx as f32), px(plot_y0 as f32)));
+                            builder.line_to(point(px(sx as f32), px(y_end as f32)));
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, guide_color);
+                            }
                         }
                         if self.show_tooltips
                             && let Some(tip) = mark.tooltip.as_deref()
@@ -843,8 +953,8 @@ impl Primitive for MarksPrimitive {
             PrimitiveHitPass::Plot => {
                 if self.show_timescale_marks {
                     let radius = f64::from(self.timescale_bubble_radius);
-                    let clusters = visible_timescale_clusters(&self.timescale_marks, radius, ctx);
-                    for (idx, bx, by, _) in clusters.into_iter().rev() {
+                    let clusters = self.timescale_clusters_cached(radius, ctx);
+                    for &(idx, bx, by, _) in clusters.iter().rev() {
                         if (pt.0 - bx).hypot(pt.1 - by) <= radius + 4.0 {
                             return Some(PrimitiveHit::new(
                                 Cow::Owned(format!(
@@ -1121,5 +1231,117 @@ mod tests {
         assert_eq!(timescale_bubble_font_size(5.0), 7.0);
         assert!((timescale_bubble_font_size(18.0) - 19.0).abs() < 1e-6);
         assert_eq!(timescale_bubble_font_size(32.0), 22.0);
+    }
+
+    #[gpui_kit::test]
+    fn marks_caches_timescale_clusters_across_paint_and_hit_test(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas};
+        use gpui_klinechart::core::{Bar, ValueScale, ValueScaleMode};
+        use gpui_klinechart::{ChartFrame, PaneAxis, PrimitiveFrame, paint_chart_frame};
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[
+                Bar::new(1_000, 100.0, 105.0, 95.0, 102.0, 10.0).unwrap(),
+                Bar::new(2_000, 102.0, 108.0, 99.0, 104.0, 12.0).unwrap(),
+            ])
+            .unwrap();
+        let mut marks = MarksPrimitive::try_new(PaneId::Main).unwrap();
+        marks
+            .try_set_timescale_marks(vec![TimescaleMark {
+                id: "ev1".to_owned(),
+                timestamp: 1_000,
+                label: "E".to_owned(),
+                color: None,
+                tooltip: Some("Earnings".to_owned()),
+                priority: 1,
+            }])
+            .unwrap();
+        marks.set_hovered_timescale_mark(Some("ev1".to_owned()));
+        let marks = Rc::new(RefCell::new(marks));
+
+        struct Probe(Rc<RefCell<MarksPrimitive>>);
+        impl Primitive for Probe {
+            fn scope(&self) -> PrimitiveScope {
+                self.0.borrow().scope()
+            }
+            fn paint_plot(
+                &self,
+                ctx: &PrimitivePaintContext<'_>,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                let m = self.0.borrow();
+                m.paint_plot(ctx, window, cx);
+                // Re-query hit_test inside the same frame geometry — must hit cache.
+                let _ = m.hit_test(point(px(10.0), px(10.0)), PrimitiveHitPass::Plot, ctx);
+            }
+        }
+
+        struct Host {
+            model: Rc<ChartModel>,
+            probe: Rc<Probe>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let model = Rc::clone(&self.model);
+                let probe = self.probe.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let scale = ValueScale::new(ValueScaleMode::Linear, 90.0, 115.0).unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame = PrimitiveFrame::new(&scope, probe.as_ref());
+                        let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let model = Rc::new(model);
+        let probe = Rc::new(Probe(Rc::clone(&marks)));
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                model,
+                probe,
+            })
+            .into();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(marks.borrow().cluster_build_count.get(), 1);
+
+        // Second frame with identical geometry reuses cached clusters.
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(marks.borrow().cluster_build_count.get(), 1);
+
+        // Updating timescale marks bumps marks_revision and invalidates cache.
+        marks
+            .borrow_mut()
+            .try_set_timescale_marks(vec![TimescaleMark {
+                id: "ev2".to_owned(),
+                timestamp: 2_000,
+                label: "D".to_owned(),
+                color: None,
+                tooltip: None,
+                priority: 1,
+            }])
+            .unwrap();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(marks.borrow().cluster_build_count.get(), 2);
     }
 }

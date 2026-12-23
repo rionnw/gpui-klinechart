@@ -304,11 +304,15 @@ def check_internal_layer_boundaries(errors: list[str]) -> None:
         "primitive.rs",
     }
     layer2_files = {"interaction.rs"}
-    layer4_files = {"chart.rs", "chart_entity_tests.rs", "lib.rs", "prelude.rs"}
+    layer4_files = {"lib.rs", "prelude.rs"}
 
     for path in sorted(src_root.rglob("*.rs")):
         rel = path.relative_to(src_root).as_posix()
-        if rel in layer4_files:
+        if (
+            rel in layer4_files
+            or rel.startswith("chart/")
+            or rel.startswith("chart_entity_tests/")
+        ):
             continue
         is_layer1 = rel in layer1_files or rel.startswith("style/")
         if is_layer1:

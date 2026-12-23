@@ -3,10 +3,12 @@
 
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{KeyDownEvent, Modifiers, MouseButton, Pixels, Point};
-use gpui_klinechart_core::ValueProjection;
+use gpui_klinechart_core::{TimeProjection, ValueProjection};
 
+use crate::layout::timestamp_to_screen_x_in_slice;
 use crate::pane::PaneId;
 use crate::primitive::{PrimitiveHit, PrimitiveId};
 
@@ -80,15 +82,21 @@ pub enum PointerAction {
     #[default]
     Propagate,
     /// Suppress built-in interaction (entering external pointer capture when
-    /// returned from `Down`) and immediately trigger auto-scale refit and
-    /// `cx.notify()` in the same frame so hosts mutating `Rc<RefCell<Primitive>>`
-    /// get zero-delay visual feedback.
+    /// returned from `Down`) and immediately trigger repaint and auto-scale
+    /// refit (`MouseMove` refits only panes with primitive autoscale
+    /// contributions, including clearing stale ones; `Down`/`Up`/`KeyDown`
+    /// perform full refits) in the same frame so hosts mutating
+    /// `Rc<RefCell<Primitive>>` get zero-delay visual feedback.
     Consume,
     /// Continue built-in interaction while still immediately triggering
-    /// auto-scale refit and `cx.notify()` (for example when hover state inside
-    /// a primitive changed).
+    /// repaint and auto-scale refit (`MouseMove` refits only panes with
+    /// primitive autoscale contributions, including clearing stale ones;
+    /// `Down`/`Up`/`KeyDown` perform full refits), for example when hover
+    /// state inside a primitive changed.
     PropagateAndRepaint,
 }
+
+pub(crate) type CachedViewTimestamps = Arc<(Vec<i64>, (Option<i64>, Option<i64>))>;
 
 /// Pointer, click, context-menu, or scroll event in chart domain coordinates.
 ///
@@ -126,6 +134,9 @@ pub struct ChartPointerEvent {
     pub hit: Option<(PrimitiveId, PrimitiveHit)>,
     pub(crate) value_projection: Option<ValueProjection>,
     pub(crate) container_origin_y: Option<f64>,
+    pub(crate) time_projection: Option<TimeProjection>,
+    pub(crate) container_origin_x: Option<f64>,
+    pub(crate) view_timestamps: Option<CachedViewTimestamps>,
 }
 
 impl fmt::Debug for ChartPointerEvent {
@@ -174,6 +185,40 @@ impl ChartPointerEvent {
     #[must_use]
     pub fn value_to_local_y(&self, value: f64) -> Option<f64> {
         Some(self.value_projection?.value_to_y(value)? - self.container_origin_y?)
+    }
+
+    /// Projects a continuous logical bar index onto window-space horizontal
+    /// coordinates matching [`Self::window_position`] and
+    /// [`crate::KLineChart::logical_to_x`].
+    #[must_use]
+    pub fn logical_to_x(&self, logical_index: f64) -> Option<f64> {
+        self.time_projection?.logical_to_x(logical_index)
+    }
+
+    /// Projects a continuous logical bar index onto chart-local horizontal
+    /// coordinates matching [`Self::local_position`] and
+    /// [`crate::KLineChart::logical_to_local_x`].
+    #[must_use]
+    pub fn logical_to_local_x(&self, logical_index: f64) -> Option<f64> {
+        Some(self.time_projection?.logical_to_x(logical_index)? - self.container_origin_x?)
+    }
+
+    /// Projects `timestamp` onto window-space horizontal coordinates using the
+    /// active view timeline captured when this event was created (exact match,
+    /// interior linear interpolation, or edge extrapolation).
+    #[must_use]
+    pub fn time_to_x(&self, timestamp: i64) -> Option<f64> {
+        let proj = self.time_projection.as_ref()?;
+        let (timestamps, edge_steps) = self.view_timestamps.as_deref()?;
+        timestamp_to_screen_x_in_slice(timestamps.as_slice(), *edge_steps, proj, timestamp)
+    }
+
+    /// Projects `timestamp` onto chart-local horizontal coordinates relative
+    /// to the container origin, matching [`Self::local_position`] and
+    /// [`crate::KLineChart::time_to_local_x`].
+    #[must_use]
+    pub fn time_to_local_x(&self, timestamp: i64) -> Option<f64> {
+        Some(self.time_to_x(timestamp)? - self.container_origin_x?)
     }
 }
 

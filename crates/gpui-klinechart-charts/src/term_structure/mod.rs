@@ -17,7 +17,7 @@ use gpui_kit::{
     MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
     Styled as _, Window, canvas, div,
 };
-use gpui_klinechart::{Color, LineStyle, TrendPalette, ValueFormatter};
+use gpui_klinechart::{ChartRenderCache, Color, LineStyle, TrendPalette, ValueFormatter};
 
 use self::paint::{
     CanonicalSlot, LegendChipHit, TermLayout, TermRenderCache, collect_canonical_slots,
@@ -707,6 +707,7 @@ pub fn paint_term_structure(
         hover,
         None,
         None,
+        None,
         #[cfg(test)]
         None,
         bounds,
@@ -730,6 +731,7 @@ pub struct TermStructureChart {
     on_click: Option<ClickCallback>,
     last_layout: Rc<Cell<Option<TermLayout>>>,
     render_cache: Rc<RefCell<Option<TermRenderCache>>>,
+    text_cache: Rc<ChartRenderCache>,
     #[cfg(test)]
     render_rebuild_count: Rc<Cell<usize>>,
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
@@ -758,6 +760,7 @@ impl TermStructureChart {
             on_click: None,
             last_layout: Rc::new(Cell::new(None)),
             render_cache: Rc::new(RefCell::new(None)),
+            text_cache: Rc::new(ChartRenderCache::new()),
             #[cfg(test)]
             render_rebuild_count: Rc::new(Cell::new(0)),
             legend_hits: Rc::new(RefCell::new(Vec::new())),
@@ -993,6 +996,7 @@ impl Render for TermStructureChart {
         let style_revision = self.style_revision;
         let last_layout = Rc::clone(&self.last_layout);
         let render_cache = Rc::clone(&self.render_cache);
+        let text_cache = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
@@ -1014,6 +1018,7 @@ impl Render for TermStructureChart {
                             hover.as_ref(),
                             Some(&slots),
                             Some((&render_cache, data_revision, style_revision)),
+                            Some(text_cache.as_ref()),
                             #[cfg(test)]
                             Some(&rebuild_counter),
                             bounds,

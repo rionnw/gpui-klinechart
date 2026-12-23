@@ -224,6 +224,7 @@ pub(crate) struct RenderCache {
     pub(super) pane_bounds_scratch: Vec<Bounds<Pixels>>,
     pub(super) value_ticks_scratch: Vec<f64>,
     pub(super) axis_tags_scratch: ValueAxisTagScratch,
+    pub(super) label_scratch: String,
     #[cfg(test)]
     pub(crate) time_ticks_scratch: TimeTickScratch,
     #[cfg(not(test))]

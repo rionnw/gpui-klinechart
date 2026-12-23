@@ -1,6 +1,7 @@
 //! Pure Layer-1 value and timestamp label formatting helpers plus axis tick
 //! spacing metrics shared across `primitive`, `runtime`, and `render`.
 
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ pub(crate) fn value_tick_metrics(style: &ChartStyle) -> (f64, f64) {
 ///    takes precedence over `ChartStyle::value_formatter`.
 /// 3. Otherwise `ChartStyle::value_formatter` runs, falling back to built-in
 ///    step-aware decimal formatting.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_pane_label(
     value: f64,
     step: f64,
@@ -49,6 +51,32 @@ pub(crate) fn format_pane_label(
     value_format: Option<&ValueFormat>,
     formatter: Option<&ValueFormatter>,
 ) -> String {
+    let mut out = String::new();
+    format_pane_label_into(
+        &mut out,
+        value,
+        step,
+        mode,
+        base,
+        default_min_move,
+        value_format,
+        formatter,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_pane_label_into(
+    out: &mut String,
+    value: f64,
+    step: f64,
+    mode: ValueScaleMode,
+    base: f64,
+    default_min_move: f64,
+    value_format: Option<&ValueFormat>,
+    formatter: Option<&ValueFormatter>,
+) {
+    out.clear();
     if matches!(
         mode,
         ValueScaleMode::Percentage | ValueScaleMode::IndexedTo100
@@ -58,19 +86,24 @@ pub(crate) fn format_pane_label(
             ..
         }) = value_format
         {
-            return pane_fmt(value);
+            out.push_str(&pane_fmt(value));
+            return;
         }
-        return format_value(value, step, mode, base, default_min_move);
+        format_value_into(out, value, step, mode, base, default_min_move);
+        return;
     }
     if let Some(format) = value_format {
-        return format.format_value(value, step);
+        format.format_value_into(out, value, step);
+        return;
     }
     if let Some(formatter) = formatter {
-        return formatter(value);
+        out.push_str(&formatter(value));
+        return;
     }
-    format_value(value, step, mode, base, default_min_move)
+    format_value_into(out, value, step, mode, base, default_min_move);
 }
 
+#[cfg(test)]
 pub(crate) fn format_value(
     raw_value: f64,
     step: f64,
@@ -78,8 +111,23 @@ pub(crate) fn format_value(
     base: f64,
     default_min_move: f64,
 ) -> String {
+    let mut out = String::new();
+    format_value_into(&mut out, raw_value, step, mode, base, default_min_move);
+    out
+}
+
+pub(crate) fn format_value_into(
+    out: &mut String,
+    raw_value: f64,
+    step: f64,
+    mode: ValueScaleMode,
+    base: f64,
+    default_min_move: f64,
+) {
+    out.clear();
     if !raw_value.is_finite() {
-        return "—".to_owned();
+        out.push('—');
+        return;
     }
     let base = safe_base(base);
     let percentage = mode == ValueScaleMode::Percentage;
@@ -102,65 +150,99 @@ pub(crate) fn format_value(
     } else {
         value
     };
-    let mut formatted = format!("{normalized:.decimals$}");
+    let _ = write!(out, "{normalized:.decimals$}");
     if percentage {
-        formatted.push('%');
+        out.push('%');
     }
-    formatted
 }
 
+#[cfg(test)]
 pub(crate) fn format_time_tick_label(
     timestamp: i64,
     weight: TimeTickWeight,
     tz_offset_seconds: i64,
 ) -> String {
+    let mut out = String::new();
+    format_time_tick_label_into(&mut out, timestamp, weight, tz_offset_seconds);
+    out
+}
+
+pub(crate) fn format_time_tick_label_into(
+    out: &mut String,
+    timestamp: i64,
+    weight: TimeTickWeight,
+    tz_offset_seconds: i64,
+) {
+    out.clear();
     let (year, month, day, hour, minute, second, millis) =
         civil_time_parts(timestamp, tz_offset_seconds);
     match weight {
-        TimeTickWeight::Year => format!("{year:04}"),
-        TimeTickWeight::Month => MONTH_ABBREVIATIONS
-            .get(month.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or("?")
-            .to_owned(),
-        TimeTickWeight::Day => format!("{day}"),
+        TimeTickWeight::Year => {
+            let _ = write!(out, "{year:04}");
+        }
+        TimeTickWeight::Month => {
+            out.push_str(
+                MONTH_ABBREVIATIONS
+                    .get(month.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or("?"),
+            );
+        }
+        TimeTickWeight::Day => {
+            let _ = write!(out, "{day}");
+        }
         TimeTickWeight::Hour12
         | TimeTickWeight::Hour6
         | TimeTickWeight::Hour3
         | TimeTickWeight::Hour1
         | TimeTickWeight::Minute30
         | TimeTickWeight::Minute5
-        | TimeTickWeight::Minute1 => format!("{hour:02}:{minute:02}"),
+        | TimeTickWeight::Minute1 => {
+            let _ = write!(out, "{hour:02}:{minute:02}");
+        }
         TimeTickWeight::Second30
         | TimeTickWeight::Second15
         | TimeTickWeight::Second5
-        | TimeTickWeight::Second => format!("{hour:02}:{minute:02}:{second:02}"),
+        | TimeTickWeight::Second => {
+            let _ = write!(out, "{hour:02}:{minute:02}:{second:02}");
+        }
         TimeTickWeight::Millisecond500
         | TimeTickWeight::Millisecond100
         | TimeTickWeight::Millisecond10
-        | TimeTickWeight::Millisecond1 => format!("{hour:02}:{minute:02}:{second:02}.{millis:03}"),
-        _ => format!("{hour:02}:{minute:02}"),
+        | TimeTickWeight::Millisecond1 => {
+            let _ = write!(out, "{hour:02}:{minute:02}:{second:02}.{millis:03}");
+        }
+        _ => {
+            let _ = write!(out, "{hour:02}:{minute:02}");
+        }
     }
 }
 
 pub(crate) fn format_time_label(timestamp: i64, style: &ChartStyle) -> String {
+    let mut out = String::new();
+    format_time_label_into(&mut out, timestamp, style);
+    out
+}
+
+pub(crate) fn format_time_label_into(out: &mut String, timestamp: i64, style: &ChartStyle) {
+    out.clear();
     match &style.time_formatter {
-        Some(formatter) => formatter(timestamp),
+        Some(formatter) => out.push_str(&formatter(timestamp)),
         None => {
             let tz_offset = style.resolve_time_zone_offset_seconds(timestamp);
             let (_, _, _, hour, minute, second, millis) = civil_time_parts(timestamp, tz_offset);
             if millis != 0 {
-                format!("{hour:02}:{minute:02}:{second:02}.{millis:03}")
+                let _ = write!(out, "{hour:02}:{minute:02}:{second:02}.{millis:03}");
             } else if second != 0 {
-                format!("{hour:02}:{minute:02}:{second:02}")
+                let _ = write!(out, "{hour:02}:{minute:02}:{second:02}");
             } else {
-                format!("{hour:02}:{minute:02}")
+                let _ = write!(out, "{hour:02}:{minute:02}");
             }
         }
     }
 }
 
-pub(crate) fn hash_value_format<H: Hasher>(format: &Option<ValueFormat>, hasher: &mut H) {
+pub(crate) fn hash_value_format<H: Hasher>(format: Option<&ValueFormat>, hasher: &mut H) {
     match format {
         None => 0u8.hash(hasher),
         Some(ValueFormat::Decimal {
@@ -440,5 +522,51 @@ mod tests {
             format_time_tick_label(base, TimeTickWeight::Minute1, 0),
             "13:05"
         );
+    }
+
+    #[test]
+    fn format_into_helpers_reuse_buffer_and_match_allocating_wrappers() {
+        use super::{format_pane_label_into, format_time_label_into, format_time_tick_label_into};
+        use gpui_klinechart_core::TimeTickWeight;
+
+        let style = ChartStyle::dark();
+        let mut buf = String::with_capacity(64);
+        let cap = buf.capacity();
+        buf.push_str("stale-prefix-to-clear");
+
+        format_pane_label_into(
+            &mut buf,
+            123.45,
+            0.5,
+            ValueScaleMode::Linear,
+            1.0,
+            0.01,
+            None,
+            None,
+        );
+        assert_eq!(buf, "123.45");
+        assert_eq!(buf.capacity(), cap);
+
+        format_pane_label_into(
+            &mut buf,
+            1_500.0,
+            100.0,
+            ValueScaleMode::Linear,
+            1.0,
+            0.01,
+            Some(&ValueFormat::volume()),
+            None,
+        );
+        assert_eq!(buf, "1.5K");
+        assert_eq!(buf.capacity(), cap);
+
+        let ts = 1_767_225_600_000_i64 + 13 * 3_600_000 + 5 * 60_000 + 9_427;
+        format_time_label_into(&mut buf, ts, &style);
+        assert_eq!(buf, "13:05:09.427");
+        assert_eq!(buf.capacity(), cap);
+
+        format_time_tick_label_into(&mut buf, ts, TimeTickWeight::Hour1, 0);
+        assert_eq!(buf, "13:05");
+        assert_eq!(buf.capacity(), cap);
     }
 }

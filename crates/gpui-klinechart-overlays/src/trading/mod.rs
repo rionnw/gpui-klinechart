@@ -2,682 +2,37 @@
 //! optional order-drag/action helper (`TradingInteractionHelper`).
 
 mod controller;
+mod paint;
+mod types;
 
 pub use controller::{TradingAction, TradingInteractionHelper};
+pub use types::{
+    ExecutionMark, OrderLine, PositionLine, TradeSide, TradingCardAlign, TradingCardStyle,
+    TradingHit, TradingStyle,
+};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use gpui_kit::{
-    App, Bounds, Corners, CursorStyle, FontWeight, Hsla, PathBuilder, Pixels, Point, TextAlign,
-    Window, fill, point, px, size,
-};
+use gpui_kit::{App, CursorStyle, Pixels, Point, Window};
 use gpui_klinechart::core::ChartModel;
 use gpui_klinechart::{
-    ChartStyle, Color, LinePattern, PaneId, Primitive, PrimitiveHit, PrimitiveHitPass,
-    PrimitiveLayer, PrimitivePaintContext, PrimitiveScope,
+    ChartStyle, LinePattern, PaneId, Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer,
+    PrimitivePaintContext, PrimitiveScope,
 };
 
 use crate::color::contrasting_text_color_over;
-use crate::error::{
-    OverlayError, validate_finite, validate_line_pattern, validate_non_empty_id, validate_positive,
-    validate_range,
-};
-use crate::stroke::{bounds_contains, paint_horizontal_line};
+use crate::error::{OverlayError, validate_line_pattern, validate_positive};
+use crate::stroke::bounds_contains;
 
-const ORDER_HIT_PREFIX: &str = "trading:order:";
-const POSITION_HIT_PREFIX: &str = "trading:pos:";
-const EXECUTION_HIT_PREFIX: &str = "trading:exec:";
+use paint::{
+    layout_order_card, layout_position_card, paint_executions, paint_order, paint_position,
+    should_show_axis_tag, side_color, visible_axis_y, visible_execution_range,
+};
+use types::{EXECUTION_HIT_PREFIX, ORDER_HIT_PREFIX, POSITION_HIT_PREFIX};
 
 const LINE_HIT_TOLERANCE: f64 = 5.0;
-const DEFAULT_CARD_HEIGHT: f32 = 20.0;
-const MIN_CARD_HEIGHT: f32 = 4.0;
-const MAX_CARD_HEIGHT: f32 = 96.0;
-const DEFAULT_CARD_CORNER_RADIUS: f32 = 3.0;
-const DEFAULT_CARD_MARGIN: f32 = 8.0;
-const DEFAULT_BUTTON_WIDTH: f32 = 18.0;
-const MAX_CARD_FONT_SIZE: f32 = 64.0;
-const DEFAULT_EXEC_SIZE: f32 = 9.0;
-
-/// Trade direction used for semantic default coloring (`Buy` -> `up_candle`,
-/// `Sell` -> `down_candle`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TradeSide {
-    /// Buy / long direction.
-    Buy,
-    /// Sell / short direction.
-    Sell,
-}
-
-/// Visual rendering style for inline order and position cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub enum TradingCardStyle {
-    /// Filled card background using the side/item color with contrasting text.
-    #[default]
-    Solid,
-    /// Panel-background fill with colored border, accent dividers, and colored text.
-    Outlined,
-}
-
-/// Horizontal alignment of inline order and position cards within the plot area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub enum TradingCardAlign {
-    /// Align cards to the left edge of the plot area offset by [`TradingStyle::card_margin`].
-    Left,
-    /// Center cards horizontally within the plot area.
-    Center,
-    /// Align cards to the right edge of the plot area offset by [`TradingStyle::card_margin`].
-    #[default]
-    Right,
-}
-
-/// Visual style configuration for [`TradingPrimitive`].
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[non_exhaustive]
-pub struct TradingStyle {
-    /// Solid or outlined inline card rendering style.
-    pub card_style: TradingCardStyle,
-    /// Horizontal card alignment inside the plot area.
-    pub card_align: TradingCardAlign,
-    /// Inline card height in logical pixels (must be finite and within `4.0..=96.0`).
-    pub card_height: f32,
-    /// Inline card corner radius in logical pixels (must be finite and `>= 0.0`).
-    pub card_corner_radius: f32,
-    /// Optional card/button font size (`None` uses `(label_font_size - 1.0).max(9.0)`;
-    /// if `Some`, must be finite and `0.0 < size <= 64.0`).
-    pub card_font_size: Option<f32>,
-    /// Horizontal margin from the plot edge for `Left`/`Right` aligned cards
-    /// (must be finite and `>= 0.0`).
-    pub card_margin: f32,
-    /// Minimum width of each inline action button in logical pixels
-    /// (must be finite and `> 0.0`).
-    pub button_width: f32,
-    /// Label displayed on the position reverse button (must not be empty or whitespace-only).
-    pub reverse_label: String,
-    /// Label displayed on the position close button (must not be empty or whitespace-only).
-    pub close_label: String,
-    /// Label displayed on the order cancel button (must not be empty or whitespace-only).
-    pub cancel_label: String,
-    /// Default visibility of right value-axis tags for orders and positions.
-    pub show_axis_tags: bool,
-    /// Optional override color for positive unrealized PnL text in position cards.
-    pub pnl_positive_color: Option<Color>,
-    /// Optional override color for negative unrealized PnL text in position cards.
-    pub pnl_negative_color: Option<Color>,
-    /// Default stroke width for working order lines (must be finite and `> 0.0`).
-    pub order_line_width: f32,
-    /// Default stroke pattern for working order lines.
-    pub order_line_pattern: LinePattern,
-    /// Default stroke width for open position lines (must be finite and `> 0.0`).
-    pub position_line_width: f32,
-    /// Default stroke pattern for open position lines.
-    pub position_line_pattern: LinePattern,
-    /// Execution triangle marker diameter in logical pixels (must be finite and `> 0.0`).
-    pub execution_size: f32,
-}
-
-impl Default for TradingStyle {
-    fn default() -> Self {
-        Self {
-            card_style: TradingCardStyle::Solid,
-            card_align: TradingCardAlign::Right,
-            card_height: DEFAULT_CARD_HEIGHT,
-            card_corner_radius: DEFAULT_CARD_CORNER_RADIUS,
-            card_font_size: None,
-            card_margin: DEFAULT_CARD_MARGIN,
-            button_width: DEFAULT_BUTTON_WIDTH,
-            reverse_label: "R".to_owned(),
-            close_label: "x".to_owned(),
-            cancel_label: "x".to_owned(),
-            show_axis_tags: true,
-            pnl_positive_color: None,
-            pnl_negative_color: None,
-            order_line_width: 1.0,
-            order_line_pattern: LinePattern::Dashed {
-                dash: 4.0,
-                gap: 3.0,
-            },
-            position_line_width: 1.5,
-            position_line_pattern: LinePattern::Solid,
-            execution_size: DEFAULT_EXEC_SIZE,
-        }
-    }
-}
-
-impl TradingStyle {
-    /// Sets [`Self::card_style`] and returns `self`.
-    #[must_use]
-    pub fn with_card_style(mut self, style: TradingCardStyle) -> Self {
-        self.card_style = style;
-        self
-    }
-
-    /// Sets [`Self::card_align`] and returns `self`.
-    #[must_use]
-    pub fn with_card_align(mut self, align: TradingCardAlign) -> Self {
-        self.card_align = align;
-        self
-    }
-
-    /// Sets [`Self::card_height`] and returns `self`.
-    #[must_use]
-    pub fn with_card_height(mut self, height: f32) -> Self {
-        self.card_height = height;
-        self
-    }
-
-    /// Sets [`Self::card_corner_radius`] and returns `self`.
-    #[must_use]
-    pub fn with_card_corner_radius(mut self, radius: f32) -> Self {
-        self.card_corner_radius = radius;
-        self
-    }
-
-    /// Sets [`Self::card_font_size`] and returns `self`.
-    #[must_use]
-    pub fn with_card_font_size(mut self, font_size: f32) -> Self {
-        self.card_font_size = Some(font_size);
-        self
-    }
-
-    /// Sets [`Self::card_margin`] and returns `self`.
-    #[must_use]
-    pub fn with_card_margin(mut self, margin: f32) -> Self {
-        self.card_margin = margin;
-        self
-    }
-
-    /// Sets [`Self::button_width`] and returns `self`.
-    #[must_use]
-    pub fn with_button_width(mut self, width: f32) -> Self {
-        self.button_width = width;
-        self
-    }
-
-    /// Sets [`Self::reverse_label`] and returns `self`.
-    #[must_use]
-    pub fn with_reverse_label(mut self, label: impl Into<String>) -> Self {
-        self.reverse_label = label.into();
-        self
-    }
-
-    /// Sets [`Self::close_label`] and returns `self`.
-    #[must_use]
-    pub fn with_close_label(mut self, label: impl Into<String>) -> Self {
-        self.close_label = label.into();
-        self
-    }
-
-    /// Sets [`Self::cancel_label`] and returns `self`.
-    #[must_use]
-    pub fn with_cancel_label(mut self, label: impl Into<String>) -> Self {
-        self.cancel_label = label.into();
-        self
-    }
-
-    /// Sets [`Self::show_axis_tags`] and returns `self`.
-    #[must_use]
-    pub fn with_show_axis_tags(mut self, show: bool) -> Self {
-        self.show_axis_tags = show;
-        self
-    }
-
-    /// Sets [`Self::pnl_positive_color`] and returns `self`.
-    #[must_use]
-    pub fn with_pnl_positive_color(mut self, color: Color) -> Self {
-        self.pnl_positive_color = Some(color);
-        self
-    }
-
-    /// Sets [`Self::pnl_negative_color`] and returns `self`.
-    #[must_use]
-    pub fn with_pnl_negative_color(mut self, color: Color) -> Self {
-        self.pnl_negative_color = Some(color);
-        self
-    }
-
-    /// Sets [`Self::order_line_width`] and returns `self`.
-    #[must_use]
-    pub fn with_order_line_width(mut self, width: f32) -> Self {
-        self.order_line_width = width;
-        self
-    }
-
-    /// Sets [`Self::order_line_pattern`] and returns `self`.
-    #[must_use]
-    pub fn with_order_line_pattern(mut self, pattern: LinePattern) -> Self {
-        self.order_line_pattern = pattern;
-        self
-    }
-
-    /// Sets [`Self::position_line_width`] and returns `self`.
-    #[must_use]
-    pub fn with_position_line_width(mut self, width: f32) -> Self {
-        self.position_line_width = width;
-        self
-    }
-
-    /// Sets [`Self::position_line_pattern`] and returns `self`.
-    #[must_use]
-    pub fn with_position_line_pattern(mut self, pattern: LinePattern) -> Self {
-        self.position_line_pattern = pattern;
-        self
-    }
-
-    /// Sets [`Self::execution_size`] and returns `self`.
-    #[must_use]
-    pub fn with_execution_size(mut self, size: f32) -> Self {
-        self.execution_size = size;
-        self
-    }
-
-    /// Validates all numeric style fields, button labels, and dash patterns.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OverlayError`] if `card_height` is outside `4.0..=96.0`, any
-    /// button label is empty or whitespace-only, or any dimension, font size,
-    /// margin, width, execution size, or dash pattern is invalid.
-    pub fn validate(&self) -> Result<(), OverlayError> {
-        validate_range(
-            "trading.card_height",
-            self.card_height,
-            MIN_CARD_HEIGHT,
-            MAX_CARD_HEIGHT,
-        )?;
-        validate_range(
-            "trading.card_corner_radius",
-            self.card_corner_radius,
-            0.0,
-            f32::MAX,
-        )?;
-        if let Some(fs) = self.card_font_size {
-            validate_positive("trading.card_font_size", fs)?;
-            validate_range("trading.card_font_size", fs, 0.0, MAX_CARD_FONT_SIZE)?;
-        }
-        validate_range("trading.card_margin", self.card_margin, 0.0, f32::MAX)?;
-        validate_positive("trading.button_width", self.button_width)?;
-        validate_non_empty_id("trading.reverse_label", &self.reverse_label)?;
-        validate_non_empty_id("trading.close_label", &self.close_label)?;
-        validate_non_empty_id("trading.cancel_label", &self.cancel_label)?;
-        validate_positive("trading.order_line_width", self.order_line_width)?;
-        validate_line_pattern(self.order_line_pattern)?;
-        validate_positive("trading.position_line_width", self.position_line_width)?;
-        validate_line_pattern(self.position_line_pattern)?;
-        validate_positive("trading.execution_size", self.execution_size)?;
-        Ok(())
-    }
-}
-
-/// Horizontal working order line with inline card and optional cancel button.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub struct OrderLine {
-    /// Unique non-empty host order identifier (may contain `:` characters).
-    pub id: String,
-    /// Order direction.
-    pub side: TradeSide,
-    /// Limit/stop order price (must be finite).
-    pub price: f64,
-    /// Quantity display text (e.g. `"0.5"`).
-    pub quantity_text: String,
-    /// Order label (e.g. `"LMT BUY"`).
-    pub label: String,
-    /// Optional explicit color; `None` resolves from `side` via `ctx.palette()`.
-    pub color: Option<Color>,
-    /// Whether dragging is advertised via cursor hint.
-    pub draggable: bool,
-    /// Whether the inline cancel button is rendered and hit-testable.
-    pub cancellable: bool,
-    /// Optional per-order line stroke width override (must be finite and `> 0.0`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_width: Option<f32>,
-    /// Optional per-order line stroke pattern override.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_pattern: Option<LinePattern>,
-    /// Optional per-order value-axis tag visibility override (`None` inherits
-    /// [`TradingStyle::show_axis_tags`]).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub show_axis_tag: Option<bool>,
-}
-
-impl Default for OrderLine {
-    fn default() -> Self {
-        Self::new("", TradeSide::Buy, 0.0)
-    }
-}
-
-impl OrderLine {
-    /// Creates a working order line with default styling and optional fields unset.
-    #[must_use]
-    pub fn new(id: impl Into<String>, side: TradeSide, price: f64) -> Self {
-        Self {
-            id: id.into(),
-            side,
-            price,
-            quantity_text: String::new(),
-            label: String::new(),
-            color: None,
-            draggable: false,
-            cancellable: false,
-            line_width: None,
-            line_pattern: None,
-            show_axis_tag: None,
-        }
-    }
-
-    /// Sets [`Self::quantity_text`] and returns `self`.
-    #[must_use]
-    pub fn with_quantity_text(mut self, quantity_text: impl Into<String>) -> Self {
-        self.quantity_text = quantity_text.into();
-        self
-    }
-
-    /// Sets [`Self::label`] and returns `self`.
-    #[must_use]
-    pub fn with_label(mut self, label: impl Into<String>) -> Self {
-        self.label = label.into();
-        self
-    }
-
-    /// Sets [`Self::color`] and returns `self`.
-    #[must_use]
-    pub fn with_color(mut self, color: Color) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    /// Sets [`Self::draggable`] and returns `self`.
-    #[must_use]
-    pub fn with_draggable(mut self, draggable: bool) -> Self {
-        self.draggable = draggable;
-        self
-    }
-
-    /// Sets [`Self::cancellable`] and returns `self`.
-    #[must_use]
-    pub fn with_cancellable(mut self, cancellable: bool) -> Self {
-        self.cancellable = cancellable;
-        self
-    }
-
-    /// Sets [`Self::line_width`] and returns `self`.
-    #[must_use]
-    pub fn with_line_width(mut self, width: f32) -> Self {
-        self.line_width = Some(width);
-        self
-    }
-
-    /// Sets [`Self::line_pattern`] and returns `self`.
-    #[must_use]
-    pub fn with_line_pattern(mut self, pattern: LinePattern) -> Self {
-        self.line_pattern = Some(pattern);
-        self
-    }
-
-    /// Sets [`Self::show_axis_tag`] and returns `self`.
-    #[must_use]
-    pub fn with_show_axis_tag(mut self, show: bool) -> Self {
-        self.show_axis_tag = Some(show);
-        self
-    }
-
-    fn validate(&self) -> Result<(), OverlayError> {
-        validate_non_empty_id("order.id", &self.id)?;
-        validate_finite("order.price", self.price)?;
-        if let Some(width) = self.line_width {
-            validate_positive("order.line_width", width)?;
-        }
-        if let Some(pattern) = self.line_pattern {
-            validate_line_pattern(pattern)?;
-        }
-        Ok(())
-    }
-}
-
-/// Horizontal open position entry line with PnL card and optional reverse/close buttons.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub struct PositionLine {
-    /// Unique non-empty host position identifier (may contain `:` characters).
-    pub id: String,
-    /// Position direction.
-    pub side: TradeSide,
-    /// Average entry price (must be finite).
-    pub entry_price: f64,
-    /// Position quantity display text.
-    pub quantity_text: String,
-    /// Unrealized PnL display text (e.g. `"+124.50"`).
-    pub pnl_text: String,
-    /// Optional explicit color; `None` resolves from `side` via `ctx.palette()`.
-    pub color: Option<Color>,
-    /// Whether the inline close button is shown.
-    pub closable: bool,
-    /// Whether the inline reverse button is shown.
-    pub reversible: bool,
-    /// Optional per-position line stroke width override (must be finite and `> 0.0`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_width: Option<f32>,
-    /// Optional per-position line stroke pattern override.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_pattern: Option<LinePattern>,
-    /// Optional per-position value-axis tag visibility override (`None` inherits
-    /// [`TradingStyle::show_axis_tags`]).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub show_axis_tag: Option<bool>,
-}
-
-impl Default for PositionLine {
-    fn default() -> Self {
-        Self::new("", TradeSide::Buy, 0.0)
-    }
-}
-
-impl PositionLine {
-    /// Creates an open position line with default styling and optional fields unset.
-    #[must_use]
-    pub fn new(id: impl Into<String>, side: TradeSide, entry_price: f64) -> Self {
-        Self {
-            id: id.into(),
-            side,
-            entry_price,
-            quantity_text: String::new(),
-            pnl_text: String::new(),
-            color: None,
-            closable: false,
-            reversible: false,
-            line_width: None,
-            line_pattern: None,
-            show_axis_tag: None,
-        }
-    }
-
-    /// Sets [`Self::quantity_text`] and returns `self`.
-    #[must_use]
-    pub fn with_quantity_text(mut self, quantity_text: impl Into<String>) -> Self {
-        self.quantity_text = quantity_text.into();
-        self
-    }
-
-    /// Sets [`Self::pnl_text`] and returns `self`.
-    #[must_use]
-    pub fn with_pnl_text(mut self, pnl_text: impl Into<String>) -> Self {
-        self.pnl_text = pnl_text.into();
-        self
-    }
-
-    /// Sets [`Self::color`] and returns `self`.
-    #[must_use]
-    pub fn with_color(mut self, color: Color) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    /// Sets [`Self::closable`] and returns `self`.
-    #[must_use]
-    pub fn with_closable(mut self, closable: bool) -> Self {
-        self.closable = closable;
-        self
-    }
-
-    /// Sets [`Self::reversible`] and returns `self`.
-    #[must_use]
-    pub fn with_reversible(mut self, reversible: bool) -> Self {
-        self.reversible = reversible;
-        self
-    }
-
-    /// Sets [`Self::line_width`] and returns `self`.
-    #[must_use]
-    pub fn with_line_width(mut self, width: f32) -> Self {
-        self.line_width = Some(width);
-        self
-    }
-
-    /// Sets [`Self::line_pattern`] and returns `self`.
-    #[must_use]
-    pub fn with_line_pattern(mut self, pattern: LinePattern) -> Self {
-        self.line_pattern = Some(pattern);
-        self
-    }
-
-    /// Sets [`Self::show_axis_tag`] and returns `self`.
-    #[must_use]
-    pub fn with_show_axis_tag(mut self, show: bool) -> Self {
-        self.show_axis_tag = Some(show);
-        self
-    }
-
-    fn validate(&self) -> Result<(), OverlayError> {
-        validate_non_empty_id("position.id", &self.id)?;
-        validate_finite("position.entry_price", self.entry_price)?;
-        if let Some(width) = self.line_width {
-            validate_positive("position.line_width", width)?;
-        }
-        if let Some(pattern) = self.line_pattern {
-            validate_line_pattern(pattern)?;
-        }
-        Ok(())
-    }
-}
-
-/// Historical fill/execution arrow marker anchored at `(timestamp, price)`.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub struct ExecutionMark {
-    /// Unique non-empty host execution identifier (may contain `:` characters).
-    pub id: String,
-    /// Execution timestamp.
-    pub timestamp: i64,
-    /// Fill direction.
-    pub side: TradeSide,
-    /// Fill price (must be finite).
-    pub price: f64,
-    /// Executed quantity display text.
-    pub quantity_text: String,
-    /// Optional explicit color; `None` resolves from `side` via `ctx.palette()`.
-    pub color: Option<Color>,
-}
-
-impl Default for ExecutionMark {
-    fn default() -> Self {
-        Self::new("", 0, TradeSide::Buy, 0.0)
-    }
-}
-
-impl ExecutionMark {
-    /// Creates an execution marker with empty quantity text and default side coloring.
-    #[must_use]
-    pub fn new(id: impl Into<String>, timestamp: i64, side: TradeSide, price: f64) -> Self {
-        Self {
-            id: id.into(),
-            timestamp,
-            side,
-            price,
-            quantity_text: String::new(),
-            color: None,
-        }
-    }
-
-    /// Sets [`Self::quantity_text`] and returns `self`.
-    #[must_use]
-    pub fn with_quantity_text(mut self, quantity_text: impl Into<String>) -> Self {
-        self.quantity_text = quantity_text.into();
-        self
-    }
-
-    /// Sets [`Self::color`] and returns `self`.
-    #[must_use]
-    pub fn with_color(mut self, color: Color) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    fn validate(&self) -> Result<(), OverlayError> {
-        validate_non_empty_id("execution.id", &self.id)?;
-        validate_finite("execution.price", self.price)?;
-        Ok(())
-    }
-}
-
-/// Typed hit target decoded from a [`PrimitiveHit`] produced by [`TradingPrimitive`].
-///
-/// Uses prefix + `rsplit_once(':')` decoding so host IDs containing `:` (such as
-/// `"BINANCE:BTCUSDT:ord-42"`) always parse unambiguously.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TradingHit<'a> {
-    /// Clicked the cancel button on an [`OrderLine`].
-    OrderCancel(&'a str),
-    /// Clicked the body/card/axis tag of an [`OrderLine`].
-    OrderBody(&'a str),
-    /// Clicked the close button on a [`PositionLine`].
-    PositionClose(&'a str),
-    /// Clicked the reverse button on a [`PositionLine`].
-    PositionReverse(&'a str),
-    /// Clicked the body/card/axis tag of a [`PositionLine`].
-    PositionBody(&'a str),
-    /// Clicked an [`ExecutionMark`].
-    Execution(&'a str),
-}
-
-impl<'a> TradingHit<'a> {
-    /// Parses a [`PrimitiveHit`] produced by [`TradingPrimitive`].
-    #[must_use]
-    pub fn parse(hit: &'a PrimitiveHit) -> Option<Self> {
-        if let Some(rest) = hit.part_id.strip_prefix(ORDER_HIT_PREFIX) {
-            let (id, action) = rest.rsplit_once(':')?;
-            return match action {
-                "cancel" => Some(Self::OrderCancel(id)),
-                "body" => Some(Self::OrderBody(id)),
-                _ => None,
-            };
-        }
-        if let Some(rest) = hit.part_id.strip_prefix(POSITION_HIT_PREFIX) {
-            let (id, action) = rest.rsplit_once(':')?;
-            return match action {
-                "close" => Some(Self::PositionClose(id)),
-                "reverse" => Some(Self::PositionReverse(id)),
-                "body" => Some(Self::PositionBody(id)),
-                _ => None,
-            };
-        }
-        if let Some(id) = hit.part_id.strip_prefix(EXECUTION_HIT_PREFIX) {
-            return Some(Self::Execution(id));
-        }
-        None
-    }
-}
 
 /// Main-pane `AboveSeries` primitive for working orders, open positions, and
 /// execution markers.
@@ -961,468 +316,6 @@ impl TradingPrimitive {
     }
 }
 
-fn side_color(side: TradeSide, explicit: Option<Color>, ctx: &PrimitivePaintContext<'_>) -> Hsla {
-    if let Some(c) = explicit {
-        return ctx.resolve_color(c);
-    }
-    let palette = ctx.palette();
-    match side {
-        TradeSide::Buy => palette.up_candle,
-        TradeSide::Sell => palette.down_candle,
-    }
-}
-
-fn resolved_card_font_size(style: &TradingStyle, ctx: &PrimitivePaintContext<'_>) -> f32 {
-    style
-        .card_font_size
-        .unwrap_or_else(|| (ctx.style().label_font_size - 1.0).max(9.0))
-}
-
-fn should_show_axis_tag(style: &TradingStyle, override_flag: Option<bool>) -> bool {
-    override_flag.unwrap_or(style.show_axis_tags)
-}
-
-fn effective_button_width(
-    label: &str,
-    font_size: f32,
-    min_width: f32,
-    ctx: &PrimitivePaintContext<'_>,
-) -> f64 {
-    let text_w = ctx.measure_text_width(label, font_size);
-    f64::from(min_width).max(text_w + 8.0)
-}
-
-fn card_left_x(
-    plot_x0: f64,
-    plot_x1: f64,
-    total_w: f64,
-    align: TradingCardAlign,
-    margin: f64,
-) -> f64 {
-    match align {
-        TradingCardAlign::Left => plot_x0 + margin,
-        TradingCardAlign::Center => ((plot_x0 + plot_x1 - total_w) * 0.5).max(plot_x0 + margin),
-        _ => (plot_x1 - margin - total_w).max(plot_x0 + margin),
-    }
-}
-
-fn parse_signed_pnl(raw: &str) -> Option<f64> {
-    let mut s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let sign = if let Some(rest) = s.strip_prefix('+') {
-        s = rest;
-        1.0
-    } else if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('\u{2212}')) {
-        s = rest;
-        -1.0
-    } else {
-        1.0
-    };
-    if let Some(rest) = s.strip_prefix(['$', '€', '£', '¥']) {
-        s = rest;
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let mut buf = [0u8; 64];
-    let mut len = 0usize;
-    let mut seen_digit = false;
-    let mut seen_dot = false;
-    for b in s.bytes() {
-        match b {
-            b'0'..=b'9' => {
-                if len >= buf.len() {
-                    return None;
-                }
-                buf[len] = b;
-                len += 1;
-                seen_digit = true;
-            }
-            b'.' if !seen_dot => {
-                if len >= buf.len() {
-                    return None;
-                }
-                buf[len] = b;
-                len += 1;
-                seen_dot = true;
-            }
-            b',' if seen_digit && !seen_dot => {}
-            _ => return None,
-        }
-    }
-    if !seen_digit {
-        return None;
-    }
-    let parsed = std::str::from_utf8(&buf[..len]).ok()?.parse::<f64>().ok()?;
-    let signed = sign * parsed;
-    signed.is_finite().then_some(signed)
-}
-
-fn pnl_override_color(pnl_text: &str, style: &TradingStyle) -> Option<Color> {
-    let value = parse_signed_pnl(pnl_text)?;
-    if value > 0.0 {
-        style.pnl_positive_color
-    } else if value < 0.0 {
-        style.pnl_negative_color
-    } else {
-        None
-    }
-}
-
-fn pnl_text_color(
-    pnl_text: &str,
-    style: &TradingStyle,
-    default_fg: Hsla,
-    ctx: &PrimitivePaintContext<'_>,
-) -> Hsla {
-    pnl_override_color(pnl_text, style).map_or(default_fg, |c| ctx.resolve_color(c))
-}
-
-fn measure_joined_width(
-    left: &str,
-    sep: &str,
-    right: &str,
-    font_size: f32,
-    ctx: &PrimitivePaintContext<'_>,
-) -> f64 {
-    if left.is_empty() {
-        ctx.measure_text_width(right, font_size)
-    } else if right.is_empty() {
-        ctx.measure_text_width(left, font_size)
-    } else {
-        ctx.measure_text_width(left, font_size)
-            + ctx.measure_text_width(sep, font_size)
-            + ctx.measure_text_width(right, font_size)
-    }
-}
-
-fn right_edge_corners(is_rightmost: bool, radius: Pixels) -> Corners<Pixels> {
-    let r = if is_rightmost { radius } else { px(0.0) };
-    Corners {
-        top_left: px(0.0),
-        top_right: r,
-        bottom_right: r,
-        bottom_left: px(0.0),
-    }
-}
-
-fn inset_bounds(bounds: Bounds<Pixels>, inset: f32) -> Bounds<Pixels> {
-    let w = (f32::from(bounds.size.width) - inset * 2.0).max(0.0);
-    let h = (f32::from(bounds.size.height) - inset * 2.0).max(0.0);
-    Bounds::new(
-        point(
-            px(f32::from(bounds.origin.x) + inset),
-            px(f32::from(bounds.origin.y) + inset),
-        ),
-        size(px(w), px(h)),
-    )
-}
-
-fn paint_card_frame(
-    window: &mut Window,
-    card: Bounds<Pixels>,
-    card_style: TradingCardStyle,
-    accent: Hsla,
-    panel_bg: Hsla,
-    radius_px: f32,
-) {
-    let radius = px(radius_px);
-    match card_style {
-        TradingCardStyle::Outlined => {
-            window.paint_quad(fill(card, accent).corner_radii(Corners::all(radius)));
-            let inner = inset_bounds(card, 1.0);
-            let inner_r = px((radius_px - 1.0).max(0.0));
-            window.paint_quad(fill(inner, panel_bg).corner_radii(Corners::all(inner_r)));
-        }
-        _ => {
-            window.paint_quad(fill(card, accent).corner_radii(Corners::all(radius)));
-        }
-    }
-}
-
-fn paint_button_divider(
-    window: &mut Window,
-    card: Bounds<Pixels>,
-    btn: Bounds<Pixels>,
-    radius_px: f32,
-    accent: Hsla,
-    hairline: f64,
-) {
-    let w = hairline.max(1.0) as f32;
-    let x = f32::from(btn.origin.x);
-    let card_x0 = f32::from(card.origin.x);
-    let card_x1 = card_x0 + f32::from(card.size.width);
-    let card_y0 = f32::from(card.origin.y);
-    let card_h = f32::from(card.size.height);
-    let r = radius_px.min(card_h * 0.5).max(0.0);
-    let dist_edge = (x - card_x0).min(card_x1 - (x + w)).max(0.0);
-    let corner_inset = if dist_edge < r {
-        let dx = r - dist_edge;
-        r - (r * r - dx * dx).max(0.0).sqrt()
-    } else {
-        0.0
-    };
-    let inset = corner_inset.max(1.0);
-    let h = (card_h - inset * 2.0).max(0.0);
-    if h <= 0.0 {
-        return;
-    }
-    window.paint_quad(fill(
-        Bounds::new(point(px(x), px(card_y0 + inset)), size(px(w), px(h))),
-        accent,
-    ));
-}
-
-struct OrderCardLayout {
-    card: Bounds<Pixels>,
-    body: Bounds<Pixels>,
-    cancel_btn: Option<Bounds<Pixels>>,
-    font_size: f32,
-}
-
-fn layout_order_card(
-    order: &OrderLine,
-    style: &TradingStyle,
-    y: f64,
-    ctx: &PrimitivePaintContext<'_>,
-) -> OrderCardLayout {
-    let plot = ctx.plot_bounds();
-    let plot_x0 = f32::from(plot.origin.x) as f64;
-    let plot_x1 = plot_x0 + f32::from(plot.size.width) as f64;
-    let card_h = f64::from(style.card_height);
-    let margin = f64::from(style.card_margin);
-    let font_size = resolved_card_font_size(style, ctx);
-    let body_w =
-        measure_joined_width(&order.label, " ", &order.quantity_text, font_size, ctx) + 12.0;
-    let cancel_w = if order.cancellable {
-        effective_button_width(&style.cancel_label, font_size, style.button_width, ctx)
-    } else {
-        0.0
-    };
-    let total_w = body_w + cancel_w;
-    let left = card_left_x(plot_x0, plot_x1, total_w, style.card_align, margin);
-    let top = ctx.snap(y) - card_h * 0.5;
-    let card = Bounds::new(
-        point(px(left as f32), px(top as f32)),
-        size(px(total_w as f32), px(card_h as f32)),
-    );
-    let body = Bounds::new(
-        point(px(left as f32), px(top as f32)),
-        size(px(body_w as f32), px(card_h as f32)),
-    );
-    let cancel_btn = order.cancellable.then(|| {
-        Bounds::new(
-            point(px((left + body_w) as f32), px(top as f32)),
-            size(px(cancel_w as f32), px(card_h as f32)),
-        )
-    });
-    OrderCardLayout {
-        card,
-        body,
-        cancel_btn,
-        font_size,
-    }
-}
-
-struct PositionCardLayout {
-    card: Bounds<Pixels>,
-    body: Bounds<Pixels>,
-    reverse_btn: Option<Bounds<Pixels>>,
-    close_btn: Option<Bounds<Pixels>>,
-    font_size: f32,
-}
-
-fn layout_position_card(
-    pos: &PositionLine,
-    style: &TradingStyle,
-    y: f64,
-    ctx: &PrimitivePaintContext<'_>,
-) -> PositionCardLayout {
-    let plot = ctx.plot_bounds();
-    let plot_x0 = f32::from(plot.origin.x) as f64;
-    let plot_x1 = plot_x0 + f32::from(plot.size.width) as f64;
-    let card_h = f64::from(style.card_height);
-    let margin = f64::from(style.card_margin);
-    let font_size = resolved_card_font_size(style, ctx);
-    let body_w =
-        measure_joined_width(&pos.quantity_text, " | ", &pos.pnl_text, font_size, ctx) + 12.0;
-    let rev_w = if pos.reversible {
-        effective_button_width(&style.reverse_label, font_size, style.button_width, ctx)
-    } else {
-        0.0
-    };
-    let close_w = if pos.closable {
-        effective_button_width(&style.close_label, font_size, style.button_width, ctx)
-    } else {
-        0.0
-    };
-    let total_w = body_w + rev_w + close_w;
-    let left = card_left_x(plot_x0, plot_x1, total_w, style.card_align, margin);
-    let top = ctx.snap(y) - card_h * 0.5;
-    let card = Bounds::new(
-        point(px(left as f32), px(top as f32)),
-        size(px(total_w as f32), px(card_h as f32)),
-    );
-    let body = Bounds::new(
-        point(px(left as f32), px(top as f32)),
-        size(px(body_w as f32), px(card_h as f32)),
-    );
-    let mut cursor_x = left + body_w;
-    let reverse_btn = pos.reversible.then(|| {
-        let b = Bounds::new(
-            point(px(cursor_x as f32), px(top as f32)),
-            size(px(rev_w as f32), px(card_h as f32)),
-        );
-        cursor_x += rev_w;
-        b
-    });
-    let close_btn = pos.closable.then(|| {
-        Bounds::new(
-            point(px(cursor_x as f32), px(top as f32)),
-            size(px(close_w as f32), px(card_h as f32)),
-        )
-    });
-    PositionCardLayout {
-        card,
-        body,
-        reverse_btn,
-        close_btn,
-        font_size,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_joined_centered_label(
-    ctx: &PrimitivePaintContext<'_>,
-    window: &mut Window,
-    cx: &mut App,
-    bounds: Bounds<Pixels>,
-    left: &str,
-    sep: &str,
-    right: &str,
-    font_size: f32,
-    left_fg: Hsla,
-    right_fg: Hsla,
-    bold: bool,
-) {
-    if right.is_empty() {
-        paint_centered_label(ctx, window, cx, bounds, left, font_size, left_fg, bold);
-        return;
-    }
-    if left.is_empty() {
-        paint_centered_label(ctx, window, cx, bounds, right, font_size, right_fg, bold);
-        return;
-    }
-    let weight = if bold {
-        FontWeight::BOLD
-    } else {
-        FontWeight::MEDIUM
-    };
-    let shaped_left = ctx.shape_text(window, left, font_size, left_fg, weight);
-    let shaped_sep = ctx.shape_text(window, sep, font_size, left_fg, weight);
-    let shaped_right = ctx.shape_text(window, right, font_size, right_fg, weight);
-    let left_w = f32::from(shaped_left.width) as f64;
-    let sep_w = f32::from(shaped_sep.width) as f64;
-    let total_w = left_w + sep_w + f32::from(shaped_right.width) as f64;
-    let line_h = f64::from(font_size * 1.25);
-    let bx = f32::from(bounds.origin.x) as f64;
-    let by = f32::from(bounds.origin.y) as f64;
-    let bw = f32::from(bounds.size.width) as f64;
-    let bh = f32::from(bounds.size.height) as f64;
-    let start_x = bx + (bw - total_w) * 0.5;
-    let text_y = by + (bh - line_h) * 0.5;
-    let _ = shaped_left.paint(
-        point(px(start_x as f32), px(text_y as f32)),
-        px(line_h as f32),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-    let _ = shaped_sep.paint(
-        point(px((start_x + left_w) as f32), px(text_y as f32)),
-        px(line_h as f32),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-    let _ = shaped_right.paint(
-        point(px((start_x + left_w + sep_w) as f32), px(text_y as f32)),
-        px(line_h as f32),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_centered_label(
-    ctx: &PrimitivePaintContext<'_>,
-    window: &mut Window,
-    cx: &mut App,
-    bounds: Bounds<Pixels>,
-    text: &str,
-    font_size: f32,
-    fg: Hsla,
-    bold: bool,
-) {
-    if text.is_empty() {
-        return;
-    }
-    let weight = if bold {
-        FontWeight::BOLD
-    } else {
-        FontWeight::MEDIUM
-    };
-    let shaped = ctx.shape_text(window, text, font_size, fg, weight);
-    let text_w = f32::from(shaped.width) as f64;
-    let line_h = f64::from(font_size * 1.25);
-    let bx = f32::from(bounds.origin.x) as f64;
-    let by = f32::from(bounds.origin.y) as f64;
-    let bw = f32::from(bounds.size.width) as f64;
-    let bh = f32::from(bounds.size.height) as f64;
-    let _ = shaped.paint(
-        point(
-            px((bx + (bw - text_w) * 0.5) as f32),
-            px((by + (bh - line_h) * 0.5) as f32),
-        ),
-        px(line_h as f32),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-}
-
-fn visible_execution_range(
-    executions: &[ExecutionMark],
-    ctx: &PrimitivePaintContext<'_>,
-) -> Range<usize> {
-    if executions.is_empty() {
-        return 0..0;
-    }
-    let plot = ctx.plot_bounds();
-    let plot_x0 = f32::from(plot.origin.x) as f64;
-    let plot_x1 = plot_x0 + f32::from(plot.size.width) as f64;
-    let Some((first_ts, last_ts)) =
-        crate::stroke::visible_time_window(ctx, plot_x0 - 24.0, plot_x1 + 24.0)
-    else {
-        return 0..0;
-    };
-    let lo = executions.partition_point(|e| e.timestamp < first_ts);
-    let hi = executions.partition_point(|e| e.timestamp <= last_ts);
-    lo..hi
-}
-
-fn visible_axis_y(price: f64, y0: f64, y1: f64, ctx: &PrimitivePaintContext<'_>) -> Option<f64> {
-    let y = ctx.value_to_y(price)?;
-    (y >= y0 && y <= y1).then_some(y)
-}
-
 impl Primitive for TradingPrimitive {
     fn scope(&self) -> PrimitiveScope {
         PrimitiveScope::Pane(PaneId::Main)
@@ -1485,44 +378,13 @@ impl Primitive for TradingPrimitive {
             return;
         }
         let plot = ctx.plot_bounds();
-        let x0 = f32::from(plot.origin.x) as f64;
-        let x1 = x0 + f32::from(plot.size.width) as f64;
         let y0 = f32::from(plot.origin.y) as f64;
         let y1 = y0 + f32::from(plot.size.height) as f64;
         let card_h = f64::from(self.style.card_height);
-        let radius = px(self.style.card_corner_radius);
-        let panel_bg = ctx.palette().panel_background;
 
         // 1. Execution marks (below cards).
         if self.show_executions {
-            let exec_range = visible_execution_range(&self.executions, ctx);
-            let half = f64::from(self.style.execution_size) * 0.5;
-            for exec in &self.executions[exec_range] {
-                let (Some(x), Some(y)) = (
-                    ctx.timestamp_to_x(exec.timestamp),
-                    ctx.value_to_y(exec.price),
-                ) else {
-                    continue;
-                };
-                let color = side_color(exec.side, exec.color, ctx);
-                let mut builder = PathBuilder::fill();
-                match exec.side {
-                    TradeSide::Buy => {
-                        builder.move_to(point(px(x as f32), px((y - half) as f32)));
-                        builder.line_to(point(px((x + half) as f32), px((y + half) as f32)));
-                        builder.line_to(point(px((x - half) as f32), px((y + half) as f32)));
-                    }
-                    TradeSide::Sell => {
-                        builder.move_to(point(px(x as f32), px((y + half) as f32)));
-                        builder.line_to(point(px((x + half) as f32), px((y - half) as f32)));
-                        builder.line_to(point(px((x - half) as f32), px((y - half) as f32)));
-                    }
-                }
-                builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-            }
+            paint_executions(&self.executions, self.style.execution_size, ctx, window);
         }
 
         // 2. Position lines & cards.
@@ -1534,101 +396,7 @@ impl Primitive for TradingPrimitive {
                 if y < y0 - card_h || y > y1 + card_h {
                     continue;
                 }
-                let accent = side_color(pos.side, pos.color, ctx);
-                let fg = match self.style.card_style {
-                    TradingCardStyle::Outlined => accent,
-                    _ => contrasting_text_color_over(accent, panel_bg),
-                };
-                let pnl_fg = pnl_text_color(&pos.pnl_text, &self.style, fg, ctx);
-                let line_width = pos.line_width.unwrap_or(self.style.position_line_width);
-                let line_pattern = pos.line_pattern.unwrap_or(self.style.position_line_pattern);
-                paint_horizontal_line(window, x0, x1, y, line_width, line_pattern, accent, ctx);
-
-                let layout = layout_position_card(pos, &self.style, y, ctx);
-                paint_card_frame(
-                    window,
-                    layout.card,
-                    self.style.card_style,
-                    accent,
-                    panel_bg,
-                    self.style.card_corner_radius,
-                );
-                paint_joined_centered_label(
-                    ctx,
-                    window,
-                    cx,
-                    layout.body,
-                    &pos.quantity_text,
-                    " | ",
-                    &pos.pnl_text,
-                    layout.font_size,
-                    fg,
-                    pnl_fg,
-                    true,
-                );
-                if let Some(btn) = layout.reverse_btn {
-                    match self.style.card_style {
-                        TradingCardStyle::Outlined => {
-                            paint_button_divider(
-                                window,
-                                layout.card,
-                                btn,
-                                self.style.card_corner_radius,
-                                accent,
-                                ctx.hairline(),
-                            );
-                        }
-                        _ => {
-                            let mut btn_bg = accent;
-                            btn_bg.l = (btn_bg.l * 0.82).clamp(0.0, 1.0);
-                            window.paint_quad(fill(btn, btn_bg).corner_radii(right_edge_corners(
-                                layout.close_btn.is_none(),
-                                radius,
-                            )));
-                        }
-                    }
-                    paint_centered_label(
-                        ctx,
-                        window,
-                        cx,
-                        btn,
-                        &self.style.reverse_label,
-                        layout.font_size,
-                        fg,
-                        true,
-                    );
-                }
-                if let Some(btn) = layout.close_btn {
-                    match self.style.card_style {
-                        TradingCardStyle::Outlined => {
-                            paint_button_divider(
-                                window,
-                                layout.card,
-                                btn,
-                                self.style.card_corner_radius,
-                                accent,
-                                ctx.hairline(),
-                            );
-                        }
-                        _ => {
-                            let mut btn_bg = accent;
-                            btn_bg.l = (btn_bg.l * 0.72).clamp(0.0, 1.0);
-                            window.paint_quad(
-                                fill(btn, btn_bg).corner_radii(right_edge_corners(true, radius)),
-                            );
-                        }
-                    }
-                    paint_centered_label(
-                        ctx,
-                        window,
-                        cx,
-                        btn,
-                        &self.style.close_label,
-                        layout.font_size,
-                        fg,
-                        true,
-                    );
-                }
+                paint_position(pos, &self.style, y, ctx, window, cx);
             }
         }
 
@@ -1641,68 +409,7 @@ impl Primitive for TradingPrimitive {
                 if y < y0 - card_h || y > y1 + card_h {
                     continue;
                 }
-                let accent = side_color(order.side, order.color, ctx);
-                let fg = match self.style.card_style {
-                    TradingCardStyle::Outlined => accent,
-                    _ => contrasting_text_color_over(accent, panel_bg),
-                };
-                let line_width = order.line_width.unwrap_or(self.style.order_line_width);
-                let line_pattern = order.line_pattern.unwrap_or(self.style.order_line_pattern);
-                paint_horizontal_line(window, x0, x1, y, line_width, line_pattern, accent, ctx);
-
-                let layout = layout_order_card(order, &self.style, y, ctx);
-                paint_card_frame(
-                    window,
-                    layout.card,
-                    self.style.card_style,
-                    accent,
-                    panel_bg,
-                    self.style.card_corner_radius,
-                );
-                paint_joined_centered_label(
-                    ctx,
-                    window,
-                    cx,
-                    layout.body,
-                    &order.label,
-                    " ",
-                    &order.quantity_text,
-                    layout.font_size,
-                    fg,
-                    fg,
-                    false,
-                );
-                if let Some(btn) = layout.cancel_btn {
-                    match self.style.card_style {
-                        TradingCardStyle::Outlined => {
-                            paint_button_divider(
-                                window,
-                                layout.card,
-                                btn,
-                                self.style.card_corner_radius,
-                                accent,
-                                ctx.hairline(),
-                            );
-                        }
-                        _ => {
-                            let mut btn_bg = accent;
-                            btn_bg.l = (btn_bg.l * 0.72).clamp(0.0, 1.0);
-                            window.paint_quad(
-                                fill(btn, btn_bg).corner_radii(right_edge_corners(true, radius)),
-                            );
-                        }
-                    }
-                    paint_centered_label(
-                        ctx,
-                        window,
-                        cx,
-                        btn,
-                        &self.style.cancel_label,
-                        layout.font_size,
-                        fg,
-                        true,
-                    );
-                }
+                paint_order(order, &self.style, y, ctx, window, cx);
             }
         }
     }
@@ -1944,7 +651,9 @@ impl Primitive for TradingPrimitive {
 
 #[cfg(test)]
 mod tests {
+    use super::types::pnl_override_color;
     use super::*;
+    use gpui_klinechart::Color;
 
     #[test]
     fn trading_validates_atomically_and_parses_colon_containing_ids() {
@@ -2121,5 +830,73 @@ mod tests {
         let unset = TradingStyle::default();
         assert_eq!(pnl_override_color("+10", &unset), None);
         assert_eq!(pnl_override_color("-10", &unset), None);
+    }
+
+    #[gpui_kit::test]
+    fn trading_batches_default_executions_and_preserves_custom_colors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas, px, size};
+        use gpui_klinechart::core::{Bar, ValueScale, ValueScaleMode};
+        use gpui_klinechart::{ChartFrame, PaneAxis, PrimitiveFrame, paint_chart_frame};
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[
+                Bar::new(1_000, 100.0, 105.0, 95.0, 102.0, 10.0).unwrap(),
+                Bar::new(2_000, 102.0, 108.0, 99.0, 104.0, 12.0).unwrap(),
+                Bar::new(3_000, 104.0, 110.0, 101.0, 106.0, 14.0).unwrap(),
+            ])
+            .unwrap();
+        let mut trading = TradingPrimitive::new();
+        trading
+            .try_set_executions(vec![
+                ExecutionMark::new("b1", 1_000, TradeSide::Buy, 98.0),
+                ExecutionMark::new("b2", 2_000, TradeSide::Buy, 100.0),
+                ExecutionMark::new("s1", 2_000, TradeSide::Sell, 107.0),
+                ExecutionMark::new("c1", 3_000, TradeSide::Buy, 102.0)
+                    .with_color(Color::from_rgb_hex(0xf59e0b)),
+            ])
+            .unwrap();
+
+        struct Host {
+            model: ChartModel,
+            trading: TradingPrimitive,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let model = self.model.clone();
+                let trading = self.trading.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let scale = ValueScale::new(ValueScaleMode::Linear, 90.0, 115.0).unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame = PrimitiveFrame::new(&scope, &trading);
+                        let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                model,
+                trading,
+            })
+            .into();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
     }
 }

@@ -7,7 +7,7 @@ use gpui_klinechart_core::ValueProjection;
 
 use crate::pane::SecondaryScaleAxis;
 use crate::runtime::crosshair::ResolvedCrosshair;
-use crate::style::{ChartStyle, format_pane_label, format_time_label};
+use crate::style::{ChartStyle, format_pane_label_into, format_time_label_into};
 
 use super::axis::{centered_text_y, paint_left_value_tag, paint_value_tag};
 use super::context::RenderContext;
@@ -17,6 +17,7 @@ pub(super) fn paint_crosshair(
     window: &mut Window,
     cx: &mut App,
     resolved: Option<ResolvedCrosshair>,
+    label_buf: &mut String,
     ctx: &RenderContext<'_>,
 ) {
     let Some(resolved) = resolved else {
@@ -65,7 +66,8 @@ pub(super) fn paint_crosshair(
             if layout.axis_w > 0.0
                 && let Some(value) = resolved.value
             {
-                let label = format_pane_label(
+                format_pane_label_into(
+                    label_buf,
                     value,
                     pane.value_step,
                     pane.scale_mode,
@@ -77,7 +79,7 @@ pub(super) fn paint_crosshair(
                 paint_value_tag(
                     window,
                     cx,
-                    &label,
+                    label_buf,
                     sy,
                     pane.axis_bounds,
                     badge_bg,
@@ -95,7 +97,8 @@ pub(super) fn paint_crosshair(
                     .find(|(_, sec)| sec.id.is_left())
                 && let Some(extra) = ctx.extra_scales.get(pane.extra_scale_start + sec_idx)
                 && let Some(ref left_proj) = extra.projection
-                && let Some(label) = left_crosshair_value_label(
+                && left_crosshair_value_label_into(
+                    label_buf,
                     sec,
                     left_proj,
                     extra.value_step,
@@ -108,7 +111,7 @@ pub(super) fn paint_crosshair(
                 paint_left_value_tag(
                     window,
                     cx,
-                    &label,
+                    label_buf,
                     sy,
                     left_bounds,
                     badge_bg,
@@ -125,11 +128,11 @@ pub(super) fn paint_crosshair(
         return;
     }
     if let Some(timestamp) = resolved.timestamp {
-        let label = format_time_label(timestamp, ctx.style);
+        format_time_label_into(label_buf, timestamp, ctx.style);
         let small_font = ctx.style.small_font_size;
         let shaped = ctx.shape_label(
             window,
-            &label,
+            label_buf,
             small_font,
             badge_fg,
             FontWeight::NORMAL,
@@ -173,6 +176,38 @@ pub(super) fn paint_crosshair(
 ///
 /// When `sec` is mirrored to the right axis with matching inversion, reuses
 /// `right_value` directly to avoid snapping roundtrip drift (e.g. `-0.00%`).
+#[allow(clippy::too_many_arguments)]
+fn left_crosshair_value_label_into(
+    out: &mut String,
+    sec: &SecondaryScaleAxis,
+    left_proj: &ValueProjection,
+    value_step: f64,
+    right_inverted: bool,
+    right_value: Option<f64>,
+    y: f64,
+    style: &ChartStyle,
+) -> bool {
+    let Some(left_value) = (if sec.mirrored_to_right && sec.scale.is_inverted() == right_inverted {
+        right_value.or_else(|| left_proj.y_to_value(y))
+    } else {
+        left_proj.y_to_value(y)
+    }) else {
+        return false;
+    };
+    format_pane_label_into(
+        out,
+        left_value,
+        value_step,
+        sec.scale.mode(),
+        sec.scale.base(),
+        style.value_min_move,
+        sec.value_format.as_ref(),
+        style.value_formatter.as_ref(),
+    );
+    true
+}
+
+#[cfg(test)]
 fn left_crosshair_value_label(
     sec: &SecondaryScaleAxis,
     left_proj: &ValueProjection,
@@ -182,20 +217,18 @@ fn left_crosshair_value_label(
     y: f64,
     style: &ChartStyle,
 ) -> Option<String> {
-    let left_value = if sec.mirrored_to_right && sec.scale.is_inverted() == right_inverted {
-        right_value.or_else(|| left_proj.y_to_value(y))
-    } else {
-        left_proj.y_to_value(y)
-    }?;
-    Some(format_pane_label(
-        left_value,
+    let mut out = String::new();
+    left_crosshair_value_label_into(
+        &mut out,
+        sec,
+        left_proj,
         value_step,
-        sec.scale.mode(),
-        sec.scale.base(),
-        style.value_min_move,
-        sec.value_format.as_ref(),
-        style.value_formatter.as_ref(),
-    ))
+        right_inverted,
+        right_value,
+        y,
+        style,
+    )
+    .then_some(out)
 }
 
 /// Computes the clamped left edge of the crosshair time badge, returning `None`

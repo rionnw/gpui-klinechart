@@ -18,7 +18,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
-use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
+use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
 use self::paint::{
     HeatmapLayout, aggregate_monthly_from_daily, compute_heatmap_layout, paint_layout,
@@ -451,6 +451,7 @@ pub fn paint_returns_heatmap(
         hovered_cell,
         cursor_local,
         bounds,
+        None,
         window,
         cx,
     );
@@ -566,6 +567,7 @@ type ClickCallback = Box<dyn Fn(&HeatmapCellHit)>;
 /// highlighting, edge-clamped tooltips, and hover/click callbacks.
 pub struct ReturnsHeatmapChart {
     state: Rc<RefCell<HeatmapSharedState>>,
+    text_cache: Rc<ChartRenderCache>,
     on_hover: Option<HoverCallback>,
     on_click: Option<ClickCallback>,
     // Mirror of the currently hovered hit so `hovered_cell(&self)` returns
@@ -592,6 +594,7 @@ impl ReturnsHeatmapChart {
                 hovered_index: None,
                 cursor_local: None,
             })),
+            text_cache: Rc::new(ChartRenderCache::new()),
             on_hover: None,
             on_click: None,
             hovered_snapshot: None,
@@ -768,6 +771,7 @@ impl Render for ReturnsHeatmapChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
+        let text_cache = Rc::clone(&self.text_cache);
         let weak_self = cx.entity().downgrade();
         let weak_for_sync = weak_self.clone();
 
@@ -817,6 +821,7 @@ impl Render for ReturnsHeatmapChart {
                                 hovered,
                                 state.cursor_local,
                                 bounds,
+                                Some(text_cache.as_ref()),
                                 window,
                                 cx,
                             );

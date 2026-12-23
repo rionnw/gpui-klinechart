@@ -18,7 +18,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::core::align_timestamps_to_base;
-use gpui_klinechart::{Color, LinePattern, LineStyle, TimeFormatter, TrendPalette, ValueFormatter};
+use gpui_klinechart::{
+    ChartRenderCache, Color, LinePattern, LineStyle, TimeFormatter, TrendPalette, ValueFormatter,
+};
 
 use self::paint::{
     EquityCacheRef, EquityLayout, EquityRenderCache, LegendChipHit, find_benchmark_index,
@@ -931,6 +933,7 @@ pub fn paint_equity_curve(
         None,
         None,
         None,
+        None,
         #[cfg(test)]
         None,
         bounds,
@@ -964,6 +967,7 @@ pub struct EquityCurveChart {
     on_range_select: Option<RangeSelectCallback>,
     last_layout: Rc<Cell<Option<EquityLayout>>>,
     render_cache: Rc<RefCell<Option<EquityRenderCache>>>,
+    text_cache: Rc<ChartRenderCache>,
     #[cfg(test)]
     render_rebuild_count: Rc<Cell<usize>>,
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
@@ -1001,6 +1005,7 @@ impl EquityCurveChart {
             on_range_select: None,
             last_layout: Rc::new(Cell::new(None)),
             render_cache: Rc::new(RefCell::new(None)),
+            text_cache: Rc::new(ChartRenderCache::new()),
             #[cfg(test)]
             render_rebuild_count: Rc::new(Cell::new(0)),
             legend_hits: Rc::new(RefCell::new(Vec::new())),
@@ -1435,6 +1440,7 @@ impl Render for EquityCurveChart {
         let sel_metrics = self.selected_metrics;
         let last_layout = Rc::clone(&self.last_layout);
         let render_cache = Rc::clone(&self.render_cache);
+        let text_cache = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
@@ -1481,6 +1487,7 @@ impl Render for EquityCurveChart {
                                 style_revision,
                                 visibility_mask: &visibility_mask,
                             }),
+                            Some(text_cache.as_ref()),
                             #[cfg(test)]
                             Some(&rebuild_counter),
                             bounds,

@@ -156,10 +156,6 @@ impl ChartRuntime {
         Some((s.min(), s.max()))
     }
 
-    pub(crate) fn pane_scale(&self, slot: usize) -> Option<&ValueScale> {
-        self.panes.get(slot).map(|axis| &axis.scale)
-    }
-
     pub(crate) fn pane_scale_ref(&self, slot: usize, scale: &ValueScaleId) -> Option<&ValueScale> {
         self.panes.get(slot).and_then(|axis| axis.scale_for(scale))
     }
@@ -177,10 +173,6 @@ impl ChartRuntime {
             .get(slot)
             .and_then(|axis| axis.scale_auto_for(scale))
             .unwrap_or(false)
-    }
-
-    pub(crate) fn try_set_pane_range_by_slot(&mut self, slot: usize, min: f64, max: f64) -> bool {
-        self.try_set_pane_range_by_slot_for(slot, &ValueScaleId::Right, min, max)
     }
 
     pub(crate) fn try_set_pane_range_by_slot_for(
@@ -312,12 +304,8 @@ impl ChartRuntime {
         if !plot_h.is_finite() || plot_h <= 0.0 {
             return false;
         }
-        let start_rel = start_y - rect.top;
-        let current_rel = current_y - rect.top;
-        let start_inv = (plot_h - start_rel).max(0.0);
-        let current_inv = (plot_h - current_rel).max(0.0);
-        let h_pad = plot_h.max(1.0) * 0.2;
-        let coeff = ((start_inv + h_pad) / (current_inv + h_pad)).clamp(0.1, 20.0);
+        let scale_px = (plot_h * 0.45).max(40.0);
+        let coeff = ((current_y - start_y) / scale_px).exp().clamp(0.05, 20.0);
         let target = if scale.is_left()
             && self
                 .panes
@@ -348,13 +336,34 @@ impl ChartRuntime {
         snapshot: AxisDragSnapshot,
         current_y: f64,
     ) -> bool {
-        if self.pane_is_zero_locked(slot) {
+        self.pan_pane_scale_from_snapshot(slot, &ValueScaleId::Right, snapshot, current_y)
+    }
+
+    pub(crate) fn pan_pane_scale_from_snapshot(
+        &mut self,
+        slot: usize,
+        scale_id: &ValueScaleId,
+        snapshot: AxisDragSnapshot,
+        current_y: f64,
+    ) -> bool {
+        if scale_id.is_left()
+            && self
+                .panes
+                .get(slot)
+                .is_some_and(crate::pane::PaneAxis::is_left_scale_mirrored)
+        {
+            return false;
+        }
+        if matches!(
+            self.pane_scale_policy_for(slot, scale_id),
+            Some((_, Some(_)))
+        ) {
             return false;
         }
         let Some(rect) = self.pane_rect(slot) else {
             return false;
         };
-        let Some((min, max)) = self.pane_scale(slot).and_then(|scale| {
+        let Some((min, max)) = self.pane_scale_ref(slot, scale_id).and_then(|scale| {
             scale.panned_range_by_pixels(
                 snapshot.min,
                 snapshot.max,
@@ -364,7 +373,7 @@ impl ChartRuntime {
         }) else {
             return false;
         };
-        self.try_set_pane_range_by_slot(slot, min, max)
+        self.try_set_pane_range_by_slot_for(slot, scale_id, min, max)
     }
 
     /// Resolves the `(upper_slot, lower_slot)` pane pair that exchanges height
@@ -548,12 +557,17 @@ impl ChartRuntime {
         if range.is_empty() {
             return Ok(false);
         }
-        let (mut min, mut max) = self.collect_pane_bounds(slot, &range);
+        let (mut min, mut max, had_prim_bounds) =
+            self.collect_scale_bounds_inner(slot, &ValueScaleId::Right, &range);
         if !min.is_finite() || !max.is_finite() {
+            self.panes[slot].had_primitive_autoscale = had_prim_bounds;
             return Ok(false);
         }
         let inverted = self.panes[slot].scale.is_inverted();
         let margins = self.collect_pane_margins(slot, &range, inverted);
+        let has_prim_margins = (margins.0.is_finite() && margins.0 > 0.0)
+            || (margins.1.is_finite() && margins.1 > 0.0);
+        self.panes[slot].had_primitive_autoscale = had_prim_bounds || has_prim_margins;
         let pane_rect = self.pane_rect(slot);
         let axis = &self.panes[slot];
         if axis.has_histogram {
@@ -695,6 +709,16 @@ impl ChartRuntime {
         scale: &ValueScaleId,
         range: &Range<usize>,
     ) -> (f64, f64) {
+        let (min, max, _) = self.collect_scale_bounds_inner(slot, scale, range);
+        (min, max)
+    }
+
+    fn collect_scale_bounds_inner(
+        &self,
+        slot: usize,
+        scale: &ValueScaleId,
+        range: &Range<usize>,
+    ) -> (f64, f64, bool) {
         let model = &self.model;
         let non_negative_prim = scale.is_right()
             && self
@@ -703,6 +727,7 @@ impl ChartRuntime {
                 .is_some_and(|axis| axis.all_non_negative && axis.has_histogram);
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
+        let mut had_prim_bounds = false;
         for entry in &self.external_series {
             if !entry.visible || entry.pane_slot != slot || entry.value_scale != *scale {
                 continue;
@@ -734,13 +759,83 @@ impl ChartRuntime {
                     if non_negative_prim && hi < 0.0 {
                         continue;
                     }
+                    had_prim_bounds = true;
                     let lo = if non_negative_prim { lo.max(0.0) } else { lo };
                     min = min.min(lo);
                     max = max.max(hi);
                 }
             }
         }
-        (min, max)
+        (min, max, had_prim_bounds)
+    }
+
+    /// Lightweight refit used during `MouseMove` when a host interceptor
+    /// returns `PointerAction::Consume` or `PointerAction::PropagateAndRepaint`.
+    /// Skips all model/series scans unless an auto-scaled pane has a visible
+    /// primitive whose `autoscale_info()` returns `Some(...)` or
+    /// `autoscale_margins()` returns non-zero margins, OR previously had one
+    /// (`had_primitive_autoscale`) so clearing back to `None` / `(0, 0)` refits
+    /// once to drop stale bounds/margins.
+    pub(crate) fn refit_auto_panes_for_primitives(&mut self) -> bool {
+        let has_visible_pane_prim = self
+            .primitives
+            .iter()
+            .any(|entry| entry.visible && entry.pane_slot.is_some());
+        let any_had_prim = self.panes.iter().any(|axis| axis.had_primitive_autoscale);
+        if !has_visible_pane_prim && !any_had_prim {
+            return false;
+        }
+        let range = self.autoscale_bar_range();
+        let scan_range = if range.is_empty() {
+            0..self.model.view_len()
+        } else {
+            range
+        };
+        let pane_count = self.panes.len();
+        let mut dirty_slots = Vec::new();
+        for slot in 0..pane_count {
+            if !self.panes[slot].auto_scale {
+                continue;
+            }
+            let prev_had = self.panes[slot].had_primitive_autoscale;
+            let inverted = self.panes[slot].scale.is_inverted();
+            let contributes = has_visible_pane_prim
+                && self.primitives.iter().any(|entry| {
+                    if !entry.visible || entry.pane_slot != Some(slot) {
+                        return false;
+                    }
+                    if entry
+                        .primitive
+                        .autoscale_info(&self.model, scan_range.clone())
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    let (top, bottom) = entry.primitive.autoscale_margins(
+                        &self.model,
+                        scan_range.clone(),
+                        &self.style,
+                        inverted,
+                    );
+                    (top.is_finite() && top > 0.0) || (bottom.is_finite() && bottom > 0.0)
+                });
+            self.panes[slot].had_primitive_autoscale = contributes;
+            if contributes || prev_had {
+                dirty_slots.push(slot);
+            }
+        }
+        if dirty_slots.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if dirty_slots.contains(&self.main_pane_slot) {
+            changed |= self.sync_auto_scale_bases();
+        }
+        for slot in dirty_slots {
+            let padding = self.pane_padding(slot);
+            changed |= self.fit_pane_slot(slot, padding).unwrap_or(false);
+        }
+        changed
     }
 
     pub(crate) fn fit_primary_pane(&mut self, padding_fraction: f64) -> Result<bool, ChartError> {
@@ -809,6 +904,7 @@ impl ChartRuntime {
         // Fold primary-pane primitive autoscale contributions (FullStack is skipped).
         let inverted = self.panes[main_slot].scale.is_inverted();
         let mut margins = (0.0, 0.0);
+        let mut had_prim_autoscale = false;
         for entry in &self.primitives {
             if !entry.visible || entry.pane_slot != Some(main_slot) {
                 continue;
@@ -822,6 +918,7 @@ impl ChartRuntime {
                 if is_non_negative_main && hi < 0.0 {
                     continue;
                 }
+                had_prim_autoscale = true;
                 let lo = if is_log {
                     if lo > 0.0 { lo } else { hi }
                 } else if is_non_negative_main {
@@ -832,13 +929,18 @@ impl ChartRuntime {
                 min = min.min(lo);
                 max = max.max(hi);
             }
-            margins = merge_autoscale_margins(
-                margins,
+            let added_margins =
                 entry
                     .primitive
-                    .autoscale_margins(model, scan_range.clone(), &self.style, inverted),
-            );
+                    .autoscale_margins(model, scan_range.clone(), &self.style, inverted);
+            if (added_margins.0.is_finite() && added_margins.0 > 0.0)
+                || (added_margins.1.is_finite() && added_margins.1 > 0.0)
+            {
+                had_prim_autoscale = true;
+            }
+            margins = merge_autoscale_margins(margins, added_margins);
         }
+        self.panes[main_slot].had_primitive_autoscale = had_prim_autoscale;
 
         if !self.main_series_visible && (!min.is_finite() || !max.is_finite()) {
             return Ok(false);
@@ -930,6 +1032,11 @@ impl ChartRuntime {
             .resize(pane_count, (f64::INFINITY, f64::NEG_INFINITY));
         self.fit_margins.clear();
         self.fit_margins.resize(pane_count, (0.0, 0.0));
+        for (slot, axis) in self.panes.iter_mut().enumerate() {
+            if slot != main_slot && axis.auto_scale {
+                axis.had_primitive_autoscale = false;
+            }
+        }
         {
             let model = &self.model;
             let fit_bounds = &mut self.fit_bounds;
@@ -980,17 +1087,22 @@ impl ChartRuntime {
                     if non_negative && hi < 0.0 {
                         continue;
                     }
+                    self.panes[slot].had_primitive_autoscale = true;
                     let lo = if non_negative { lo.max(0.0) } else { lo };
                     let (cur_min, cur_max) = fit_bounds[slot];
                     fit_bounds[slot] = (cur_min.min(lo), cur_max.max(hi));
                 }
                 let inverted = self.panes[slot].scale.is_inverted();
-                fit_margins[slot] = merge_autoscale_margins(
-                    fit_margins[slot],
+                let added_margins =
                     entry
                         .primitive
-                        .autoscale_margins(model, range.clone(), &self.style, inverted),
-                );
+                        .autoscale_margins(model, range.clone(), &self.style, inverted);
+                if (added_margins.0.is_finite() && added_margins.0 > 0.0)
+                    || (added_margins.1.is_finite() && added_margins.1 > 0.0)
+                {
+                    self.panes[slot].had_primitive_autoscale = true;
+                }
+                fit_margins[slot] = merge_autoscale_margins(fit_margins[slot], added_margins);
             }
         }
         if let Some((_, plot_y, _, plot_h)) = self.plot_area() {

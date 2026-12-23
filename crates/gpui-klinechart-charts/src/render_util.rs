@@ -31,6 +31,14 @@ use gpui_kit::{
     TextRun, font,
 };
 use gpui_kit::{Bounds, Hsla, Window, fill, point, px, rgba, size};
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure"
+))]
+use gpui_klinechart::ChartRenderCache;
 use gpui_klinechart::Color;
 #[cfg(any(
     feature = "sparkline",
@@ -286,8 +294,14 @@ pub(crate) fn paint_pill_badge(
     fg: Color,
     font_size: f32,
     font_family: &str,
+    text_cache: Option<&ChartRenderCache>,
 ) {
-    if text.is_empty() || !center_x.is_finite() || !top_y.is_finite() || font_size <= 0.0 {
+    if text.is_empty()
+        || !center_x.is_finite()
+        || !top_y.is_finite()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+    {
         return;
     }
     let shaped = shape_text(
@@ -297,6 +311,7 @@ pub(crate) fn paint_pill_badge(
         color_to_hsla(fg),
         FontWeight::MEDIUM,
         font_family,
+        text_cache,
     );
     let pad_x = 6.0_f32;
     let pad_y = 2.0_f32;
@@ -333,6 +348,7 @@ pub(crate) fn paint_pill_badge(
     feature = "heatmap",
     feature = "term-structure"
 ))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_text(
     window: &mut Window,
     text: &str,
@@ -340,7 +356,20 @@ pub(crate) fn shape_text(
     color: Hsla,
     weight: FontWeight,
     font_family: &str,
+    text_cache: Option<&ChartRenderCache>,
 ) -> ShapedLine {
+    let clamped_size = font_size.max(1.0);
+    if let Some(cache) = text_cache {
+        return cache.shape_text(
+            window,
+            text,
+            clamped_size,
+            color,
+            weight,
+            font_family,
+            false,
+        );
+    }
     let label: SharedString = text.to_owned().into();
     let mut f = font(font_family.to_owned());
     f.weight = weight;
@@ -354,7 +383,7 @@ pub(crate) fn shape_text(
     };
     window
         .text_system()
-        .shape_line(label, px(font_size.max(1.0)), &[run], None)
+        .shape_line(label, px(clamped_size), &[run], None)
 }
 
 #[cfg(any(
@@ -375,11 +404,25 @@ pub(crate) fn paint_text(
     color: Hsla,
     weight: FontWeight,
     font_family: &str,
+    text_cache: Option<&ChartRenderCache>,
 ) {
-    if text.is_empty() || !origin.0.is_finite() || !origin.1.is_finite() || font_size <= 0.0 {
+    if text.is_empty()
+        || !origin.0.is_finite()
+        || !origin.1.is_finite()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+    {
         return;
     }
-    let shaped = shape_text(window, text, font_size, color, weight, font_family);
+    let shaped = shape_text(
+        window,
+        text,
+        font_size,
+        color,
+        weight,
+        font_family,
+        text_cache,
+    );
     let _ = shaped.paint(
         point(px(origin.0), px(origin.1)),
         px(font_size * 1.25),
@@ -409,8 +452,14 @@ pub(crate) fn paint_tooltip_card(
     border: Color,
     font_size: f32,
     font_family: &str,
+    text_cache: Option<&ChartRenderCache>,
 ) {
-    if lines.is_empty() || !anchor_x.is_finite() || !anchor_y.is_finite() || font_size <= 0.0 {
+    if lines.is_empty()
+        || !anchor_x.is_finite()
+        || !anchor_y.is_finite()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+    {
         return;
     }
     let c_x0 = f32::from(container_bounds.origin.x);
@@ -434,6 +483,7 @@ pub(crate) fn paint_tooltip_card(
             color_to_hsla(color),
             weight,
             font_family,
+            text_cache,
         );
         max_text_w = max_text_w.max(f32::from(shaped.width));
         shaped_lines.push(shaped);
@@ -714,5 +764,101 @@ mod tests {
             picked.push((idx, val));
         });
         assert_eq!(picked, vec![(0, 0.0), (2, 1e308), (4, 0.0)]);
+    }
+
+    #[cfg(any(
+        feature = "treemap",
+        feature = "equity",
+        feature = "depth",
+        feature = "heatmap",
+        feature = "term-structure"
+    ))]
+    #[gpui_kit::test]
+    fn shape_text_reuses_chart_render_cache_and_matches_uncached(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            Context, FontWeight, IntoElement, Render, Styled as _, Window, canvas, px, size,
+        };
+        use gpui_klinechart::ChartRenderCache;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let results = Rc::new(RefCell::new(None));
+        let cap = Rc::clone(&results);
+
+        type WidthCapture = Rc<RefCell<Option<[f32; 4]>>>;
+        struct Host(WidthCapture);
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let cap = Rc::clone(&self.0);
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        let cache = ChartRenderCache::new();
+                        let fg = super::color_to_hsla(gpui_klinechart::Color::rgb(220, 224, 232));
+                        let uncached = super::shape_text(
+                            window,
+                            "AAPL +2.45%",
+                            12.0,
+                            fg,
+                            FontWeight::SEMIBOLD,
+                            ".SystemUIFont",
+                            None,
+                        );
+                        let first = super::shape_text(
+                            window,
+                            "AAPL +2.45%",
+                            12.0,
+                            fg,
+                            FontWeight::SEMIBOLD,
+                            ".SystemUIFont",
+                            Some(&cache),
+                        );
+                        let second = super::shape_text(
+                            window,
+                            "AAPL +2.45%",
+                            12.0,
+                            fg,
+                            FontWeight::SEMIBOLD,
+                            ".SystemUIFont",
+                            Some(&cache),
+                        );
+                        cache.clear();
+                        let after_clear = super::shape_text(
+                            window,
+                            "AAPL +2.45%",
+                            12.0,
+                            fg,
+                            FontWeight::SEMIBOLD,
+                            ".SystemUIFont",
+                            Some(&cache),
+                        );
+                        *cap.borrow_mut() = Some([
+                            f32::from(uncached.width),
+                            f32::from(first.width),
+                            f32::from(second.width),
+                            f32::from(after_clear.width),
+                        ]);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(200.0), px(100.0)), move |_, _| Host(cap))
+            .into();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let [w_uncached, w_first, w_second, w_cleared] = results.borrow().unwrap();
+        assert_eq!(w_uncached, w_first);
+        assert_eq!(w_first, w_second);
+        assert_eq!(w_second, w_cleared);
     }
 }

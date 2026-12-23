@@ -335,6 +335,7 @@ pub struct PaneAxis {
     pub(crate) baseline: f64,
     pub(crate) baseline_low: f64,
     pub(crate) baseline_high: f64,
+    pub(crate) had_primitive_autoscale: bool,
     pub(crate) extra_scales: Vec<SecondaryScaleAxis>,
 }
 
@@ -358,6 +359,7 @@ impl PaneAxis {
             baseline: 0.0,
             baseline_low: f64::INFINITY,
             baseline_high: f64::NEG_INFINITY,
+            had_primitive_autoscale: false,
             extra_scales: Vec::new(),
         }
     }

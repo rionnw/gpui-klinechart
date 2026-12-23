@@ -300,6 +300,7 @@ impl ChartRuntime {
             return Ok(false);
         }
         entry.visible = visible;
+        self.invalidate_crosshair_cache();
         let _ = self.refit_auto_panes();
         Ok(true)
     }
@@ -371,6 +372,7 @@ impl ChartRuntime {
             entry.layer = entry.primitive.layer();
             entry.hit_testable = entry.primitive.is_hit_testable();
         }
+        self.invalidate_crosshair_cache();
         self.refit_auto_panes()
     }
 
@@ -471,7 +473,7 @@ impl ChartRuntime {
                 })
                 .or_else(|| {
                     local_at_pos.and_then(|local| {
-                        self.resolve_crosshair_with_rects(
+                        self.resolve_crosshair_cached_with_rects(
                             local,
                             crosshair_mode,
                             rects,

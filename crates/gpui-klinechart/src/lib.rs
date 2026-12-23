@@ -60,7 +60,9 @@ pub use callbacks::{
 pub use chart::KLineChart;
 pub use error::ChartError;
 pub use layout::ChartLayoutMetrics;
-pub use options::{ChartOptions, CrosshairMode, PinnedCrosshair};
+pub use options::{
+    ChartOptions, CrosshairMode, HandleScaleOptions, HandleScrollOptions, PinnedCrosshair,
+};
 pub use pane::{PaneAxis, PaneId, SeriesId, ValueScaleId};
 pub use primitive::{
     Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer, PrimitivePaintContext,

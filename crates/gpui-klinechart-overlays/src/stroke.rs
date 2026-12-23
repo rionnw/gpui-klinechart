@@ -8,7 +8,39 @@ use gpui_kit::{
 };
 use gpui_klinechart::{LinePattern, PrimitivePaintContext};
 
-const MAX_DASH_SEGMENTS: usize = 2_048;
+const MIN_DASH_LENGTH: f32 = 0.5;
+const MAX_DASH_SEGMENTS: f64 = 2_048.0;
+
+fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32, f32)> {
+    let LinePattern::Dashed { dash, gap } = pattern else {
+        return None;
+    };
+    if !dash.is_finite() || !gap.is_finite() || dash <= 0.0 || gap <= 0.0 {
+        return None;
+    }
+    let dash_clamped = dash.max(MIN_DASH_LENGTH);
+    let gap_clamped = gap.max(MIN_DASH_LENGTH);
+    let step = f64::from(dash_clamped) + f64::from(gap_clamped);
+    if !estimated_span.is_finite() || step <= 0.0 || (estimated_span / step) > MAX_DASH_SEGMENTS {
+        return None;
+    }
+    Some((dash_clamped, gap_clamped))
+}
+
+fn stroke_builder(width: f32, pattern: LinePattern, estimated_span: f64) -> Option<PathBuilder> {
+    let stroke_w = px(width.max(0.5));
+    match pattern {
+        LinePattern::Solid => Some(PathBuilder::stroke(stroke_w)),
+        LinePattern::Dashed { .. } => {
+            let mut builder = PathBuilder::stroke(stroke_w);
+            if let Some((dash, gap)) = resolve_dash_array(pattern, estimated_span) {
+                builder = builder.dash_array(&[px(dash), px(gap)]);
+            }
+            Some(builder)
+        }
+        _ => None,
+    }
+}
 
 /// Clips a line segment `(x0, y0)-(x1, y1)` against axis-aligned rectangle
 /// `[left, right] x [top, bottom]` using Liang-Barsky.
@@ -79,7 +111,7 @@ pub(crate) fn clip_segment_to_rect(
 }
 
 /// Paints a solid or dashed straight line segment between `(x0, y0)` and `(x1, y1)`,
-/// clipped to `clip` and with dashed iteration count strictly bounded.
+/// clipped to `clip` using GPU-accelerated `PathBuilder::dash_array` for dashes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_segment(
     window: &mut Window,
@@ -101,55 +133,80 @@ pub(crate) fn paint_segment(
     else {
         return;
     };
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let length = dx.hypot(dy);
+    let length = (x1 - x0).hypot(y1 - y0);
     if !length.is_finite() || length <= 1e-6 {
         return;
     }
-    let stroke_w = px(width.max(0.5));
-    match pattern {
-        LinePattern::Solid => {
-            let mut builder = PathBuilder::stroke(stroke_w);
-            builder.move_to(point(px(x0 as f32), px(y0 as f32)));
-            builder.line_to(point(px(x1 as f32), px(y1 as f32)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-        LinePattern::Dashed { dash, gap } => {
-            let dash_len = f64::from(dash).max(1.0);
-            let step = (dash_len + f64::from(gap).max(1.0)).max(2.0);
-            if (length / step) > MAX_DASH_SEGMENTS as f64 {
-                let mut builder = PathBuilder::stroke(stroke_w);
-                builder.move_to(point(px(x0 as f32), px(y0 as f32)));
-                builder.line_to(point(px(x1 as f32), px(y1 as f32)));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
+    let Some(mut builder) = stroke_builder(width, pattern, length) else {
+        return;
+    };
+    builder.move_to(point(px(x0 as f32), px(y0 as f32)));
+    builder.line_to(point(px(x1 as f32), px(y1 as f32)));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints a clipped polyline as a single batched `PathBuilder::stroke` draw
+/// call (using `dash_array` for dashed patterns), preserving dash phase across
+/// connected in-bounds segments.
+pub(crate) fn paint_polyline(
+    window: &mut Window,
+    points: &[(f64, f64)],
+    width: f32,
+    pattern: LinePattern,
+    color: Hsla,
+    clip: Bounds<Pixels>,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let pad = f64::from(width).max(1.0);
+    let left = f32::from(clip.origin.x) as f64 - pad;
+    let top = f32::from(clip.origin.y) as f64 - pad;
+    let right = left + f32::from(clip.size.width) as f64 + pad * 2.0;
+    let bottom = top + f32::from(clip.size.height) as f64 + pad * 2.0;
+    let mut total_span = 0.0_f64;
+    if matches!(pattern, LinePattern::Dashed { .. }) {
+        for pair in points.windows(2) {
+            let (ax, ay) = pair[0];
+            let (bx, by) = pair[1];
+            if let Some((x0, y0, x1, y1)) =
+                clip_segment_to_rect(ax, ay, bx, by, left, top, right, bottom)
+            {
+                let len = (x1 - x0).hypot(y1 - y0);
+                if len.is_finite() {
+                    total_span += len;
                 }
-                return;
-            }
-            let ux = dx / length;
-            let uy = dy / length;
-            let mut offset = 0.0_f64;
-            let mut builder = PathBuilder::stroke(stroke_w);
-            let mut has_segments = false;
-            while offset < length {
-                let seg_end = (offset + dash_len).min(length);
-                let sx = x0 + ux * offset;
-                let sy = y0 + uy * offset;
-                let ex = x0 + ux * seg_end;
-                let ey = y0 + uy * seg_end;
-                builder.move_to(point(px(sx as f32), px(sy as f32)));
-                builder.line_to(point(px(ex as f32), px(ey as f32)));
-                has_segments = true;
-                offset += step;
-            }
-            if has_segments && let Ok(path) = builder.build() {
-                window.paint_path(path, color);
             }
         }
-        _ => {}
+    }
+    let Some(mut builder) = stroke_builder(width, pattern, total_span) else {
+        return;
+    };
+    let mut prev_end: Option<(f64, f64)> = None;
+    let mut has_segments = false;
+    for pair in points.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let Some((x0, y0, x1, y1)) = clip_segment_to_rect(ax, ay, bx, by, left, top, right, bottom)
+        else {
+            prev_end = None;
+            continue;
+        };
+        if (x1 - x0).hypot(y1 - y0) <= 1e-6 {
+            continue;
+        }
+        let connected = prev_end.is_some_and(|(px0, py0)| (px0 - x0).hypot(py0 - y0) <= 1e-6);
+        if !connected {
+            builder.move_to(point(px(x0 as f32), px(y0 as f32)));
+        }
+        builder.line_to(point(px(x1 as f32), px(y1 as f32)));
+        prev_end = Some((x1, y1));
+        has_segments = true;
+    }
+    if has_segments && let Ok(path) = builder.build() {
+        window.paint_path(path, color);
     }
 }
 
@@ -274,7 +331,11 @@ pub(crate) fn clamp_horizontal_span(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DASH_SEGMENTS, clip_segment_to_rect};
+    use super::{
+        clip_segment_to_rect, paint_polyline, paint_segment, resolve_dash_array, stroke_builder,
+    };
+    use gpui_kit::{Bounds, hsla, point, px, size};
+    use gpui_klinechart::LinePattern;
 
     #[test]
     fn clip_segment_handles_inside_outside_partial_and_extreme_coords() {
@@ -299,9 +360,142 @@ mod tests {
             clip_segment_to_rect(f64::NAN, 0.0, 10.0, 10.0, 0.0, 0.0, 100.0, 100.0),
             None
         );
-        // Clipped extreme segment dash cap check.
-        let huge_clip = clip_segment_to_rect(0.0, 0.0, 1e6, 0.0, 0.0, 0.0, 1e6, 10.0).unwrap();
-        let len = (huge_clip.2 - huge_clip.0).hypot(huge_clip.3 - huge_clip.1);
-        assert!(len / 2.0 > MAX_DASH_SEGMENTS as f64);
+        // Stroke builder accepts solid, dashed, and falls back cleanly on non-finite or excessive dashes.
+        assert!(stroke_builder(1.5, LinePattern::Solid, 100.0).is_some());
+        assert!(
+            stroke_builder(
+                1.5,
+                LinePattern::Dashed {
+                    dash: 4.0,
+                    gap: 3.0
+                },
+                100.0,
+            )
+            .is_some()
+        );
+        assert!(
+            stroke_builder(
+                1.5,
+                LinePattern::Dashed {
+                    dash: f32::NAN,
+                    gap: 2.0
+                },
+                100.0,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            resolve_dash_array(
+                LinePattern::Dashed {
+                    dash: 0.5,
+                    gap: 0.5
+                },
+                10_000.0,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_dash_array(
+                LinePattern::Dashed {
+                    dash: 4.0,
+                    gap: 3.0
+                },
+                100.0,
+            ),
+            Some((4.0, 3.0))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn paint_segment_and_polyline_handle_dashed_tiny_and_non_finite_inputs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, Window, canvas};
+
+        struct Host;
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                canvas(
+                    |_, _, _| (),
+                    |bounds, (), window, _| {
+                        let color = hsla(0.5, 0.8, 0.5, 1.0);
+                        let clip = Bounds::new(bounds.origin, size(px(200.0), px(120.0)));
+                        // Zero-length, tiny, non-finite, and dashed segments must all be safe.
+                        paint_segment(
+                            window,
+                            10.0,
+                            10.0,
+                            10.0,
+                            10.0,
+                            1.0,
+                            LinePattern::Solid,
+                            color,
+                            clip,
+                        );
+                        paint_segment(
+                            window,
+                            f64::NAN,
+                            0.0,
+                            10.0,
+                            10.0,
+                            1.0,
+                            LinePattern::Dashed {
+                                dash: 4.0,
+                                gap: 2.0,
+                            },
+                            color,
+                            clip,
+                        );
+                        paint_segment(
+                            window,
+                            0.0,
+                            20.0,
+                            180.0,
+                            20.0,
+                            1.5,
+                            LinePattern::Dashed {
+                                dash: 0.5,
+                                gap: 2.0,
+                            },
+                            color,
+                            clip,
+                        );
+                        paint_polyline(
+                            window,
+                            &[
+                                (-20.0, 30.0),
+                                (40.0, 50.0),
+                                (80.0, 40.0),
+                                (f64::NAN, 0.0),
+                                (120.0, 70.0),
+                                (240.0, 90.0),
+                            ],
+                            1.5,
+                            LinePattern::Dashed {
+                                dash: 5.0,
+                                gap: 3.0,
+                            },
+                            color,
+                            clip,
+                        );
+                        let _ = point(px(0.0), px(0.0));
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(240.0), px(160.0)), |_, _| Host)
+            .into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
     }
 }

@@ -105,14 +105,7 @@ pub(super) fn paint_styled_line(
             ));
         }
         LinePattern::Dashed { dash, gap } => {
-            let stroke_w = if is_default_width {
-                hairline.max(1.0) as f32
-            } else {
-                width.max(hairline as f32)
-            };
-            let min_seg = hairline.max(0.5) as f32;
-            let mut builder = PathBuilder::stroke(px(stroke_w))
-                .dash_array(&[px(dash.max(min_seg)), px(gap.max(min_seg))]);
+            let mut builder = new_dashed_stroke(width, dash, gap, hairline);
             builder.move_to(point(px(start.0 as f32), px(start.1 as f32)));
             builder.line_to(point(px(end.0 as f32), px(end.1 as f32)));
             if let Ok(path) = builder.build() {
@@ -120,6 +113,30 @@ pub(super) fn paint_styled_line(
             }
         }
     }
+}
+
+/// Creates a dashed stroke [`PathBuilder`] matching [`paint_styled_line`]'s
+/// hairline/dash clamping rules so callers can batch multiple grid lines sharing
+/// one style into a single GPU draw call.
+pub(super) fn new_dashed_stroke(width: f32, dash: f32, gap: f32, hairline: f64) -> PathBuilder {
+    let is_default_width = (width - 1.0).abs() <= f32::EPSILON;
+    let stroke_w = if is_default_width {
+        hairline.max(1.0) as f32
+    } else {
+        width.max(hairline as f32)
+    };
+    let min_seg = hairline.max(0.5) as f32;
+    PathBuilder::stroke(px(stroke_w)).dash_array(&[px(dash.max(min_seg)), px(gap.max(min_seg))])
+}
+
+/// Appends one diamond marker polygon into a shared fill [`PathBuilder`] so all
+/// visible diamond markers in a series render in a single GPU draw call.
+pub(super) fn append_diamond(builder: &mut PathBuilder, x: f64, y: f64, radius: f64) {
+    builder.move_to(point(px(x as f32), px((y - radius) as f32)));
+    builder.line_to(point(px((x + radius) as f32), px(y as f32)));
+    builder.line_to(point(px(x as f32), px((y + radius) as f32)));
+    builder.line_to(point(px((x - radius) as f32), px(y as f32)));
+    builder.close();
 }
 
 pub(super) fn paint_point_marker(
@@ -133,11 +150,7 @@ pub(super) fn paint_point_marker(
     match style.point_shape {
         PointShape::Diamond => {
             let mut diamond = PathBuilder::fill();
-            diamond.move_to(point(px(x as f32), px((y - radius) as f32)));
-            diamond.line_to(point(px((x + radius) as f32), px(y as f32)));
-            diamond.line_to(point(px(x as f32), px((y + radius) as f32)));
-            diamond.line_to(point(px((x - radius) as f32), px(y as f32)));
-            diamond.close();
+            append_diamond(&mut diamond, x, y, radius);
             if let Ok(path) = diamond.build() {
                 window.paint_path(path, color);
             }

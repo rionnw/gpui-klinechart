@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use gpui_kit::{Bounds, Window, fill, point, px, size};
+use gpui_kit::{Bounds, Corners, Edges, Hsla, Window, fill, point, px, quad, size};
 use gpui_klinechart_core::ValueProjection;
 
 use crate::style::{BarColorOverride, MainSeriesStyle};
@@ -110,42 +110,11 @@ fn paint_candle_at(
     let hollow_up = matches!(ctx.main_series_style, MainSeriesStyle::HollowCandlestick)
         || ctx.style.hollow_up_candles;
     let draw_hollow = is_up && hollow_up && body_w >= 3.0 && body_h >= 3.0;
-    let paint_border = |window: &mut Window, border: gpui_kit::Hsla| {
-        let t = 1.0_f64.max(ctx.hairline);
-        // Top & bottom horizontal edges.
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(body_x as f32), px(body_top as f32)),
-                size(px(body_w as f32), px(t as f32)),
-            ),
-            border,
-        ));
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(body_x as f32), px((body_bottom - t) as f32)),
-                size(px(body_w as f32), px(t as f32)),
-            ),
-            border,
-        ));
-        // Left & right vertical edges spanning between top/bottom edges.
-        let inner_h = (body_h - 2.0 * t).max(0.0);
-        if inner_h > 0.0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(body_x as f32), px((body_top + t) as f32)),
-                    size(px(t as f32), px(inner_h as f32)),
-                ),
-                border,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px((body_x + body_w - t) as f32), px((body_top + t) as f32)),
-                    size(px(t as f32), px(inner_h as f32)),
-                ),
-                border,
-            ));
-        }
-    };
+    let body_bounds = Bounds::new(
+        point(px(body_x as f32), px(body_top as f32)),
+        size(px(body_w as f32), px(body_h as f32)),
+    );
+    let border_t = 1.0_f64.max(ctx.hairline) as f32;
 
     if draw_hollow {
         if body_top > wick_top {
@@ -166,7 +135,14 @@ fn paint_candle_at(
                 wick_color,
             ));
         }
-        paint_border(window, border_color.unwrap_or(body_color));
+        window.paint_quad(quad(
+            body_bounds,
+            Corners::default(),
+            Hsla::transparent_black(),
+            Edges::all(px(border_t)),
+            border_color.unwrap_or(body_color),
+            gpui_kit::BorderStyle::Solid,
+        ));
     } else {
         let wick_h = (wick_bottom - wick_top).max(ctx.hairline);
         window.paint_quad(fill(
@@ -181,18 +157,20 @@ fn paint_candle_at(
         } else {
             body_color
         };
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(body_x as f32), px(body_top as f32)),
-                size(px(body_w as f32), px(body_h as f32)),
-            ),
-            fill_color,
-        ));
         if let Some(border) = border_color
             && body_w >= 3.0
             && body_h >= 3.0
         {
-            paint_border(window, border);
+            window.paint_quad(quad(
+                body_bounds,
+                Corners::default(),
+                fill_color,
+                Edges::all(px(border_t)),
+                border,
+                gpui_kit::BorderStyle::Solid,
+            ));
+        } else {
+            window.paint_quad(fill(body_bounds, fill_color));
         }
     }
 }

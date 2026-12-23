@@ -768,6 +768,33 @@ impl<'a> PrimitivePaintContext<'a> {
         )
     }
 
+    /// Returns a deterministic hash fingerprint of the active value-formatting
+    /// inputs (`value_step`, `value_mode`, `value_base`, `style.value_min_move`,
+    /// `style.value_formatter` pointer identity, and per-pane `value_format`).
+    ///
+    /// Overlays that cache formatted axis or legend labels can key on this
+    /// fingerprint to invalidate cached strings when formatter, precision,
+    /// scale mode, base, or tick step changes.
+    #[must_use]
+    pub fn value_format_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::sync::Arc;
+
+        let mut hasher = DefaultHasher::new();
+        self.value_step.to_bits().hash(&mut hasher);
+        std::mem::discriminant(&self.value_mode).hash(&mut hasher);
+        self.value_base.to_bits().hash(&mut hasher);
+        self.style.value_min_move.to_bits().hash(&mut hasher);
+        self.style
+            .value_formatter
+            .as_ref()
+            .map(|f| Arc::as_ptr(f) as *const () as usize)
+            .hash(&mut hasher);
+        crate::style::hash_value_format(self.value_format, &mut hasher);
+        hasher.finish()
+    }
+
     /// Formats a timestamp using [`ChartStyle::time_formatter`],
     /// [`ChartStyle::time_zone_offset_resolver`], and
     /// [`ChartStyle::time_zone_offset_seconds`].

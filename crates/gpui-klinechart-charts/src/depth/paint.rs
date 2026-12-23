@@ -5,7 +5,7 @@ use gpui_kit::{
     App, Bounds, ContentMask, Corners, FontWeight, PathBuilder, Pixels, TextAlign, Window, fill,
     linear_color_stop, linear_gradient, point, px, size,
 };
-use gpui_klinechart::{Color, LinePattern};
+use gpui_klinechart::{ChartRenderCache, Color, LinePattern};
 
 use super::{
     DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthSide, DepthStyle, DepthValueMode,
@@ -43,6 +43,7 @@ impl DepthLayout {
         curve: &DepthCurve,
         style: &DepthStyle,
         bounds: Bounds<Pixels>,
+        text_cache: Option<&ChartRenderCache>,
         window: &mut Window,
     ) -> Option<Self> {
         let ox = f32::from(bounds.origin.x) as f64;
@@ -66,7 +67,7 @@ impl DepthLayout {
             1.0
         };
 
-        let y_axis_w = estimate_y_axis_width(y_max, style, window);
+        let y_axis_w = estimate_y_axis_width(y_max, style, text_cache, window);
         let fs = style.label_font_size as f64;
         let pad_bottom = (fs * 1.25 + 12.0).max(PAD_BOTTOM);
         let spread_fs = (style.label_font_size - 0.5).max(9.5);
@@ -411,7 +412,12 @@ fn format_volume(value: f64, style: &DepthStyle) -> String {
     format_compact_number(value)
 }
 
-fn estimate_y_axis_width(y_max: f64, style: &DepthStyle, window: &mut Window) -> f64 {
+fn estimate_y_axis_width(
+    y_max: f64,
+    style: &DepthStyle,
+    text_cache: Option<&ChartRenderCache>,
+    window: &mut Window,
+) -> f64 {
     let axis_hsla = color_to_hsla(style.axis_text_color);
     let mut widest = Y_AXIS_MIN_WIDTH;
     let mut measure = |label: &str| {
@@ -422,6 +428,7 @@ fn estimate_y_axis_width(y_max: f64, style: &DepthStyle, window: &mut Window) ->
             axis_hsla,
             FontWeight::NORMAL,
             &style.font_family,
+            text_cache,
         );
         widest = widest.max(f32::from(shaped.width) as f64 + 16.0);
     };
@@ -432,12 +439,14 @@ fn estimate_y_axis_width(y_max: f64, style: &DepthStyle, window: &mut Window) ->
     widest.clamp(Y_AXIS_MIN_WIDTH, Y_AXIS_MAX_WIDTH)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_depth_with_layout(
     curve: &DepthCurve,
     style: &DepthStyle,
     hover: Option<&DepthHoverInfo>,
     layout: Option<&DepthLayout>,
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -546,21 +555,21 @@ pub(super) fn paint_depth_with_layout(
         );
 
         // 5. Axis labels.
-        paint_axes(layout, &x_ticks, &y_ticks, style, window, cx);
+        paint_axes(layout, &x_ticks, &y_ticks, style, text_cache, window, cx);
 
         // 6. Spread pill badge above plot centered on mid line.
         if style.show_spread
             && let Some(spread) = curve.spread
             && spread.is_finite()
         {
-            paint_spread_badge(curve, spread, layout, style, window, cx);
+            paint_spread_badge(curve, spread, layout, style, text_cache, window, cx);
         }
 
         // 7. Edge-clamped hover tooltip card.
         if style.show_tooltip
             && let Some(h) = hover
         {
-            paint_depth_tooltip(h, curve.mode, layout, style, window, cx);
+            paint_depth_tooltip(h, curve.mode, layout, style, text_cache, window, cx);
         }
     });
 }
@@ -765,11 +774,13 @@ fn paint_hover_guides(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_axes(
     layout: &DepthLayout,
     x_ticks: &[f64],
     y_ticks: &[f64],
     style: &DepthStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -812,6 +823,7 @@ fn paint_axes(
                     text_color,
                     FontWeight::NORMAL,
                     &style.font_family,
+                    text_cache,
                 );
             }
         },
@@ -834,6 +846,7 @@ fn paint_axes(
             text_color,
             FontWeight::NORMAL,
             &style.font_family,
+            text_cache,
         );
         let w = f32::from(shaped.width);
         let left = (x - w * 0.5).clamp(
@@ -860,6 +873,7 @@ fn paint_spread_badge(
     spread: f64,
     layout: &DepthLayout,
     style: &DepthStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -882,6 +896,7 @@ fn paint_spread_badge(
         text_color,
         FontWeight::MEDIUM,
         &style.font_family,
+        text_cache,
     );
     let pad_x = 9.0_f32;
     let badge_w = f32::from(shaped.width) + pad_x * 2.0;
@@ -943,6 +958,7 @@ fn paint_depth_tooltip(
     mode: DepthValueMode,
     layout: &DepthLayout,
     style: &DepthStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -994,5 +1010,6 @@ fn paint_depth_tooltip(
         style.tooltip_border,
         style.label_font_size,
         &style.font_family,
+        text_cache,
     );
 }

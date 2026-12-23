@@ -37,7 +37,7 @@ use crate::pane::{PaneAxis, ValueScaleId, compute_pane_policies};
 use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList};
 use crate::runtime::ChartRuntime;
 use crate::runtime::crosshair::{
-    resolve_crosshair, resolve_external_crosshair, resolve_pinned_crosshair,
+    ResolvedCrosshair, resolve_crosshair, resolve_external_crosshair, resolve_pinned_crosshair,
 };
 use crate::style::{ChartStyle, value_tick_metrics};
 
@@ -87,6 +87,7 @@ pub fn paint_chart_frame(
         SeriesSource::Frame(frame.external_series),
         PrimitiveSource::Frame(frame.primitives),
         None,
+        None,
         bounds,
         window,
         cx,
@@ -119,11 +120,23 @@ pub(crate) fn paint_runtime(
         ActiveDrag::ResizePane { boundary, .. } => Some(boundary),
         _ => None,
     };
+    let pre_resolved_crosshair = if state.pinned_crosshair.is_none() {
+        let width = f32::from(bounds.size.width) as f64;
+        let height = f32::from(bounds.size.height) as f64;
+        state
+            .pointer
+            .cursor_local
+            .filter(|&(lx, ly)| lx >= 0.0 && lx <= width && ly >= 0.0 && ly <= height)
+            .map(|local| state.resolve_crosshair_at(local, state.effective_crosshair_mode()))
+    } else {
+        None
+    };
     paint_core(
         frame,
         SeriesSource::Runtime(&state.external_series),
         PrimitiveSource::Runtime(&state.primitives),
         active_separator,
+        pre_resolved_crosshair,
         bounds,
         window,
         cx,
@@ -136,6 +149,7 @@ fn paint_core(
     series_source: SeriesSource<'_>,
     primitive_source: PrimitiveSource<'_>,
     active_separator: Option<usize>,
+    pre_resolved_crosshair: Option<Option<ResolvedCrosshair>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -382,6 +396,7 @@ fn paint_core(
     let time_tick_max_label_width = cache.time_ticks_scratch.cached_max_label_width;
     let value_ticks_scratch = &mut cache.value_ticks_scratch;
     let axis_tags_scratch = &mut cache.axis_tags_scratch;
+    let label_scratch = &mut cache.label_scratch;
 
     let stack_bounds = Bounds::new(
         point(px(plot_x as f32), px(stack_top as f32)),
@@ -432,6 +447,9 @@ fn paint_core(
             resolved
         })
         .or_else(|| {
+            if let Some(pre) = pre_resolved_crosshair {
+                return pre;
+            }
             cursor_in_bounds.and_then(|(local_x, local_y)| {
                 resolve_crosshair(
                     (local_x - local_plot_x, local_y - local_plot_y),
@@ -551,7 +569,7 @@ fn paint_core(
     if ctx.style.show_vertical_grid {
         time_axis::paint_vertical_grid(window, time_ticks, &ctx);
     }
-    axis::paint_axes(window, cx, &ctx, value_ticks_scratch);
+    axis::paint_axes(window, cx, &ctx, value_ticks_scratch, label_scratch);
 
     // Stages 4–6: BehindSeries -> Series -> AboveSeries.
     overlay::paint_fullstack_layer(
@@ -594,15 +612,22 @@ fn paint_core(
         overlay::paint_overlay_axes(window, cx, visible.clone(), &ctx, axis_tags_scratch);
     }
     // Stage 8: Primary pane last-price line and right-axis badge.
-    axis::paint_last_price(window, cx, &ctx);
+    axis::paint_last_price(window, cx, &ctx, label_scratch);
     // Stage 9: Time axis ticks and labels.
     if ctx.style.show_time_axis && time_h > 0.0 {
-        time_axis::paint_time_axis(window, cx, time_ticks, time_tick_max_label_width, &ctx);
+        time_axis::paint_time_axis(
+            window,
+            cx,
+            time_ticks,
+            time_tick_max_label_width,
+            label_scratch,
+            &ctx,
+        );
         // Stage 10: Time-axis primitive overlays.
         overlay::paint_time_axis_primitives(window, cx, visible.clone(), &ctx);
     }
     // Stage 11: Local crosshair (or external synchronized vertical crosshair).
-    crosshair::paint_crosshair(window, cx, resolved_crosshair, &ctx);
+    crosshair::paint_crosshair(window, cx, resolved_crosshair, label_scratch, &ctx);
     // Stage 12: AboveCrosshair overlays (pane-scoped clipped to pane bounds, then FullStack).
     overlay::paint_pane_layer(
         window,
