@@ -294,12 +294,24 @@ fn build_preset(
             };
             let fmt: ValueFormatter = Arc::new(|v| format!("{v:.1}%"));
             let ref_line = make_line(ref_hex, 1.3, true);
+            let band_stroke = make_line(if dark { 0x6e7681 } else { 0x8c959f }, 1.0, true);
+            let band_fill_color =
+                Color::from_rgb_hex(primary_hex).with_alpha(if dark { 34 } else { 28 });
+            let mk_env = |delta: f64| -> Vec<TermPoint> {
+                strikes
+                    .iter()
+                    .map(|&(x, lbl, d30, _, _)| TermPoint::new(x, lbl, (d30 + delta).max(5.0)))
+                    .collect()
+            };
             let series = vec![
                 TermSeries::new("30d", "30D IV", mk(0), make_line(primary_hex, 2.2, false)),
                 TermSeries::new("60d", "60D IV", mk(1), make_line(second_hex, 1.6, true)),
                 TermSeries::new("90d", "90D IV", mk(2), make_line(third_hex, 1.7, false)),
+                TermSeries::new("52w-lo", "52W Low", mk_env(-4.2), band_stroke).with_markers(false),
+                TermSeries::new("52w-hi", "52W High", mk_env(5.6), band_stroke).with_markers(false),
             ];
             let style = base
+                .with_band_fill(3, 4, band_fill_color, "52W IV Range")
                 .with_spread_fill(0, 2)
                 .with_reference_x(Some(TermReferenceX::new(5800.0, "ATM 5800", ref_line)))
                 .with_delta_unit("vol pts", 1.0)

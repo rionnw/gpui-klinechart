@@ -110,14 +110,19 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   - **3 new companion chart features** (9 companion charts total, default-on):
     - `payoff`: `OptionPayoffChart` + stateless `paint_option_payoff` /
       `paint_option_payoff_with_cache`, custom `PayoffLeg` (option/underlying),
-      `PayoffEvalParams`, 10 thin strategy constructors (`long_call`,
-      `short_put`, `bull_call_spread`, `bear_put_spread`, `long_straddle`,
-      `long_strangle`, `iron_condor`, `long_butterfly`, `covered_call`,
-      `protective_put`), zero-dep European BSM `bsm_price_and_greeks` (portfolio
-      Greeks), exact analytical breakevens / finite-or-unlimited
-      `PayoffLimit`, lognormal `±1σ/±2σ` expected-move bands, analytical PoP,
-      `PayoffCurve` + `PayoffReferenceLine` host-injected curves, and cursor
-      zoom / drag pan / double-click reset / legend toggles.
+      `PayoffEvalParams` (with uniform `iv_shock`), `PayoffPlotMetric`
+      (`Pnl` / `Delta` / `Gamma` / `Vega` / `Theta` / `Rho` Y-axis switching),
+      10 thin strategy constructors (`long_call`, `short_put`,
+      `bull_call_spread`, `bear_put_spread`, `long_straddle`, `long_strangle`,
+      `iron_condor`, `long_butterfly`, `covered_call`, `protective_put`),
+      zero-dep European BSM `bsm_price_and_greeks` (5 portfolio Greeks incl.
+      `rho`), batch `evaluate_payoff_scenarios` (`PayoffScenarioPoint`), exact
+      analytical breakevens / finite-or-unlimited `PayoffLimit`, lognormal
+      `±1σ/±2σ` expected-move bands, analytical PoP, `PayoffCurve` +
+      `PayoffReferenceLine` host-injected curves, and cursor zoom / drag pan /
+      double-click reset / legend toggles.
+    - `term-structure`: added `TermBandFill` / `TermStructureStyle::with_band_fill`
+      historical min–max envelope band shading and tooltip range readouts.
     - `allocation`: `AllocationChart` + pure `compute_allocation_layout` +
       `paint_allocation` / `paint_allocation_with_cache` supporting smooth
       Donut (center KPI, polar hover explode, legend) and diverging long/short

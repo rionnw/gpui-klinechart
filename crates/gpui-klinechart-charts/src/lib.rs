@@ -126,18 +126,20 @@ pub use heatmap::{
 #[cfg(feature = "payoff")]
 pub use payoff::{
     OptionGreeks, OptionPayoffChart, OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams,
-    PayoffHoverInfo, PayoffLeg, PayoffLimit, PayoffReferenceLine, PayoffSummary, bear_put_spread,
-    bsm_price_and_greeks, bull_call_spread, compute_payoff_summary, covered_call,
-    default_price_range, expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle,
-    long_strangle, paint_option_payoff, paint_option_payoff_with_cache, protective_put,
-    sample_payoff_curve, short_put,
+    PayoffHoverInfo, PayoffLeg, PayoffLimit, PayoffPlotMetric, PayoffReferenceLine,
+    PayoffScenarioPoint, PayoffSummary, bear_put_spread, bsm_price_and_greeks, bull_call_spread,
+    compute_payoff_summary, covered_call, default_price_range, evaluate_payoff_scenarios,
+    expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle, long_strangle,
+    paint_option_payoff, paint_option_payoff_with_cache, protective_put, sample_payoff_curve,
+    short_put,
 };
 #[cfg(feature = "sparkline")]
 pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};
 #[cfg(feature = "term-structure")]
 pub use term_structure::{
-    CurveInterpolation, TermHoverInfo, TermPoint, TermReferenceX, TermSeries, TermStructureChart,
-    TermStructureStyle, TermXAxisMode, paint_term_structure, sample_monotone_cubic,
+    CurveInterpolation, TermBandFill, TermHoverInfo, TermPoint, TermReferenceX, TermSeries,
+    TermStructureChart, TermStructureStyle, TermXAxisMode, paint_term_structure,
+    sample_monotone_cubic,
 };
 #[cfg(feature = "treemap")]
 pub use treemap::{

@@ -113,7 +113,7 @@ integration, storage layer, or `gpui-component`.
     <td align="center" width="50%">
       <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/term-structure.png" alt="US Treasury yield curve snapshots with monotone cubic interpolation and crossing-split spread fill" width="100%" /><br />
       <strong>Term Structure / Yield Curve / IV Smile (<code>term-structure</code>)</strong><br />
-      Fritsch–Carlson monotone cubic spline, spread fill, proportional/categorical X.<br />
+      Fritsch–Carlson monotone cubic spline, spread fill, historical min–max envelope band, proportional/categorical X.<br />
       <code>cargo run -p gpui-klinechart-charts --example term_structure</code>
     </td>
     <td align="center" width="50%">
@@ -127,7 +127,7 @@ integration, storage layer, or `gpui-component`.
     <td align="center" width="50%">
       <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/option-payoff.png" alt="Option payoff diagram with iron condor / bull call spread presets, zero-baseline split fills, BSM curve, custom curve, expected-move bands, and Greeks" width="100%" /><br />
       <strong>Option Payoff &amp; Greeks (<code>payoff</code>)</strong><br />
-      Custom legs, strategy presets, zero-dep BSM + custom curves, breakevens, ±σ bands, hover Greeks.<br />
+      Custom legs, presets, P&amp;L + 5 Greek curves (Δ/Γ/ν/Θ/ρ), IV shock, scenario matrix, breakevens, ±σ bands.<br />
       <code>cargo run -p gpui-klinechart-charts --example option_payoff</code>
     </td>
     <td align="center" width="50%">
