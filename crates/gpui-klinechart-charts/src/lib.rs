@@ -142,5 +142,5 @@ pub use term_structure::{
 #[cfg(feature = "treemap")]
 pub use treemap::{
     TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, TreemapTile,
-    compute_treemap_layout, paint_treemap,
+    compute_treemap_layout, paint_treemap, paint_treemap_with_cache,
 };

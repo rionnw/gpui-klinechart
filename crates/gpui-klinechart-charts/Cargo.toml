@@ -40,6 +40,7 @@ serde_json.workspace = true
 [[bench]]
 name = "charts_layout"
 harness = false
+required-features = ["treemap", "equity", "depth", "heatmap", "term-structure", "payoff", "allocation", "distribution"]
 
 [[example]]
 name = "watchlist_sparklines"

@@ -22,6 +22,8 @@ fn describe_charts_error(err: &ChartsError) -> &'static str {
         ChartsError::InvalidValueRange { .. } => "range",
         ChartsError::InvalidColorDomain { .. } => "color_domain",
         ChartsError::InvalidTotalSlots { .. } => "slots",
+        ChartsError::InvalidCount { .. } => "count",
+        ChartsError::InvalidProbability { .. } => "probability",
         ChartsError::Style(_) => "style",
         _ => "other",
     }
@@ -92,6 +94,21 @@ fn charts_error_public_surface_and_style_conversion() {
             "color_domain",
         ),
         (ChartsError::InvalidTotalSlots { slots: 0 }, "slots"),
+        (
+            ChartsError::InvalidCount {
+                field: "sample_count",
+                min: 2,
+                value: 1,
+            },
+            "count",
+        ),
+        (
+            ChartsError::InvalidProbability {
+                field: "confidence_levels",
+                value: 1.5,
+            },
+            "probability",
+        ),
     ];
 
     for (err, expected_kind) in cases {
@@ -381,7 +398,8 @@ mod treemap_public_api {
     use gpui_kit::{AppContext as _, TestAppContext, px, size};
     use gpui_klinechart::TrendPalette;
     use gpui_klinechart_charts::{
-        TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, compute_treemap_layout,
+        TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle,
+        compute_treemap_layout, paint_treemap_with_cache,
     };
 
     #[gpui_kit::test]
@@ -412,12 +430,50 @@ mod treemap_public_api {
         assert!(layout.hit_test(100.0, 100.0).is_some());
 
         let window = cx.open_window(size(px(640.0), px(360.0)), |_w, cx| {
-            TreemapChart::new(nodes, style, cx)
+            TreemapChart::new(nodes, style.clone(), cx)
         });
         cx.update_window(window.into(), |_, window, cx| {
             let _ = window.draw(cx);
         })
         .expect("draw treemap window");
+
+        struct StatelessTreemapView {
+            layout: TreemapLayout,
+            style: TreemapStyle,
+        }
+        impl gpui_kit::Render for StatelessTreemapView {
+            fn render(
+                &mut self,
+                _window: &mut gpui_kit::Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let layout = self.layout.clone();
+                let style = self.style.clone();
+                gpui_kit::Styled::size_full(gpui_kit::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let cache = gpui_klinechart::ChartRenderCache::new();
+                        paint_treemap_with_cache(
+                            &layout,
+                            &style,
+                            None,
+                            None,
+                            bounds,
+                            Some(&cache),
+                            window,
+                            cx,
+                        );
+                    },
+                ))
+            }
+        }
+        let stateless_win = cx.open_window(size(px(640.0), px(360.0)), |_w, _cx| {
+            StatelessTreemapView { layout, style }
+        });
+        cx.update_window(stateless_win.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw stateless treemap with cache");
     }
 
     #[gpui_kit::test]

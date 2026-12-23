@@ -37,8 +37,8 @@ pub enum ChartsError {
         /// Rejected padding fraction.
         value: f64,
     },
-    /// A ratio parameter fell outside `[0.0, 0.5]` or was non-finite.
-    #[error("field '{field}' must be finite and in [0.0, 0.5], got {value}")]
+    /// A ratio or bounded numeric parameter fell outside its valid range or was non-finite.
+    #[error("field '{field}' must be finite and within its valid range, got {value}")]
     InvalidRatio {
         /// Name of the offending field.
         field: &'static str,
@@ -69,11 +69,13 @@ pub enum ChartsError {
         /// Rejected slot count.
         slots: usize,
     },
-    /// A count parameter that must be strictly positive was zero.
-    #[error("field '{field}' must be greater than zero, got {value}")]
+    /// A count parameter fell below its minimum allowed value.
+    #[error("field '{field}' must be at least {min}, got {value}")]
     InvalidCount {
         /// Name of the offending field.
         field: &'static str,
+        /// Minimum allowed count.
+        min: usize,
         /// Rejected count value.
         value: usize,
     },

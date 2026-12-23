@@ -465,6 +465,7 @@ impl PayoffEvalParams {
         if self.sample_count < 2 {
             return Err(ChartsError::InvalidCount {
                 field: "sample_count",
+                min: 2,
                 value: self.sample_count,
             });
         }
@@ -1114,7 +1115,6 @@ pub struct OptionPayoffChart {
     data_revision: u64,
     style_revision: u64,
     hover: Option<PayoffHoverInfo>,
-    hover_pos: Option<(f32, f32)>,
     on_hover: Option<HoverCallback>,
     drag: Option<DragState>,
     last_layout: Rc<Cell<Option<PayoffLayout>>>,
@@ -1150,7 +1150,6 @@ impl OptionPayoffChart {
             data_revision: 1,
             style_revision: 1,
             hover: None,
-            hover_pos: None,
             on_hover: None,
             drag: None,
             last_layout: Rc::new(Cell::new(None)),
@@ -1179,15 +1178,20 @@ impl OptionPayoffChart {
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 
-    fn clear_hover(&mut self, cx: &mut Context<Self>) {
+    fn clear_hover_without_notify(&mut self) -> bool {
         if self.hover.take().is_some() {
-            self.hover_pos = None;
             if let Some(cb) = &self.on_hover {
                 cb(None);
             }
-            cx.notify();
+            true
         } else {
-            self.hover_pos = None;
+            false
+        }
+    }
+
+    fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.clear_hover_without_notify() {
+            cx.notify();
         }
     }
 
@@ -1195,11 +1199,7 @@ impl OptionPayoffChart {
     pub fn set_legs(&mut self, legs: Vec<PayoffLeg>, cx: &mut Context<Self>) {
         self.legs = Rc::from(legs);
         self.recompute_summary();
-        self.hover = None;
-        self.hover_pos = None;
-        if let Some(cb) = &self.on_hover {
-            cb(None);
-        }
+        self.clear_hover_without_notify();
         cx.notify();
     }
 
@@ -1226,14 +1226,12 @@ impl OptionPayoffChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartsError> {
         params.validate()?;
+        if params.price_range != self.params.price_range {
+            self.view_range = None;
+        }
         self.params = Rc::new(params);
         self.recompute_summary();
-        if self.hover.take().is_some() {
-            self.hover_pos = None;
-            if let Some(cb) = &self.on_hover {
-                cb(None);
-            }
-        }
+        self.clear_hover_without_notify();
         cx.notify();
         Ok(())
     }
@@ -1244,11 +1242,7 @@ impl OptionPayoffChart {
         self.custom_curves = Rc::from(curves);
         self.render_cache.borrow_mut().take();
         self.data_revision = self.data_revision.wrapping_add(1);
-        self.hover = None;
-        self.hover_pos = None;
-        if let Some(cb) = &self.on_hover {
-            cb(None);
-        }
+        self.clear_hover_without_notify();
         cx.notify();
     }
 
@@ -1306,11 +1300,8 @@ impl OptionPayoffChart {
         self.style = Rc::new(style);
         self.style_revision = self.style_revision.wrapping_add(1);
         self.render_cache.borrow_mut().take();
-        if layout_changed && self.hover.take().is_some() {
-            self.hover_pos = None;
-            if let Some(cb) = &self.on_hover {
-                cb(None);
-            }
+        if layout_changed {
+            self.clear_hover_without_notify();
         }
         cx.notify();
         Ok(())
@@ -1345,6 +1336,7 @@ impl OptionPayoffChart {
     /// strikes, breakevens, and `±2σ` expected move.
     pub fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.reset_view_internal();
+        self.clear_hover_without_notify();
         cx.notify();
     }
 
@@ -1355,6 +1347,7 @@ impl OptionPayoffChart {
             self.show_expiration = !self.show_expiration;
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
+            self.clear_hover_without_notify();
             cx.notify();
             return true;
         }
@@ -1368,6 +1361,7 @@ impl OptionPayoffChart {
             self.show_theoretical = !self.show_theoretical;
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
+            self.clear_hover_without_notify();
             cx.notify();
             return true;
         }
@@ -1377,6 +1371,7 @@ impl OptionPayoffChart {
             self.custom_curves = Rc::from(curves);
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
+            self.clear_hover_without_notify();
             cx.notify();
             return true;
         }
@@ -1424,18 +1419,14 @@ impl OptionPayoffChart {
             });
         if self.hover != next {
             self.hover = next;
-            self.hover_pos = self.hover.as_ref().map(|_| (abs_x, abs_y));
             if let Some(cb) = &self.on_hover {
                 cb(self.hover.as_ref());
             }
             cx.notify();
-        } else if self.hover.is_some() {
-            self.hover_pos = Some((abs_x, abs_y));
-            cx.notify();
         }
     }
 
-    fn pan_range(&mut self, start_range: (f64, f64), delta_px: f32, plot_x0: f32, plot_w: f32) {
+    fn pan_range(&mut self, start_range: (f64, f64), delta_px: f32, plot_w: f32) {
         if plot_w <= 1.0 || !delta_px.is_finite() {
             return;
         }
@@ -1446,7 +1437,6 @@ impl OptionPayoffChart {
         let price_delta = -f64::from(delta_px) / f64::from(plot_w) * span;
         let lo = (start_range.0 + price_delta).max(0.0);
         let hi = lo + span;
-        let _ = plot_x0;
         if lo.is_finite() && hi.is_finite() && hi > lo {
             self.view_range = Some((lo, hi));
             self.render_cache.borrow_mut().take();
@@ -1542,12 +1532,12 @@ impl OptionPayoffChart {
                 self.pan_range(
                     drag.start_range,
                     abs_x - drag.start_abs_x,
-                    0.0,
                     layout.plot_w() as f32,
                 );
                 drag.last_abs_x = abs_x;
                 self.drag = Some(drag);
                 if self.view_range != prev_range {
+                    self.clear_hover_without_notify();
                     cx.notify();
                 }
             }
@@ -1593,7 +1583,6 @@ impl Render for OptionPayoffChart {
         let data_revision = self.data_revision;
         let style_revision = self.style_revision;
         let hover = self.hover.clone();
-        let hover_pos = self.hover_pos;
         let last_layout = Rc::clone(&self.last_layout);
         let legend_hits = Rc::clone(&self.legend_hits);
         let render_cache = Rc::clone(&self.render_cache);
@@ -1619,6 +1608,7 @@ impl Render for OptionPayoffChart {
                 let dy = f64::from(event.delta.pixel_delta(px(16.0)).y);
                 let abs_x = f32::from(event.position.x);
                 if this.zoom_at(abs_x, dy as f32) {
+                    this.clear_hover_without_notify();
                     cx.notify();
                 }
             }))
@@ -1626,13 +1616,6 @@ impl Render for OptionPayoffChart {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        let local_cursor = hover_pos.map(|(x, y)| {
-                            (
-                                x - f32::from(bounds.origin.x),
-                                y - f32::from(bounds.origin.y),
-                            )
-                        });
-                        let _ = local_cursor;
                         let cache_ref = PayoffCacheRef {
                             cache: render_cache.as_ref(),
                             data_revision,
@@ -1823,7 +1806,7 @@ mod tests {
             );
             assert!(chart.read(cx).hover_info().is_some());
 
-            // Wheel zoom changes view range and invalidates cache once.
+            // Wheel zoom changes view range, invalidates cache once, and clears stale hover.
             window.dispatch_event(
                 ScrollEvent {
                     position: point(px(420.0), px(220.0)),
@@ -1836,12 +1819,46 @@ mod tests {
             );
             window.render_frame(cx);
             assert!(chart.read(cx).view_range().is_some());
+            assert!(
+                chart.read(cx).hover_info().is_none(),
+                "zoom must clear stale hover"
+            );
             assert_eq!(
                 chart.read(cx).render_rebuild_count.get(),
                 rebuilds_after_first + 1
             );
 
-            // Double-click resets view range back to auto.
+            // Explicit price_range update in try_set_eval_params overrides manual zoom.
+            chart
+                .update(cx, |c, cx| {
+                    c.try_set_eval_params(
+                        PayoffEvalParams::new(100.0)
+                            .with_sample_count(120)
+                            .with_price_range(Some((70.0, 130.0))),
+                        cx,
+                    )
+                })
+                .expect("valid params");
+            assert!(chart.read(cx).view_range().is_none());
+
+            // Zoom again, hover, then double-click resets view range and clears hover.
+            window.render_frame(cx);
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(420.0), px(220.0)),
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(chart.read(cx).view_range().is_some());
+            window.pointer_move(point(px(420.0), px(220.0)), None, cx);
+            window.render_frame(cx);
+            assert!(chart.read(cx).hover_info().is_some());
+
             let dbl_click = gpui_kit::MouseDownEvent {
                 position: point(px(420.0), px(220.0)),
                 button: MouseButton::Left,
@@ -1851,9 +1868,43 @@ mod tests {
             window.dispatch_event(dbl_click.to_platform_input(), cx);
             window.render_frame(cx);
             assert!(chart.read(cx).view_range().is_none());
+            assert!(
+                chart.read(cx).hover_info().is_none(),
+                "double-click reset must clear stale hover"
+            );
 
-            // Legend toggle flips expiration visibility.
+            // Legend toggle flips expiration visibility and clears hover.
+            window.pointer_move(point(px(420.0), px(220.0)), None, cx);
+            window.render_frame(cx);
+            assert!(chart.read(cx).hover_info().is_some());
             assert!(chart.update(cx, |c, cx| c.toggle_curve_visible("Expiration", cx)));
+            assert!(
+                chart.read(cx).hover_info().is_none(),
+                "legend toggle must clear stale hover"
+            );
+
+            // Custom curve outside its X domain must not produce phantom hover entries.
+            chart.update(cx, |c, cx| {
+                c.set_custom_curves(
+                    vec![PayoffCurve::new(
+                        "Narrow",
+                        vec![(98.0, 50.0), (102.0, 60.0)],
+                        LineStyle::default(),
+                    )],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            // Hover near the far left of the [70, 130] plot (well below 98.0).
+            window.pointer_move(point(px(80.0), px(220.0)), None, cx);
+            window.render_frame(cx);
+            let h = chart.read(cx).hover_info().cloned().expect("hovered");
+            assert!(
+                !h.curve_pnls.iter().any(|(lbl, _)| lbl == "Narrow"),
+                "custom curve must not clamp outside its X domain: {:?}",
+                h.curve_pnls
+            );
+
             // Invalid style update rejects atomically.
             assert!(
                 chart
@@ -1864,5 +1915,36 @@ mod tests {
             );
         })
         .expect("headless payoff entity assertions");
+    }
+
+    #[gpui_kit::test]
+    fn headless_payoff_invalid_params_or_legs_paint_zero_quads(cx: &mut TestAppContext) {
+        let bad_params_win = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            OptionPayoffChart::new(
+                sample_legs(),
+                PayoffEvalParams::new(-10.0),
+                OptionPayoffStyle::dark(),
+                cx,
+            )
+        });
+        cx.update_window(bad_params_win.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("invalid params zero quads");
+
+        let bad_legs_win = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            OptionPayoffChart::new(
+                vec![PayoffLeg::call(-50.0, 2.0, 1.0, 100.0)],
+                PayoffEvalParams::new(100.0),
+                OptionPayoffStyle::dark(),
+                cx,
+            )
+        });
+        cx.update_window(bad_legs_win.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+        })
+        .expect("invalid legs zero quads");
     }
 }

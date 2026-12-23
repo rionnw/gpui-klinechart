@@ -21,6 +21,7 @@ pub(super) fn validate_params(
     if bin_count == Some(0) {
         return Err(ChartsError::InvalidCount {
             field: "bin_count",
+            min: 1,
             value: 0,
         });
     }

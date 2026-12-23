@@ -331,7 +331,7 @@ fn format_limit(limit: PayoffLimit, style: &OptionPayoffStyle) -> String {
     }
 }
 
-fn interpolate_polyline(points: &[(f64, f64)], x: f64) -> Option<f64> {
+fn interpolate_polyline(points: &[(f64, f64)], x: f64, clamp_ends: bool) -> Option<f64> {
     if points.is_empty() || !x.is_finite() {
         return None;
     }
@@ -342,12 +342,26 @@ fn interpolate_polyline(points: &[(f64, f64)], x: f64) -> Option<f64> {
             (px0 - x).abs() <= 1e-9
         });
     }
-    if x <= points[0].0 {
+    if x < points[0].0 {
+        if !clamp_ends {
+            return None;
+        }
+        let (_, y0) = points[0];
+        return y0.is_finite().then_some(y0);
+    }
+    if x == points[0].0 {
         let (_, y0) = points[0];
         return y0.is_finite().then_some(y0);
     }
     let last = points.len() - 1;
-    if x >= points[last].0 {
+    if x > points[last].0 {
+        if !clamp_ends {
+            return None;
+        }
+        let (_, yl) = points[last];
+        return yl.is_finite().then_some(yl);
+    }
+    if x == points[last].0 {
         let (_, yl) = points[last];
         return yl.is_finite().then_some(yl);
     }
@@ -1009,13 +1023,13 @@ pub(super) fn build_hover_info(
     let mut curve_pnls = Vec::with_capacity(custom_curves.len() + 1);
     if show_theoretical
         && let Some(ref lbl) = prepared.theo_label
-        && let Some(val) = interpolate_polyline(&prepared.theo_points, p)
+        && let Some(val) = interpolate_polyline(&prepared.theo_points, p, true)
     {
         curve_pnls.push((lbl.clone(), val));
     }
     for curve in custom_curves {
         if curve.visible
-            && let Some(val) = interpolate_polyline(&curve.points, p)
+            && let Some(val) = interpolate_polyline(&curve.points, p, false)
         {
             curve_pnls.push((curve.label.clone(), val));
         }
@@ -1050,8 +1064,12 @@ pub(super) fn paint_option_payoff_cached(
     window: &mut Window,
     cx: &mut App,
 ) -> (Option<PayoffLayout>, Vec<PayoffLegendHit>) {
-    // Validate style FIRST so invalid styles paint zero quads (not even background).
-    if style.validate().is_err() {
+    // Validate style, params, and legs FIRST so invalid inputs paint zero quads
+    // (not even background), matching stateless `paint_option_payoff`.
+    if style.validate().is_err()
+        || params.validate().is_err()
+        || legs.iter().any(|leg| leg.validate().is_err())
+    {
         return (None, Vec::new());
     }
     let bx0 = f32::from(bounds.origin.x) as f64;
@@ -1288,6 +1306,7 @@ fn paint_prepared(
                     if rline.price.is_finite()
                         && rline.price >= layout.x_min
                         && rline.price <= layout.x_max
+                        && rline.line.validate().is_ok()
                     {
                         let rx = layout.map_x(rline.price);
                         paint_vertical_line(window, rx, py0, py0 + ph, &rline.line);
@@ -1356,7 +1375,7 @@ fn paint_prepared(
 
                 // Visible custom host-injected curves.
                 for curve in custom_curves {
-                    if curve.visible && !curve.points.is_empty() {
+                    if curve.visible && !curve.points.is_empty() && curve.line.validate().is_ok() {
                         paint_polyline(window, &curve.points, &curve.line, &layout);
                     }
                 }
@@ -1600,16 +1619,18 @@ fn paint_prepared(
                 style.tooltip_text,
                 FontWeight::SEMIBOLD,
             ));
-            let exp_color = if h.expiration_pnl >= 0.0 {
-                style.profit_color
-            } else {
-                style.loss_color
-            };
-            owned.push((
-                format!("Exp P&L: {}", format_pnl(h.expiration_pnl, style)),
-                exp_color,
-                FontWeight::MEDIUM,
-            ));
+            if show_expiration {
+                let exp_color = if h.expiration_pnl >= 0.0 {
+                    style.profit_color
+                } else {
+                    style.loss_color
+                };
+                owned.push((
+                    format!("Exp P&L: {}", format_pnl(h.expiration_pnl, style)),
+                    exp_color,
+                    FontWeight::MEDIUM,
+                ));
+            }
             for (lbl, val) in &h.curve_pnls {
                 let col = if prepared.theo_label.as_deref() == Some(lbl.as_str()) {
                     style.theoretical_line.color
@@ -1638,7 +1659,14 @@ fn paint_prepared(
             let refs: Vec<(&str, Color, FontWeight)> =
                 owned.iter().map(|(t, c, w)| (t.as_str(), *c, *w)).collect();
             let hx = layout.map_x(h.underlying_price) as f32;
-            let hy = layout.map_y(h.expiration_pnl).clamp(py0, py0 + ph) as f32;
+            let anchor_pnl_y = if show_expiration {
+                layout.map_y(h.expiration_pnl)
+            } else if let Some(&(_, first_val)) = h.curve_pnls.first() {
+                layout.map_y(first_val)
+            } else {
+                py0 + ph * 0.5
+            };
+            let hy = anchor_pnl_y.clamp(py0, py0 + ph) as f32;
             paint_tooltip_card(
                 window,
                 cx,

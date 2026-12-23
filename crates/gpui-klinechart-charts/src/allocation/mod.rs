@@ -572,6 +572,16 @@ fn check_positive(field: &'static str, value: f32) -> Result<(), ChartsError> {
     Ok(())
 }
 
+fn is_item_renderable(item: &AllocationItem, mode: AllocationLayoutMode) -> bool {
+    if !item.value.is_finite() {
+        return false;
+    }
+    match mode {
+        AllocationLayoutMode::Donut => item.value > 0.0,
+        AllocationLayoutMode::ExposureBar => item.value != 0.0,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LayoutCacheKey {
     data_revision: u64,
@@ -722,8 +732,12 @@ impl AllocationChart {
             state.data_revision = state.data_revision.wrapping_add(1);
             state.cache = None;
             let hover_cleared = state.clear_hover();
+            let mode = state.style.layout_mode;
             let selection_cleared = if let Some(sel) = state.selected_id.as_deref() {
-                let exists = state.items.iter().any(|item| item.id == sel);
+                let exists = state
+                    .items
+                    .iter()
+                    .any(|item| item.id == sel && is_item_renderable(item, mode));
                 if !exists {
                     state.selected_id = None;
                     true
@@ -756,20 +770,40 @@ impl AllocationChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartsError> {
         style.validate()?;
-        let hover_cleared = {
+        let (hover_cleared, selection_cleared) = {
             let mut state = self.state.borrow_mut();
             let layout_changed = state.style.affects_layout(&style);
             state.style = style;
-            if layout_changed {
+            let hover_cleared = if layout_changed {
                 state.layout_revision = state.layout_revision.wrapping_add(1);
                 state.cache = None;
                 state.clear_hover()
             } else {
                 false
-            }
+            };
+            let mode = state.style.layout_mode;
+            let selection_cleared = if let Some(sel) = state.selected_id.as_deref() {
+                let renderable = state
+                    .items
+                    .iter()
+                    .any(|item| item.id == sel && is_item_renderable(item, mode));
+                if !renderable {
+                    state.selected_id = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (hover_cleared, selection_cleared)
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
             self.fire_hover(None);
+        }
+        if selection_cleared {
+            self.selected_id_snapshot = None;
+            self.fire_select(None);
         }
         cx.notify();
         Ok(())
@@ -1499,6 +1533,43 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("draw exposure bar");
+
+        // Selecting a short (negative) item in ExposureBar, then switching to
+        // Donut must clear selection because negative items are not renderable in Donut.
+        chart.update(cx, |c, cx| {
+            c.set_selected(Some("spy_h".to_owned()), cx);
+        });
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.selected_id().map(str::to_owned)),
+            Some("spy_h".to_owned())
+        );
+        chart.update(cx, |c, cx| {
+            c.try_set_style(
+                AllocationStyle::light().with_layout_mode(AllocationLayoutMode::Donut),
+                cx,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.selected_id().map(str::to_owned)),
+            None
+        );
+
+        // Updating items so the selected item becomes 0.0 also clears selection.
+        chart.update(cx, |c, cx| {
+            c.set_selected(Some("tech".to_owned()), cx);
+        });
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.selected_id().map(str::to_owned)),
+            Some("tech".to_owned())
+        );
+        chart.update(cx, |c, cx| {
+            c.set_items(vec![AllocationItem::new("tech", "US Tech", 0.0)], cx);
+        });
+        assert_eq!(
+            chart.read_with(cx, |c, _| c.selected_id().map(str::to_owned)),
+            None
+        );
         assert!(!hover_log.borrow().is_empty());
     }
 }

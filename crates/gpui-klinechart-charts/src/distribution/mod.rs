@@ -777,19 +777,20 @@ impl ReturnDistributionChart {
         if data_affecting {
             self.recompute_data();
         }
-        if let Some(h) = &self.hover {
+        if data_affecting || layout_affecting {
+            if self.hover.take().is_some() {
+                self.hover_pos = None;
+                if let Some(cb) = &self.on_hover {
+                    cb(None);
+                }
+            }
+        } else if let Some(h) = &self.hover {
             let updated = paint::build_hover_info(&self.data, &self.style, h.bin_index);
             if updated != self.hover {
                 self.hover = updated;
                 if let Some(cb) = &self.on_hover {
                     cb(self.hover.as_ref());
                 }
-            }
-        }
-        if layout_affecting && self.hover.take().is_some() {
-            self.hover_pos = None;
-            if let Some(cb) = &self.on_hover {
-                cb(None);
             }
         }
         cx.notify();
@@ -1108,6 +1109,50 @@ mod tests {
             assert_eq!(chart.read(cx).stats().count, returns.len());
             let _ = hovered_count.get();
             assert!(chart.read(cx).data().bins.len() >= 5);
+
+            // Hover a valid bin, then change overlay_mode only (updates in-place),
+            // then change both bin_count + show_legend (clears hover with a single None callback).
+            window.pointer_move(point(px(300.0), px(180.0)), None, cx);
+            window.render_frame(cx);
+            assert!(chart.read(cx).hover_info().is_some());
+
+            let events = Rc::new(RefCell::new(Vec::<Option<usize>>::new()));
+            let events_cb = Rc::clone(&events);
+            chart.update(cx, |c, _cx| {
+                c.on_hover(move |h| events_cb.borrow_mut().push(h.map(|info| info.bin_index)));
+            });
+            chart
+                .update(cx, |c, cx| {
+                    c.try_set_style(
+                        ReturnDistributionStyle::dark()
+                            .with_overlay_mode(DistributionOverlayMode::None),
+                        cx,
+                    )
+                })
+                .expect("overlay_mode update");
+            assert_eq!(events.borrow().len(), 1);
+            assert!(events.borrow()[0].is_some());
+            assert!(
+                chart
+                    .read(cx)
+                    .hover_info()
+                    .and_then(|h| h.normal_density)
+                    .is_none()
+            );
+
+            events.borrow_mut().clear();
+            chart
+                .update(cx, |c, cx| {
+                    c.try_set_style(
+                        ReturnDistributionStyle::dark()
+                            .with_bin_count(Some(8))
+                            .with_show_legend(false),
+                        cx,
+                    )
+                })
+                .expect("data + layout update");
+            assert_eq!(*events.borrow(), vec![None]);
+            assert!(chart.read(cx).hover_info().is_none());
         })
         .expect("entity hover smoke");
     }
