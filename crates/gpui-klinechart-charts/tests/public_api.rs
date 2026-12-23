@@ -686,6 +686,237 @@ mod term_structure_public_api {
     }
 }
 
+#[cfg(feature = "payoff")]
+mod payoff_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart::{LineStyle, TrendPalette};
+    use gpui_klinechart_charts::{
+        OptionPayoffChart, OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams,
+        PayoffLeg, PayoffLimit, PayoffReferenceLine, bear_put_spread, bsm_price_and_greeks,
+        bull_call_spread, compute_payoff_summary, covered_call, default_price_range,
+        expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle, long_strangle,
+        paint_option_payoff, protective_put, sample_payoff_curve, short_put,
+    };
+
+    #[gpui_kit::test]
+    fn payoff_math_strategies_and_entity_smoke(cx: &mut TestAppContext) {
+        let params = PayoffEvalParams::new(100.0)
+            .with_risk_free_rate(0.04)
+            .with_dividend_yield(0.01)
+            .with_default_iv(0.25)
+            .with_default_days_to_expiry(30.0)
+            .with_eval_days_elapsed(0.0)
+            .with_fee_offset(-2.0)
+            .with_sample_count(80);
+        assert!(params.validate().is_ok());
+
+        let legs = iron_condor(85.0, 0.55, 92.0, 1.85, 108.0, 1.75, 115.0, 0.50, 100.0);
+        let summary = compute_payoff_summary(&legs, &params).expect("iron condor");
+        assert_eq!(summary.breakevens.len(), 2);
+        assert!(matches!(summary.max_profit, PayoffLimit::Finite(_)));
+        assert!(matches!(summary.max_loss, PayoffLimit::Finite(_)));
+        let (lo, hi) = default_price_range(&legs, &params, &summary);
+        assert!(lo >= 0.0 && hi > lo);
+        assert!(expiration_pnl_at(&legs, 100.0, -2.0).is_finite());
+
+        // All thin strategy constructors produce valid summaries.
+        for strat in [
+            long_call(100.0, 5.0, 100.0),
+            short_put(95.0, 3.0, 100.0),
+            bull_call_spread(95.0, 7.0, 108.0, 2.0, 100.0),
+            bear_put_spread(105.0, 6.0, 92.0, 1.5, 100.0),
+            long_straddle(100.0, 4.0, 4.0, 100.0),
+            long_strangle(90.0, 2.0, 110.0, 2.5, 100.0),
+            long_butterfly(90.0, 3.0, 100.0, 5.0, 110.0, 2.0, 100.0),
+            covered_call(100.0, 110.0, 2.0, 100.0),
+            protective_put(100.0, 90.0, 2.0, 100.0),
+        ] {
+            let s = compute_payoff_summary(&strat, &params).expect("valid strategy");
+            assert!(s.spot_expiration_pnl.is_finite());
+        }
+        let (call_p, _) =
+            bsm_price_and_greeks(OptionRight::Call, 100.0, 100.0, 0.25, 0.04, 0.01, 0.25);
+        assert!(call_p > 0.0);
+        let curve = sample_payoff_curve(&legs, &params, "T+0", 0.0, LineStyle::default())
+            .expect("sampled curve");
+        assert_eq!(curve.points.len(), 80);
+
+        let custom = vec![PayoffCurve::new(
+            "Custom",
+            vec![(90.0, -50.0), (100.0, 10.0), (110.0, 70.0)],
+            LineStyle::default(),
+        )];
+        let refs = vec![PayoffReferenceLine::new(
+            105.0,
+            "Target",
+            LineStyle::default(),
+        )];
+        let style = OptionPayoffStyle::dark()
+            .with_trend_palette(TrendPalette::red_up_dark())
+            .with_padding_fraction(0.1);
+        assert!(style.validate().is_ok());
+
+        let window = cx.open_window(size(px(760.0), px(460.0)), |_w, cx| {
+            OptionPayoffChart::new(legs, params, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            let _ = (custom, refs, PayoffLeg::call(100.0, 5.0, 1.0, 100.0));
+        })
+        .expect("draw payoff entity");
+    }
+
+    #[gpui_kit::test]
+    fn payoff_invalid_style_paints_no_quads(cx: &mut TestAppContext) {
+        let legs = long_call(100.0, 5.0, 100.0);
+        let params = PayoffEvalParams::new(100.0);
+        let bad = OptionPayoffStyle::dark().with_padding_fraction(0.8);
+        assert!(bad.validate().is_err());
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            OptionPayoffChart::new(legs.clone(), params.clone(), bad.clone(), cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+            let bounds = gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.0), px(0.0)),
+                size(px(240.0), px(160.0)),
+            );
+            paint_option_payoff(&legs, &params, &[], &[], &bad, bounds, window, cx);
+        })
+        .expect("draw invalid payoff");
+    }
+}
+
+#[cfg(feature = "allocation")]
+mod allocation_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, point, px, size};
+    use gpui_klinechart::TrendPalette;
+    use gpui_klinechart_charts::{
+        AllocationChart, AllocationItem, AllocationLayoutMode, AllocationStyle,
+        compute_allocation_layout, paint_allocation,
+    };
+
+    #[gpui_kit::test]
+    fn allocation_layout_and_entity_smoke(cx: &mut TestAppContext) {
+        let items = vec![
+            AllocationItem::new("equity", "Equity", 125_000.0)
+                .with_color(gpui_klinechart::Color::from_rgb_hex(0x58a6ff))
+                .with_subtitle("US Equities"),
+            AllocationItem::new("bonds", "Bonds", 45_000.0),
+            AllocationItem::new("gold", "Gold", 20_000.0),
+            AllocationItem::new("cash", "Cash", 10_000.0),
+        ];
+        let style = AllocationStyle::dark()
+            .with_trend_palette(TrendPalette::green_up_dark())
+            .with_inner_radius_ratio(0.62);
+        assert!(style.validate().is_ok());
+
+        let bounds = gpui_kit::Bounds::new(point(px(0.0), px(0.0)), size(px(640.0), px(360.0)));
+        let layout = compute_allocation_layout(&items, &style, bounds);
+        assert!((layout.gross_total - 200_000.0).abs() < 1e-6);
+        assert_eq!(layout.slices.len(), 4);
+        let share_sum: f64 = layout.slices.iter().map(|s| s.share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-9);
+
+        let bar_style = AllocationStyle::dark()
+            .with_layout_mode(AllocationLayoutMode::ExposureBar)
+            .with_trend_palette(TrendPalette::red_up_dark());
+        let bar_items = vec![
+            AllocationItem::new("long", "Long Tech", 80_000.0),
+            AllocationItem::new("short", "Short S&P", -30_000.0),
+        ];
+        let bar_layout = compute_allocation_layout(&bar_items, &bar_style, bounds);
+        assert!((bar_layout.long_total - 80_000.0).abs() < 1e-6);
+        assert!((bar_layout.short_total - (-30_000.0)).abs() < 1e-6);
+        assert!((bar_layout.net_total - 50_000.0).abs() < 1e-6);
+
+        let window = cx.open_window(size(px(640.0), px(360.0)), |_w, cx| {
+            AllocationChart::new(items, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw allocation entity");
+    }
+
+    #[gpui_kit::test]
+    fn allocation_invalid_style_paints_no_quads(cx: &mut TestAppContext) {
+        let items = vec![AllocationItem::new("a", "A", 10.0)];
+        let bad = AllocationStyle::dark().with_inner_radius_ratio(1.5);
+        assert!(bad.validate().is_err());
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            AllocationChart::new(items.clone(), bad.clone(), cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+            let bounds = gpui_kit::Bounds::new(point(px(0.0), px(0.0)), size(px(240.0), px(160.0)));
+            paint_allocation(&items, &bad, bounds, window, cx);
+        })
+        .expect("draw invalid allocation");
+    }
+}
+
+#[cfg(feature = "distribution")]
+mod distribution_public_api {
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_klinechart::TrendPalette;
+    use gpui_klinechart_charts::{
+        ChartsError, DistributionOverlayMode, ReturnDistributionChart, ReturnDistributionStyle,
+        compute_distribution, paint_return_distribution,
+    };
+
+    #[gpui_kit::test]
+    fn distribution_stats_and_entity_smoke(cx: &mut TestAppContext) {
+        let returns: Vec<f64> = (0..250)
+            .map(|i| ((i as f64 * 0.37).sin() + (i as f64 * 0.11).cos() * 0.6) * 0.015)
+            .collect();
+        let data = compute_distribution(&returns, None, &[0.95, 0.99]).expect("stats");
+        assert_eq!(data.stats.count, 250);
+        assert!(!data.bins.is_empty());
+        assert_eq!(data.stats.var_levels.len(), 2);
+        assert!(data.stats.var_levels[0].cvar <= data.stats.var_levels[0].var);
+        assert!(compute_distribution(&returns, Some(0), &[0.95]).is_err());
+        assert!(matches!(
+            compute_distribution(&returns, None, &[1.2]),
+            Err(ChartsError::InvalidProbability { .. })
+        ));
+
+        let style = ReturnDistributionStyle::dark()
+            .with_trend_palette(TrendPalette::green_up_dark())
+            .with_overlay_mode(DistributionOverlayMode::Both);
+        assert!(style.validate().is_ok());
+        let window = cx.open_window(size(px(620.0), px(360.0)), |_w, cx| {
+            ReturnDistributionChart::new(returns, style, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw distribution entity");
+    }
+
+    #[gpui_kit::test]
+    fn distribution_invalid_style_paints_no_quads(cx: &mut TestAppContext) {
+        let returns = vec![-0.02, 0.0, 0.02];
+        let bad = ReturnDistributionStyle::dark().with_bin_count(Some(0));
+        assert!(bad.validate().is_err());
+        let window = cx.open_window(size(px(320.0), px(200.0)), |_w, cx| {
+            ReturnDistributionChart::new(returns.clone(), bad.clone(), cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.painted_quads().is_empty());
+            let bounds = gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.0), px(0.0)),
+                size(px(240.0), px(160.0)),
+            );
+            paint_return_distribution(&returns, &bad, bounds, window, cx);
+        })
+        .expect("draw invalid distribution");
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_public_api {
     use gpui_klinechart_charts::DivergingColorScale;
@@ -731,5 +962,101 @@ mod sparkline_serde_public_api {
         let default_decoded: SparklineStyle =
             serde_json::from_str("{}").expect("deserialize default SparklineStyle");
         assert_eq!(default_decoded, SparklineStyle::default());
+    }
+}
+
+#[cfg(all(feature = "payoff", feature = "serde"))]
+mod payoff_serde_public_api {
+    use gpui_klinechart::LineStyle;
+    use gpui_klinechart_charts::{
+        OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams, PayoffLeg,
+        PayoffReferenceLine,
+    };
+
+    #[test]
+    fn payoff_style_params_legs_and_curves_json_round_trip() {
+        let style = OptionPayoffStyle::dark().with_padding_fraction(0.12);
+        let encoded = serde_json::to_string(&style).expect("serialize style");
+        let decoded: OptionPayoffStyle = serde_json::from_str(&encoded).expect("deserialize style");
+        assert_eq!(decoded, style);
+
+        let params = PayoffEvalParams::new(100.0)
+            .with_default_iv(0.3)
+            .with_default_days_to_expiry(45.0);
+        let encoded = serde_json::to_string(&params).expect("serialize params");
+        let decoded: PayoffEvalParams = serde_json::from_str(&encoded).expect("deserialize params");
+        assert_eq!(decoded, params);
+
+        let legs = vec![
+            PayoffLeg::call(100.0, 5.0, 1.0, 100.0)
+                .with_iv(0.28)
+                .with_days_to_expiry(30.0),
+            PayoffLeg::underlying(100.0, 1.0, 1.0),
+        ];
+        let encoded = serde_json::to_string(&legs).expect("serialize legs");
+        let decoded: Vec<PayoffLeg> = serde_json::from_str(&encoded).expect("deserialize legs");
+        assert_eq!(decoded, legs);
+
+        let curve = PayoffCurve::new(
+            "T+0",
+            vec![(90.0, -100.0), (110.0, 120.0)],
+            LineStyle::default(),
+        );
+        let ref_line = PayoffReferenceLine::new(105.0, "Target", LineStyle::default());
+        let encoded =
+            serde_json::to_string(&(curve, ref_line, OptionRight::Call)).expect("serialize");
+        let decoded: (PayoffCurve, PayoffReferenceLine, OptionRight) =
+            serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.0.label, "T+0");
+        assert_eq!(decoded.1.price, 105.0);
+        assert_eq!(decoded.2, OptionRight::Call);
+    }
+}
+
+#[cfg(all(feature = "allocation", feature = "serde"))]
+mod allocation_serde_public_api {
+    use gpui_klinechart_charts::{AllocationItem, AllocationLayoutMode, AllocationStyle};
+
+    #[test]
+    fn allocation_style_and_items_json_round_trip() {
+        let style = AllocationStyle::light()
+            .with_layout_mode(AllocationLayoutMode::ExposureBar)
+            .with_inner_radius_ratio(0.55);
+        let encoded = serde_json::to_string(&style).expect("serialize allocation style");
+        let decoded: AllocationStyle =
+            serde_json::from_str(&encoded).expect("deserialize allocation style");
+        assert_eq!(decoded, style);
+
+        let item = AllocationItem::new("eq", "Equity", 12_345.0).with_subtitle("Core");
+        let encoded = serde_json::to_string(&item).expect("serialize item");
+        let decoded: AllocationItem = serde_json::from_str(&encoded).expect("deserialize item");
+        assert_eq!(decoded.id, "eq");
+        assert_eq!(decoded.value, 12_345.0);
+    }
+}
+
+#[cfg(all(feature = "distribution", feature = "serde"))]
+mod distribution_serde_public_api {
+    use gpui_klinechart_charts::{
+        DistributionOverlayMode, ReturnDistributionStyle, compute_distribution,
+    };
+
+    #[test]
+    fn distribution_style_and_stats_json_round_trip() {
+        let style = ReturnDistributionStyle::dark()
+            .with_overlay_mode(DistributionOverlayMode::Kde)
+            .with_confidence_levels(vec![0.95, 0.99]);
+        let encoded = serde_json::to_string(&style).expect("serialize dist style");
+        let decoded: ReturnDistributionStyle =
+            serde_json::from_str(&encoded).expect("deserialize dist style");
+        assert_eq!(decoded, style);
+
+        let data = compute_distribution(&[-0.02, -0.01, 0.0, 0.01, 0.02], Some(4), &[0.95])
+            .expect("stats");
+        let encoded = serde_json::to_string(&data).expect("serialize data");
+        let decoded: gpui_klinechart_charts::DistributionData =
+            serde_json::from_str(&encoded).expect("deserialize data");
+        assert_eq!(decoded.stats.count, 5);
+        assert_eq!(decoded.bins.len(), 4);
     }
 }

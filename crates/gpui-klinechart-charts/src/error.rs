@@ -69,6 +69,22 @@ pub enum ChartsError {
         /// Rejected slot count.
         slots: usize,
     },
+    /// A count parameter that must be strictly positive was zero.
+    #[error("field '{field}' must be greater than zero, got {value}")]
+    InvalidCount {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected count value.
+        value: usize,
+    },
+    /// A probability or confidence level fell outside `(0.0, 1.0)` or was non-finite.
+    #[error("field '{field}' must be finite and in (0.0, 1.0), got {value}")]
+    InvalidProbability {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected probability value.
+        value: f64,
+    },
     /// Underlying line or color style validation failed.
     #[error(transparent)]
     Style(#[from] StyleError),

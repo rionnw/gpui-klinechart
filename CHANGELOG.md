@@ -107,6 +107,31 @@ this project adheres to Semantic Versioning (public APIs are not stable before
     interactive chart entities (`TreemapChart`, `ReturnsHeatmapChart`,
     `DepthChart`, `EquityCurveChart`, `TermStructureChart`) plus
     `paint_treemap_with_cache`.
+  - **3 new companion chart features** (9 companion charts total, default-on):
+    - `payoff`: `OptionPayoffChart` + stateless `paint_option_payoff` /
+      `paint_option_payoff_with_cache`, custom `PayoffLeg` (option/underlying),
+      `PayoffEvalParams`, 10 thin strategy constructors (`long_call`,
+      `short_put`, `bull_call_spread`, `bear_put_spread`, `long_straddle`,
+      `long_strangle`, `iron_condor`, `long_butterfly`, `covered_call`,
+      `protective_put`), zero-dep European BSM `bsm_price_and_greeks` (portfolio
+      Greeks), exact analytical breakevens / finite-or-unlimited
+      `PayoffLimit`, lognormal `±1σ/±2σ` expected-move bands, analytical PoP,
+      `PayoffCurve` + `PayoffReferenceLine` host-injected curves, and cursor
+      zoom / drag pan / double-click reset / legend toggles.
+    - `allocation`: `AllocationChart` + pure `compute_allocation_layout` +
+      `paint_allocation` / `paint_allocation_with_cache` supporting smooth
+      Donut (center KPI, polar hover explode, legend) and diverging long/short
+      `ExposureBar` layouts with `TrendPalette`.
+    - `distribution`: `ReturnDistributionChart` + pure `compute_distribution`
+      + `paint_return_distribution` / `paint_return_distribution_with_cache`
+      / `paint_distribution_data` with Freedman–Diaconis/Sturges bins, sample
+      moments (mean/median/std/skew/excess kurtosis/win rate), historical
+      `VaR`/`CVaR` (`cvar <= var`), Normal PDF, Silverman-bandwidth Gaussian
+      KDE, and collision-avoided reference pills.
+  - Examples: `option_payoff`, `portfolio_allocation`, and `return_distribution`
+    (plus README screenshots `option-payoff.png`,
+    `portfolio-allocation.png`, `return-distribution.png`,
+    `intraday-timesharing.png`).
 
 ### Fixed
 

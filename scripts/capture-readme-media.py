@@ -340,6 +340,39 @@ def capture_term_structure(binary: pathlib.Path) -> None:
         _capture_png("term_structure", session, "term-structure.png", width=1200)
 
 
+def capture_option_payoff(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1200, 740), timeout_s=30.0) as session:
+        box = session.find_bounds("payoff-chart-host")
+
+        def prep(s: Any) -> None:
+            s.click_id("preset-bull-call")
+            s.move_xy(box[0] + box[2] * 0.42, box[1] + box[3] * 0.56)
+
+        _capture_png("option_payoff", session, "option-payoff.png", width=1200, prepare=prep)
+
+
+def capture_portfolio_allocation(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1180, 700), timeout_s=30.0) as session:
+        session.find_bounds("toggle-theme")
+        _capture_png("portfolio_allocation", session, "portfolio-allocation.png", width=1180)
+
+
+def capture_return_distribution(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1180, 720), timeout_s=30.0) as session:
+        box = session.find_bounds("distribution-chart-host")
+
+        def prep(s: Any) -> None:
+            s.move_xy(box[0] + box[2] * 0.45, box[1] + box[3] * 0.62)
+
+        _capture_png("return_distribution", session, "return-distribution.png", width=1180, prepare=prep)
+
+
+def capture_intraday_timesharing(binary: pathlib.Path) -> None:
+    with ve.DriverSession(binary, (1180, 720), timeout_s=30.0) as session:
+        session.find_bounds("chart-host")
+        _capture_png("intraday_timesharing", session, "intraday-timesharing.png", width=1180)
+
+
 TASKS: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
     ("hero", "full_kline", capture_hero),
     ("drawing", "drawing_tools", capture_drawing_tools),
@@ -353,6 +386,10 @@ TASKS: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
     ("depth", "orderbook_depth", capture_orderbook_depth),
     ("heatmap", "returns_heatmap", capture_returns_heatmap),
     ("term_structure", "term_structure", capture_term_structure),
+    ("option_payoff", "option_payoff", capture_option_payoff),
+    ("portfolio_allocation", "portfolio_allocation", capture_portfolio_allocation),
+    ("return_distribution", "return_distribution", capture_return_distribution),
+    ("intraday_timesharing", "intraday_timesharing", capture_intraday_timesharing),
 ]
 
 

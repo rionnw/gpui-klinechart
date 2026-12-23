@@ -1221,6 +1221,71 @@ def run_intraday_timesharing(session: DriverSession, shots: ShotRecorder) -> Non
     shots.assert_changed("04_stepped.png", "05_light.png", min_diff_ratio=0.20)
 
 
+def run_option_payoff(session: DriverSession, shots: ShotRecorder) -> None:
+    box = session.find_bounds("payoff-chart-host")
+    session.find_bounds("toggle-theme")
+    shots.capture(session, "01_initial.png")
+
+    session.move_xy(box[0] + box[2] * 0.48, box[1] + box[3] * 0.55)
+    shots.capture(session, "02_hover.png")
+    shots.assert_changed("01_initial.png", "02_hover.png", require_any_diff=True)
+
+    session.click_id("preset-bull-call")
+    shots.capture(session, "03_bull_call.png")
+    shots.assert_changed("02_hover.png", "03_bull_call.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-custom-curve")
+    shots.capture(session, "04_custom_curve.png")
+    shots.assert_changed("03_bull_call.png", "04_custom_curve.png", min_diff_ratio=0.002)
+
+    session.click_id("toggle-theme")
+    shots.capture(session, "05_light.png")
+    shots.assert_changed("04_custom_curve.png", "05_light.png", min_diff_ratio=0.20)
+
+
+def run_portfolio_allocation(session: DriverSession, shots: ShotRecorder) -> None:
+    session.find_bounds("toggle-theme")
+    shots.capture(session, "01_initial.png")
+
+    session.click_id("toggle-mode")
+    shots.capture(session, "02_exposure_bar.png")
+    shots.assert_changed("01_initial.png", "02_exposure_bar.png", min_diff_ratio=0.01)
+
+    session.click_id("preset-exposure")
+    shots.capture(session, "03_exposure_preset.png")
+    shots.assert_changed("02_exposure_bar.png", "03_exposure_preset.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-trend")
+    shots.capture(session, "04_trend.png")
+    shots.assert_changed("03_exposure_preset.png", "04_trend.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-theme")
+    shots.capture(session, "05_light.png")
+    shots.assert_changed("04_trend.png", "05_light.png", min_diff_ratio=0.20)
+
+
+def run_return_distribution(session: DriverSession, shots: ShotRecorder) -> None:
+    box = session.find_bounds("distribution-chart-host")
+    session.find_bounds("toggle-theme")
+    shots.capture(session, "01_initial.png")
+
+    session.move_xy(box[0] + box[2] * 0.45, box[1] + box[3] * 0.55)
+    shots.capture(session, "02_hover.png")
+    shots.assert_changed("01_initial.png", "02_hover.png", require_any_diff=True)
+
+    session.click_id("toggle-overlay")
+    shots.capture(session, "03_kde_only.png")
+    shots.assert_changed("02_hover.png", "03_kde_only.png", min_diff_ratio=0.005)
+
+    session.click_id("preset-trend")
+    shots.capture(session, "04_pos_skew.png")
+    shots.assert_changed("03_kde_only.png", "04_pos_skew.png", min_diff_ratio=0.005)
+
+    session.click_id("toggle-theme")
+    shots.capture(session, "05_light.png")
+    shots.assert_changed("04_pos_skew.png", "05_light.png", min_diff_ratio=0.20)
+
+
 EXAMPLE_SPECS: tuple[ExampleSpec, ...] = (
     # Core (Tier 1)
     ExampleSpec("drawing_tools", "gpui-klinechart-overlays", "gui", "core", run=run_drawing_tools),
@@ -1340,6 +1405,27 @@ EXAMPLE_SPECS: tuple[ExampleSpec, ...] = (
         "gui",
         "extra",
         run=run_term_structure,
+    ),
+    ExampleSpec(
+        "option_payoff",
+        "gpui-klinechart-charts",
+        "gui",
+        "extra",
+        run=run_option_payoff,
+    ),
+    ExampleSpec(
+        "portfolio_allocation",
+        "gpui-klinechart-charts",
+        "gui",
+        "extra",
+        run=run_portfolio_allocation,
+    ),
+    ExampleSpec(
+        "return_distribution",
+        "gpui-klinechart-charts",
+        "gui",
+        "extra",
+        run=run_return_distribution,
     ),
     # CLI (Tier 2)
     ExampleSpec("core_model_and_scales", "gpui-klinechart-core", "cli", "extra"),

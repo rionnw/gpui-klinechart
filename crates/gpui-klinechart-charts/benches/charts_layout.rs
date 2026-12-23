@@ -5,10 +5,11 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use gpui_klinechart_charts::{
-    DailyReturnCell, DepthLevel, DepthValueMode, EquityPoint, TreemapNode, TreemapRect,
-    TreemapStyle, compute_depth_curve, compute_period_metrics, compute_treemap_layout,
-    cumulative_returns_from_nav, excess_returns, monthly_returns_from_daily, sample_monotone_cubic,
-    underwater_drawdown,
+    AllocationItem, AllocationStyle, DailyReturnCell, DepthLevel, DepthValueMode, EquityPoint,
+    PayoffEvalParams, TreemapNode, TreemapRect, TreemapStyle, compute_allocation_layout,
+    compute_depth_curve, compute_distribution, compute_payoff_summary, compute_period_metrics,
+    compute_treemap_layout, cumulative_returns_from_nav, excess_returns, iron_condor,
+    monthly_returns_from_daily, sample_monotone_cubic, underwater_drawdown,
 };
 
 const BASE_TS: i64 = 1_609_459_200_000; // 2021-01-01T00:00:00Z
@@ -179,12 +180,100 @@ fn bench_heatmap(c: &mut Criterion) {
     });
 }
 
+fn bench_payoff(c: &mut Criterion) {
+    let legs = iron_condor(85.0, 0.55, 92.0, 1.85, 108.0, 1.75, 115.0, 0.50, 100.0);
+    let params = PayoffEvalParams::new(100.0)
+        .with_default_iv(0.28)
+        .with_default_days_to_expiry(30.0)
+        .with_sample_count(160);
+
+    c.bench_function("payoff_iron_condor_bsm_160", |b| {
+        b.iter(|| {
+            black_box(
+                compute_payoff_summary(black_box(&legs), black_box(&params))
+                    .expect("valid payoff summary"),
+            )
+        });
+    });
+}
+
+fn bench_allocation(c: &mut Criterion) {
+    let items: Vec<AllocationItem> = (0..12)
+        .map(|i| {
+            AllocationItem::new(
+                format!("asset-{i}"),
+                format!("Asset {i}"),
+                10_000.0 + (i as f64) * 2_500.0,
+            )
+        })
+        .collect();
+    let style = AllocationStyle::dark();
+    let bounds = gpui_kit::Bounds::new(
+        gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+        gpui_kit::size(gpui_kit::px(760.0), gpui_kit::px(420.0)),
+    );
+    let layout = compute_allocation_layout(&items, &style, bounds);
+
+    let mut group = c.benchmark_group("allocation_12_slices");
+    group.bench_function("compute_allocation_layout", |b| {
+        b.iter(|| {
+            black_box(compute_allocation_layout(
+                black_box(&items),
+                black_box(&style),
+                black_box(bounds),
+            ))
+        });
+    });
+    group.bench_function("hit_test_1k", |b| {
+        b.iter(|| {
+            let mut hits = 0usize;
+            for i in 0..1_000 {
+                let x = ((i * 53) % 760) as f32;
+                let y = ((i * 37) % 420) as f32;
+                if layout
+                    .hit_test(
+                        gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y)),
+                        style.hover_explode_px,
+                    )
+                    .is_some()
+                {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
+    group.finish();
+}
+
+fn bench_distribution(c: &mut Criterion) {
+    let returns: Vec<f64> = (0..2_500)
+        .map(|i| {
+            let u = ((i * 37) % 101) as f64 / 100.0 - 0.5;
+            let u2 = ((i * 17) % 53) as f64 / 52.0 - 0.5;
+            u * 0.032 + u2 * 0.018 + u * u * 0.008
+        })
+        .collect();
+
+    c.bench_function("distribution_2500_returns_kde", |b| {
+        b.iter(|| {
+            black_box(
+                compute_distribution(black_box(&returns), None, &[0.95, 0.99])
+                    .expect("valid distribution"),
+            )
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_treemap,
     bench_equity,
     bench_depth,
     bench_term_structure,
-    bench_heatmap
+    bench_heatmap,
+    bench_payoff,
+    bench_allocation,
+    bench_distribution
 );
 criterion_main!(benches);

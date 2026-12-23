@@ -24,8 +24,9 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   `DrawingTool` / `ShapesInteractionHelper` and `TradingPrimitive`).
 - `gpui-klinechart-charts`: standalone companion financial charts outside
   `KLineChart` (feature-gated `sparkline`, `treemap`, `equity`, `depth`,
-  `heatmap`, `term-structure`, shared `DivergingColorScale`; reuses `Color`,
-  `LineStyle`, `TrendPalette`, `ValueFormatter`, and `gpui_klinechart::core`).
+  `heatmap`, `term-structure`, `payoff`, `allocation`, `distribution`, shared
+  `DivergingColorScale`; reuses `Color`, `LineStyle`, `TrendPalette`,
+  `ValueFormatter`, `ChartRenderCache`, and `gpui_klinechart::core`).
 - `crates/gpui-klinechart-core/examples/core_model_and_scales.rs`: zero-UI CLI
   walkthrough of `Bar`, columnar `BarStore` (`revision`/`generation` + atomic
   error semantics), `ValueSeries`, `align_timestamps_to_base`,
@@ -126,6 +127,16 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
 - `crates/gpui-klinechart-charts/examples/term_structure.rs`: yield curve,
   futures term structure, and options IV smile (`TermStructureChart`,
   Fritsch–Carlson monotone cubic spline, spread fill, `reference_x`).
+- `crates/gpui-klinechart-charts/examples/option_payoff.rs`: multi-leg
+  option payoff analyzer (`OptionPayoffChart`, custom legs, 10 strategy
+  constructors, zero-dep BSM, `±1σ/±2σ` bands, host custom curves, reference
+  lines, wheel zoom/pan/double-click reset, Greeks hover, `TrendPalette`).
+- `crates/gpui-klinechart-charts/examples/portfolio_allocation.rs`: Donut and
+  diverging long/short `ExposureBar` allocation (`AllocationChart`,
+  `TrendPalette`, click selection).
+- `crates/gpui-klinechart-charts/examples/return_distribution.rs`: return
+  distribution histogram with Normal PDF, Silverman KDE, historical VaR/CVaR,
+  Freedman–Diaconis/Sturges bins, and hover inspection (`ReturnDistributionChart`).
 
 Keep documentation minimal and practical; do not add governance/process files
 or long design docs unless explicitly requested.
@@ -205,7 +216,7 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
     `band-fill`, `volume-profile`, `crosshair-action`).
   - `gpui-klinechart-charts`: standalone companion financial charts outside
     `KLineChart` (`sparkline`, `treemap`, `equity`, `depth`, `heatmap`,
-    `term-structure`).
+    `term-structure`, `payoff`, `allocation`, `distribution`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
   layers depend on lower layers only; `scripts/check-boundaries.py` also forbids
   `paint_quad`, `paint_path`, `text_system(`, and `with_content_mask` in Layer 1
@@ -328,7 +339,7 @@ for feat in background watermark legend price-line marks shapes trading extremes
   cargo check -p gpui-klinechart-overlays --no-default-features --features "$feat"
 done
 cargo test -p gpui-klinechart-charts --no-default-features
-for feat in sparkline treemap equity depth heatmap term-structure serde; do
+for feat in sparkline treemap equity depth heatmap term-structure payoff allocation distribution serde; do
   cargo check -p gpui-klinechart-charts --no-default-features --features "$feat"
 done
 cargo test --workspace --doc --all-features

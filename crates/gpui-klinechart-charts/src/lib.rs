@@ -23,6 +23,16 @@
 //! - `term-structure` (default): yield curve, futures term structure, and IV
 //!   smile chart with Fritsch–Carlson [`sample_monotone_cubic`],
 //!   [`paint_term_structure`], and interactive [`TermStructureChart`].
+//! - `payoff` (default): multi-leg option payoff/P&L chart with custom legs,
+//!   strategy constructors, zero-dep BSM, Greeks, expected-move bands,
+//!   [`compute_payoff_summary`], [`paint_option_payoff`], and interactive
+//!   [`OptionPayoffChart`].
+//! - `allocation` (default): portfolio donut allocation and diverging
+//!   long/short exposure bar chart with [`compute_allocation_layout`],
+//!   [`paint_allocation`], and interactive [`AllocationChart`].
+//! - `distribution` (default): return distribution histogram with Normal PDF,
+//!   Silverman KDE, historical VaR/CVaR ([`compute_distribution`],
+//!   [`paint_return_distribution`], and interactive [`ReturnDistributionChart`]).
 //! - `serde` (disabled by default): enables serialization for style and data
 //!   structs (forwarding `gpui-klinechart/serde`).
 //!
@@ -54,16 +64,25 @@ mod error;
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 mod render_util;
 
+#[cfg(feature = "allocation")]
+pub mod allocation;
 #[cfg(feature = "depth")]
 pub mod depth;
+#[cfg(feature = "distribution")]
+pub mod distribution;
 #[cfg(feature = "equity")]
 pub mod equity;
 #[cfg(feature = "heatmap")]
 pub mod heatmap;
+#[cfg(feature = "payoff")]
+pub mod payoff;
 #[cfg(feature = "sparkline")]
 pub mod sparkline;
 #[cfg(feature = "term-structure")]
@@ -74,10 +93,23 @@ pub mod treemap;
 pub use color_scale::DivergingColorScale;
 pub use error::ChartsError;
 
+#[cfg(feature = "allocation")]
+pub use allocation::{
+    AllocationChart, AllocationHoverInfo, AllocationItem, AllocationLayout, AllocationLayoutMode,
+    AllocationSlice, AllocationStyle, compute_allocation_layout, paint_allocation,
+    paint_allocation_with_cache,
+};
 #[cfg(feature = "depth")]
 pub use depth::{
     DepthChart, DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthLevel, DepthSide,
     DepthStyle, DepthValueMode, compute_depth_curve, paint_depth_chart,
+};
+#[cfg(feature = "distribution")]
+pub use distribution::{
+    DistributionData, DistributionHoverInfo, DistributionOverlayMode, DistributionStats,
+    HistogramBin, ReturnDistributionChart, ReturnDistributionStyle, VarMetric,
+    compute_distribution, paint_distribution_data, paint_return_distribution,
+    paint_return_distribution_with_cache,
 };
 #[cfg(feature = "equity")]
 pub use equity::{
@@ -90,6 +122,15 @@ pub use equity::{
 pub use heatmap::{
     DailyReturnCell, HeatmapCellHit, HeatmapStyle, MonthlyReturnCell, ReturnsHeatmapChart,
     ReturnsHeatmapData, monthly_returns_from_daily, paint_returns_heatmap,
+};
+#[cfg(feature = "payoff")]
+pub use payoff::{
+    OptionGreeks, OptionPayoffChart, OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams,
+    PayoffHoverInfo, PayoffLeg, PayoffLimit, PayoffReferenceLine, PayoffSummary, bear_put_spread,
+    bsm_price_and_greeks, bull_call_spread, compute_payoff_summary, covered_call,
+    default_price_range, expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle,
+    long_strangle, paint_option_payoff, paint_option_payoff_with_cache, protective_put,
+    sample_payoff_curve, short_put,
 };
 #[cfg(feature = "sparkline")]
 pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};

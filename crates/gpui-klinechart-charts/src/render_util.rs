@@ -8,7 +8,10 @@ use std::ops::Range;
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 use std::sync::Arc;
 
@@ -16,7 +19,9 @@ use std::sync::Arc;
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 use gpui_kit::PathBuilder;
 #[cfg(any(
@@ -24,7 +29,10 @@ use gpui_kit::PathBuilder;
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 use gpui_kit::{
     App, ContentMask, Corners, Edges, FontWeight, Pixels, ShapedLine, SharedString, TextAlign,
@@ -36,7 +44,10 @@ use gpui_kit::{Bounds, Hsla, Window, fill, point, px, rgba, size};
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 use gpui_klinechart::ChartRenderCache;
 use gpui_klinechart::Color;
@@ -44,7 +55,9 @@ use gpui_klinechart::Color;
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 use gpui_klinechart::{LinePattern, LineStyle};
 
@@ -52,7 +65,9 @@ use gpui_klinechart::{LinePattern, LineStyle};
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 pub(crate) const MAX_DASH_SEGMENTS: f64 = 2_048.0;
 
@@ -66,7 +81,10 @@ pub(crate) fn color_to_hsla(color: Color) -> Hsla {
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 #[inline]
 pub(crate) fn opt_arc_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
@@ -77,7 +95,13 @@ pub(crate) fn opt_arc_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>
     }
 }
 
-#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+#[cfg(any(
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation"
+))]
 #[inline]
 pub(crate) fn bounds_cache_key(bounds: Bounds<Pixels>) -> [u32; 4] {
     let norm = |p: Pixels| {
@@ -100,7 +124,9 @@ pub(crate) fn bounds_cache_key(bounds: Bounds<Pixels>) -> [u32; 4] {
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 #[inline]
 pub(crate) fn make_line(color: Color, width: f32, pattern: LinePattern) -> LineStyle {
@@ -115,7 +141,9 @@ pub(crate) fn make_line(color: Color, width: f32, pattern: LinePattern) -> LineS
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 pub(crate) fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32, f32)> {
     let LinePattern::Dashed { dash, gap } = pattern else {
@@ -137,7 +165,9 @@ pub(crate) fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> O
     feature = "sparkline",
     feature = "equity",
     feature = "depth",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
 ))]
 pub(crate) fn paint_horizontal_line(
     window: &mut Window,
@@ -189,7 +219,13 @@ pub(crate) fn paint_horizontal_line(
     }
 }
 
-#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+#[cfg(any(
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
+))]
 pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64, line: &LineStyle) {
     if !x.is_finite() || !y0.is_finite() || !y1.is_finite() {
         return;
@@ -234,7 +270,12 @@ pub(crate) fn paint_vertical_line(window: &mut Window, x: f64, y0: f64, y1: f64,
     }
 }
 
-#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+#[cfg(any(
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure",
+    feature = "payoff"
+))]
 pub(crate) fn paint_dot(
     window: &mut Window,
     x: f64,
@@ -280,7 +321,12 @@ pub(crate) fn paint_dot(
     );
 }
 
-#[cfg(any(feature = "equity", feature = "term-structure"))]
+#[cfg(any(
+    feature = "equity",
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_pill_badge(
     window: &mut Window,
@@ -346,7 +392,10 @@ pub(crate) fn paint_pill_badge(
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_text(
@@ -390,7 +439,10 @@ pub(crate) fn shape_text(
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_text(
@@ -438,7 +490,10 @@ pub(crate) fn paint_text(
     feature = "equity",
     feature = "depth",
     feature = "heatmap",
-    feature = "term-structure"
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_tooltip_card(
@@ -533,7 +588,13 @@ pub(crate) fn paint_tooltip_card(
 }
 
 /// Computes nicely rounded 1/2/5 × 10^k tick positions spanning `[min, max]`.
-#[cfg(any(feature = "equity", feature = "depth", feature = "term-structure"))]
+#[cfg(any(
+    feature = "equity",
+    feature = "depth",
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "distribution"
+))]
 pub(crate) fn nice_axis_ticks(min: f64, max: f64, max_ticks: usize) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || max <= min || max_ticks == 0 {
         return Vec::new();
@@ -589,7 +650,10 @@ pub(crate) fn nice_axis_ticks(min: f64, max: f64, max_ticks: usize) -> Vec<f64> 
     feature = "treemap",
     feature = "equity",
     feature = "depth",
-    feature = "heatmap"
+    feature = "heatmap",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
 ))]
 pub(crate) fn format_signed_pct(value: f64, input_is_percent: bool, decimals: usize) -> String {
     if !value.is_finite() {
@@ -609,7 +673,14 @@ pub(crate) fn format_signed_pct(value: f64, input_is_percent: bool, decimals: us
     }
 }
 
-#[cfg(any(feature = "treemap", feature = "equity", feature = "depth"))]
+#[cfg(any(
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
+))]
 pub(crate) fn format_compact_number(value: f64) -> String {
     if !value.is_finite() {
         return "—".to_owned();
