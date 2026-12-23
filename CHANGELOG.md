@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
 
 ### Changed
 
@@ -105,7 +105,7 @@ this project adheres to Semantic Versioning (public APIs are not stable before
 - **`gpui-klinechart-charts`**:
   - Wired `gpui_klinechart::ChartRenderCache` across `render_util.rs` and all 5
     interactive chart entities (`TreemapChart`, `ReturnsHeatmapChart`,
-    `DepthChart`, `EquityCurveChart`, `TermStructureChart`) plus
+    `DepthChart`, `EquityCurveChart`, `TermStructureChart`) plus root-exported
     `paint_treemap_with_cache`.
   - **3 new companion chart features** (9 companion charts total, default-on):
     - `payoff`: `OptionPayoffChart` + stateless `paint_option_payoff` /
@@ -145,6 +145,15 @@ this project adheres to Semantic Versioning (public APIs are not stable before
   diagonal corner resize cursors match standard `nwse`/`nesw` semantics;
   `invert_value_y` and `invert_time_x` guard close log spans, extreme `f64::MAX`,
   and `i128` overflow; multi-item drag deletion preserves pre-drag snapshots.
+- `gpui-klinechart-charts`: `OptionPayoffChart` now enforces zero-quad parity
+  on invalid `params`/`legs`, clears stale hover across zoom/pan/reset/legend
+  toggles, omits hidden `Exp P&L` tooltip rows, and avoids clamping custom
+  curves outside their X domain; `AllocationChart` clears `selected_id` when
+  switching modes or updating items filters out the selected entry;
+  `ReturnDistributionChart::try_set_style` clears hover cleanly once when data
+  or layout changes; `ChartsError::InvalidRatio`/`InvalidCount` messages match
+  actual bounds; `gpui-klinechart-charts` packages `LICENSE` and gates
+  `[[bench]] charts_layout` with `required-features`.
 
 ## [0.3.0] - 2026-12-22
 

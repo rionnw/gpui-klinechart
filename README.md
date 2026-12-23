@@ -14,7 +14,7 @@ integration, storage layer, or `gpui-component`.
   <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/hero-showcase.gif" alt="gpui-klinechart live showcase — multi-pane K-line chart, crosshair legend, zoom, Red-Up/Green-Down TrendPalette, and light/dark themes" width="960" />
 </p>
 
-- **GPU-native & fast**: `1.27 ns/op` linear projection, `0.497 ms/frame` 10k-bar 3-pane hover render (`--release`), and high-density LOD conflation.
+- **GPU-native & fast**: `0.68 ns/op` linear projection, `0.407 ms/frame` 10k-bar 3-pane hover render (`--release`), and high-density LOD conflation.
 - **5-crate modular architecture**: zero-UI engine (`core`) and indicators (`indicators`), clean chart kernel (`gpui-klinechart`), feature-gated `Primitive` overlays (`overlays`), and standalone companion charts (`charts`).
 - **19 incremental indicators**: `O(1)` tail updates with `generation`/`revision` tracking, `DerivedIndicator` smoothing, and `IndicatorOverlayController`.
 - **11 official overlays**: interactive drawing tools (`20 ShapeKind`s / `26 DrawingTool`s + screen-space `Shift`, `Shift+Click` measure, multi-select, Z-order, Undo/Redo, `Cmd/Ctrl` magnet + indicator snapping), draggable orders/positions, VPVR, legends, clouds, marks, and crosshair `+` action.
@@ -22,7 +22,7 @@ integration, storage layer, or `gpui-component`.
 - **Standalone companion charts (`gpui-klinechart-charts`)**: 9 feature-gated financial charts outside `KLineChart` — watchlist `sparkline`, squarified `treemap`, `equity` curve + underwater drawdown, order-book `depth`, monthly/daily `heatmap`, `term-structure` / yield curve / IV smile, `payoff` (multi-leg option payoff & Greeks), `allocation` (donut & long/short exposure bar), and `distribution` (histogram + Normal/KDE + VaR/CVaR) — built on a shared `DivergingColorScale` and two-tier (pure math + `Entity<*Chart>`) architecture.
 - **TradingView-grade drawing & kernel interaction (0.4.0)**: 20 `ShapeKind` variants and 26 `DrawingTool` modes with screen-space `Shift` constraints, `Shift+Click` quick measure ruler, `Cmd/Ctrl` magnet + indicator snapping, multi-select / marquee / `Alt+Drag` clone / `Cmd/Ctrl+D` duplicate / arrow-key nudge / transactional Z-order Undo, hover halos & semantic cursors, mirrored dual-axis, public `ChartRenderCache`, granular `HandleScrollOptions` / `HandleScaleOptions`, trackpad dominant-axis lock, drag deadzone, and Criterion benchmark suites.
 
-> Early development (`0.3.0`): public APIs are not stable before `1.0.0`.
+> Early development (`0.4.0`): public APIs are not stable before `1.0.0`.
 
 ## Visual Showcase
 
@@ -45,7 +45,7 @@ integration, storage layer, or `gpui-component`.
   </tr>
 </table>
 
-### Multi-Chart, Profiles, Companion Charts & Annotations
+### Multi-Chart, Profiles, Time-Sharing & Annotations
 
 <table>
   <tr>
@@ -64,10 +64,10 @@ integration, storage layer, or `gpui-component`.
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/watchlist-sparklines.png" alt="Watchlist sparklines with transparent alpha-0 gradient fills across zebra and highlighted rows" width="100%" /><br />
-      <strong>Watchlist Sparklines (<code>gpui-klinechart-charts</code>)</strong><br />
-      Alpha-0 transparent gradient blending, Red-Up <code>TrendPalette</code>, <code>NaN</code> gaps, intraday slots.<br />
-      <code>cargo run -p gpui-klinechart-charts --example watchlist_sparklines</code>
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/intraday-timesharing.png" alt="Intraday time-sharing chart with mirrored dual-axis price and change %" width="100%" /><br />
+      <strong>Intraday Time-Sharing (Mirrored Dual-Axis)</strong><br />
+      Native Left % / Right Price sync, VWAP, Volume, Prev Close line, Dual/Single axis toggle.<br />
+      <code>cargo run -p gpui-klinechart-overlays --example intraday_timesharing</code>
     </td>
     <td align="center" width="50%">
       <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/annotations-and-bands.png" alt="Ichimoku Kumo cloud, Bollinger fills, slanted extremes, background bands, marks, and watermark" width="100%" /><br />
@@ -138,17 +138,11 @@ integration, storage layer, or `gpui-component`.
     </td>
   </tr>
   <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/return-distribution.png" alt="Return distribution histogram with positive/negative/tail colors, Normal PDF, Gaussian KDE, and VaR/CVaR markers" width="100%" /><br />
+    <td align="center" colspan="2">
+      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/return-distribution.png" alt="Return distribution histogram with positive/negative/tail colors, Normal PDF, Gaussian KDE, and VaR/CVaR markers" width="50%" /><br />
       <strong>Return Distribution &amp; VaR/CVaR (<code>distribution</code>)</strong><br />
       Freedman–Diaconis bins, Normal PDF + Silverman KDE, historical VaR/CVaR, skew/kurtosis header.<br />
       <code>cargo run -p gpui-klinechart-charts --example return_distribution</code>
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/rionnw/gpui-klinechart/main/assets/readme/intraday-timesharing.png" alt="Intraday time-sharing chart with mirrored dual-axis price and change %" width="100%" /><br />
-      <strong>Intraday Time-Sharing (Mirrored Dual-Axis)</strong><br />
-      Native Left % / Right Price sync, VWAP, Volume, Prev Close line, Dual/Single axis toggle.<br />
-      <code>cargo run -p gpui-klinechart-overlays --example intraday_timesharing</code>
     </td>
   </tr>
 </table>
@@ -187,8 +181,8 @@ Add the chart crate and `gpui-kit` (engine only, no `component` feature) to
 
 ```toml
 [dependencies]
-gpui-klinechart = "0.3"
-gpui-klinechart-charts = "0.3" # optional: standalone watchlist sparklines
+gpui-klinechart = "0.4"
+gpui-klinechart-charts = "0.4" # optional: standalone companion charts
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 ```
 
@@ -305,13 +299,13 @@ cargo run -p gpui-klinechart-overlays --example full_kline               # Full 
 cargo run -p gpui-klinechart-overlays --example pane_legend              # Multi-pane LegendPrimitive, crosshair tracking, pane reordering
 cargo run -p gpui-klinechart-overlays --example multi_chart_sync         # Linked 5m/15m/1h charts via EventEmitter<ChartEvent> (crosshair, viewport, theme)
 cargo run -p gpui-klinechart-overlays --example history_pagination       # Lazy left-edge try_prepend_bars and session time-range filtering
-cargo run -p gpui-klinechart-overlays --example drawing_tools            # All 13 ShapeKind variants, ShapesInteractionHelper, Undo/Redo, Magnet, Stay Drawing, Esc/Delete
+cargo run -p gpui-klinechart-overlays --example drawing_tools            # All 20 ShapeKind variants / 26 DrawingTool modes, screen-space Shift, Shift+Click measure, multi-select, Undo/Redo, Cmd/Ctrl magnet
 cargo run -p gpui-klinechart-overlays --example trading_orders           # TradingPrimitive + TradingInteractionHelper + PriceLinePrimitive + CrosshairActionPrimitive
 cargo run -p gpui-klinechart-overlays --example annotations_and_bands    # BackgroundBands, Watermark, Marks, Extremes, and BandFill clouds
 cargo run -p gpui-klinechart-overlays --example volume_profile           # VPVR (VisibleRange/Range/Sessions, Left/Right, POC tag, Log/invert)
 cargo run -p gpui-klinechart-overlays --example subsecond_ticks          # 500ms/100ms live tick stream, HH:MM:SS.mmm axis, ms countdown
 cargo run -p gpui-klinechart-overlays --example bar_replay               # Pure host-side bar replay (Play/Pause, Step +1/+5, 1x/2x/4x, Reset, TrendPalette)
-cargo run -p gpui-klinechart-overlays --example intraday_timesharing     # Intraday 1m area time-sharing with VWAP, Volume, Prev Close line, and Price/Chg % toggle
+cargo run -p gpui-klinechart-overlays --example intraday_timesharing     # Native mirrored dual-axis (Right Price / Left Chg %) 1m time-sharing with VWAP, Volume, Prev Close line, and Dual/Single toggle
 ```
 
 ### `gpui-klinechart-charts` (standalone companion charts)
@@ -332,18 +326,19 @@ cargo run -p gpui-klinechart-charts --example return_distribution        # Retur
 
 Measured in `--release` on Apple M4 Pro (`Darwin arm64`, `rustc 1.100.1 (2026-11-25)`):
 
-- `linear value projection: 1.27 ns/op (786.1 M ops/s)`
-- `time projection bar_center_x: 0.63 ns/op (1580.0 M ops/s)`
-- `indicator_tail_and_rebuild_hot_path_performance (14 indicators): 10k rebuild=2.72ms, 5k tail updates=2.18ms`
-- `10k bars 3-pane hover render: 0.497 ms/frame; hit_test: 0.20 us/call`
+- `linear value projection: 0.68 ns/op (1475.9 M ops/s)`
+- `time projection bar_center_x: 0.65 ns/op (1542.7 M ops/s)`
+- `indicator_tail_and_rebuild_hot_path_performance (14 indicators): 10k rebuild=1.55ms, 5k tail updates=1.10ms`
+- `10k bars 3-pane hover render: 0.407 ms/frame; hit_test: 0.34 us/call`
 
-Reproduce locally:
+Reproduce locally (smoke tests or full Criterion benchmark suites):
 
 ```bash
 cargo test --release -p gpui-klinechart-core --lib value_projection_hot_path_performance -- --ignored --nocapture
 cargo test --release -p gpui-klinechart-core --lib time_projection_hot_path_performance -- --ignored --nocapture
 cargo test --release -p gpui-klinechart-indicators --lib indicator_tail_and_rebuild_hot_path_performance -- --ignored --nocapture
 cargo test --release -p gpui-klinechart --lib entity_multi_pane_10k_bars_hover_and_hit_test_performance -- --ignored --nocapture
+cargo bench --workspace
 ```
 
 ## Development & Verification
