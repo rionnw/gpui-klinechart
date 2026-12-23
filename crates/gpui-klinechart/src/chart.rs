@@ -21,8 +21,8 @@ use crate::interaction::ActiveDrag;
 use crate::layout::ChartLayoutMetrics;
 use crate::options::{ChartOptions, CrosshairMode, PinnedCrosshair};
 use crate::pane::{PaneId, SeriesId, ValueScaleId};
-use crate::primitive::{Primitive, PrimitiveId, TextShapeCache};
-use crate::render::{RenderCache, paint_runtime};
+use crate::primitive::{Primitive, PrimitiveId};
+use crate::render::{ChartRenderCache, paint_runtime};
 use crate::runtime::ChartRuntime;
 use crate::runtime::crosshair::mouse_up_out_temporary_magnet;
 
@@ -53,8 +53,7 @@ pub struct KLineChart {
     last_viewport: Option<(f64, f64)>,
     last_crosshair: Option<Option<(PaneId, i64, f64)>>,
     focus_handle: Option<FocusHandle>,
-    render_cache: Rc<RefCell<RenderCache>>,
-    text_cache: Rc<RefCell<TextShapeCache>>,
+    render_cache: Rc<ChartRenderCache>,
     batch_depth: u32,
     batch_dirty: bool,
     batch_flush_listeners: bool,
@@ -80,8 +79,7 @@ impl KLineChart {
             last_viewport,
             last_crosshair: Some(None),
             focus_handle: None,
-            render_cache: Rc::new(RefCell::new(RenderCache::new())),
-            text_cache: Rc::new(RefCell::new(TextShapeCache::new())),
+            render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
             batch_flush_listeners: false,
@@ -109,8 +107,7 @@ impl KLineChart {
             last_viewport,
             last_crosshair: Some(None),
             focus_handle: None,
-            render_cache: Rc::new(RefCell::new(RenderCache::new())),
-            text_cache: Rc::new(RefCell::new(TextShapeCache::new())),
+            render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
             batch_flush_listeners: false,
@@ -978,6 +975,74 @@ impl KLineChart {
         self.state.borrow().pane_scale_for(pane, scale).cloned()
     }
 
+    /// Ensures `scale` exists on `pane` and pins it so `sync_panes` retains it
+    /// even when zero external series reference it.
+    ///
+    /// Calling with [`ValueScaleId::Right`] succeeds cleanly as a no-op when
+    /// `pane` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// or [`ChartError::PaneNotFound`].
+    pub fn try_ensure_pane_scale(
+        &mut self,
+        pane: &PaneId,
+        scale: ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_ensure_pane_scale(pane, scale))
+    }
+
+    /// Removes a secondary (`Left` or `Overlay`) scale from `pane`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::InvalidScaleId`],
+    /// [`ChartError::CannotRemoveRightScale`], [`ChartError::PaneNotFound`],
+    /// [`ChartError::ValueScaleNotFound`], or [`ChartError::ValueScaleInUse`].
+    pub fn try_remove_pane_scale(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| runtime.try_remove_pane_scale(pane, scale))
+    }
+
+    /// Enables or disables mirroring `pane`'s [`ValueScaleId::Left`] raw
+    /// `(min, max)` bounds and `auto_scale` state to its primary
+    /// [`ValueScaleId::Right`] scale.
+    ///
+    /// When `true`, ensures and pins `Left`, copies `Right`'s raw `(min, max)`
+    /// and `auto_scale` state, and preserves `Left`'s own `ValueScaleMode`,
+    /// `base`, `inverted`, and `value_format`. Dragging, wheeling, panning, or
+    /// resetting either axis updates both symmetrically. When `false`, clears
+    /// mirroring and leaves `Left` pinned independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError::InvalidPaneId`], [`ChartError::PaneNotFound`], or
+    /// [`ChartError::ValueScale`] when `Left` cannot accept `Right`'s bounds
+    /// (for example a `Logarithmic` left scale with non-positive right bounds).
+    pub fn try_set_pane_left_scale_mirrored(
+        &mut self,
+        pane: &PaneId,
+        mirrored: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ChartError> {
+        self.mutate_result(cx, |runtime| {
+            runtime.try_set_pane_left_scale_mirrored(pane, mirrored)
+        })
+    }
+
+    /// Returns `true` when `pane`'s [`ValueScaleId::Left`] scale is currently
+    /// mirrored to its primary [`ValueScaleId::Right`] scale.
+    #[must_use]
+    pub fn is_pane_left_scale_mirrored(&self, pane: &PaneId) -> bool {
+        self.state.borrow().is_pane_left_scale_mirrored(pane)
+    }
+
     /// Switches the vertical scale mode of `scale` on `pane` while preserving
     /// raw bounds.
     ///
@@ -1798,8 +1863,10 @@ impl KLineChart {
     }
 
     /// Notifies the chart that interior-mutable primitives (for example
-    /// `Rc<RefCell<T>>`) have changed: re-runs auto-scale refit on main and
-    /// auto subpanes and unconditionally calls `cx.notify()`.
+    /// `Rc<RefCell<T>>`) have changed: refreshes cached `scope()`, `layer()`,
+    /// `is_hit_testable()`, and pane-slot bindings on all mounted primitives,
+    /// re-runs auto-scale refit on main and auto subpanes, and unconditionally
+    /// calls `cx.notify()`.
     ///
     /// Returns `true` if any pane's vertical scale range changed.
     pub fn invalidate_primitives(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2779,8 +2846,7 @@ impl Render for KLineChart {
         let cursor = self.state.borrow().cursor_style();
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
-        let text_cache_prepaint = self.text_cache.clone();
-        let text_cache_paint = self.text_cache.clone();
+        let render_cache_prepaint = self.render_cache.clone();
         let render_cache_paint = self.render_cache.clone();
         let viewport_dirty = Rc::new(Cell::new(false));
         let viewport_dirty_prepaint = viewport_dirty.clone();
@@ -2827,7 +2893,7 @@ impl Render for KLineChart {
                                 let had_prev = state.left_axis_width_sig.is_some();
                                 let measured = crate::render::measure_runtime_left_value_axis_width(
                                     &state,
-                                    &text_cache_prepaint,
+                                    render_cache_prepaint.text_cache(),
                                     window,
                                 );
                                 let target = if had_prev {
@@ -2848,7 +2914,7 @@ impl Render for KLineChart {
                                 let had_prev = state.axis_width_sig.is_some();
                                 let measured = crate::render::measure_runtime_value_axis_width(
                                     &state,
-                                    &text_cache_prepaint,
+                                    render_cache_prepaint.text_cache(),
                                     window,
                                 );
                                 let target = if had_prev {
@@ -2883,14 +2949,7 @@ impl Render for KLineChart {
                             }
                         });
                         let state = state_paint.borrow();
-                        paint_runtime(
-                            &state,
-                            &render_cache_paint,
-                            &text_cache_paint,
-                            bounds,
-                            window,
-                            cx,
-                        );
+                        paint_runtime(&state, &render_cache_paint, bounds, window, cx);
                     },
                 )
                 .size_full(),

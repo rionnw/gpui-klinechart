@@ -272,6 +272,7 @@ impl ChartRuntime {
         if !range.is_empty() {
             let _ = self.fit_auto_panes(&range, Some(padding_fraction));
         }
+        let _ = self.sync_mirrored_left_from_right(main_slot);
         Ok(())
     }
 

@@ -18,22 +18,23 @@ mod frame;
 mod histogram;
 mod line;
 mod overlay;
+mod primitive_paint;
 mod series;
+mod text;
 mod time_axis;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 
 use gpui_kit::{App, Bounds, Pixels, Window, fill, point, px, size};
 use gpui_klinechart_core::ChartModel;
 
 use crate::interaction::ActiveDrag;
 use crate::layout::{
-    PANE_SEPARATOR_HIT_RADIUS, PANE_SEPARATOR_HOVER_THICKNESS, PaneRect, pane_effective_height,
-    pane_rects_into, plot_area_for_dual_layout, separator_index_at_y, time_axis_height,
+    PANE_SEPARATOR_HIT_RADIUS, PANE_SEPARATOR_HOVER_THICKNESS, PaneRect, pane_rects_into,
+    plot_area_for_dual_layout, separator_index_at_y, time_axis_height,
 };
-use crate::pane::{PaneAxis, compute_pane_policies};
-use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList, TextShapeCache};
+use crate::pane::{PaneAxis, ValueScaleId, compute_pane_policies};
+use crate::primitive::{PrimitiveLayer, RenderPalette, SeriesList};
 use crate::runtime::ChartRuntime;
 use crate::runtime::crosshair::{
     resolve_crosshair, resolve_external_crosshair, resolve_pinned_crosshair,
@@ -41,9 +42,12 @@ use crate::runtime::crosshair::{
 use crate::style::{ChartStyle, value_tick_metrics};
 
 pub(crate) use axis::{measure_runtime_left_value_axis_width, measure_runtime_value_axis_width};
+pub use cache::ChartRenderCache;
 pub(crate) use cache::RenderCache;
 pub use context::{PrimitiveFrame, SeriesFrame};
 pub use frame::ChartFrame;
+#[cfg(test)]
+pub(crate) use text::TextShapeCache;
 
 use context::{
     PlotLayout, PrimitiveSource, RenderContext, ResolvedExtraScale, ResolvedPane, SeriesSource,
@@ -93,8 +97,7 @@ pub fn paint_chart_frame(
 /// sharing [`paint_core`] directly with [`paint_chart_frame`].
 pub(crate) fn paint_runtime(
     state: &ChartRuntime,
-    render_cache: &RefCell<RenderCache>,
-    text_cache: &RefCell<TextShapeCache>,
+    cache: &ChartRenderCache,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -108,8 +111,7 @@ pub(crate) fn paint_runtime(
         .with_pinned_crosshair(state.pinned_crosshair.as_ref())
         .with_external_crosshair(state.external_crosshair_timestamp)
         .with_crosshair_mode(state.effective_crosshair_mode())
-        .with_render_cache(render_cache, state.style_revision)
-        .with_text_cache(text_cache)
+        .with_cache(cache, state.style_revision)
         .with_conflation(state.options.enable_conflation)
         .with_value_axis_width(state.effective_value_axis_width())
         .with_left_value_axis_width(state.effective_left_axis_width());
@@ -145,14 +147,15 @@ fn paint_core(
     let height = f32::from(bounds.size.height) as f64;
 
     let mut fallback_cache;
-    let mut cache_guard = frame.render_cache.map(|cache| cache.borrow_mut());
+    let mut cache_guard = frame.cache.map(|cache| cache.render_slot().borrow_mut());
     let cache: &mut RenderCache = match cache_guard.as_deref_mut() {
-        Some(cache) => cache,
+        Some(slot) => slot.get_or_insert_with(|| Box::new(RenderCache::new())),
         None => {
             fallback_cache = RenderCache::new();
             &mut fallback_cache
         }
     };
+    let text_cache = frame.cache.map(ChartRenderCache::text_cache);
     cache.sync(
         frame.style_revision,
         frame.style,
@@ -199,21 +202,42 @@ fn paint_core(
     } else {
         0.0
     };
+    let stack_h = (height - time_h).max(0.0);
     let left_axis_w = if frame.style.show_value_axis && panes.iter().any(PaneAxis::has_left_scale) {
         frame.left_value_axis_width.unwrap_or_else(|| {
-            axis::measure_frame_left_value_axis_width(
-                &frame,
-                panes,
-                (height - time_h).max(0.0),
-                window,
-            )
+            if let Some(shared) = frame.cache {
+                let sig = axis::frame_left_axis_width_signature(&frame, panes, stack_h, sf);
+                if let Some((cached_sig, w)) = shared.frame_left_axis_width().get()
+                    && cached_sig == sig
+                {
+                    return w;
+                }
+                let measured =
+                    axis::measure_frame_left_value_axis_width(&frame, panes, stack_h, window);
+                shared.frame_left_axis_width().set(Some((sig, measured)));
+                measured
+            } else {
+                axis::measure_frame_left_value_axis_width(&frame, panes, stack_h, window)
+            }
         })
     } else {
         0.0
     };
     let axis_w = if frame.style.show_value_axis {
         frame.value_axis_width.unwrap_or_else(|| {
-            axis::measure_frame_value_axis_width(&frame, panes, (height - time_h).max(0.0), window)
+            if let Some(shared) = frame.cache {
+                let sig = axis::frame_right_axis_width_signature(&frame, panes, stack_h, sf);
+                if let Some((cached_sig, w)) = shared.frame_right_axis_width().get()
+                    && cached_sig == sig
+                {
+                    return w;
+                }
+                let measured = axis::measure_frame_value_axis_width(&frame, panes, stack_h, window);
+                shared.frame_right_axis_width().set(Some((sig, measured)));
+                measured
+            } else {
+                axis::measure_frame_value_axis_width(&frame, panes, stack_h, window)
+            }
         })
     } else {
         0.0
@@ -270,12 +294,12 @@ fn paint_core(
             frame.main_series_style,
             frame.main_series_visible,
         );
-        let (proj_h, bottom_inset) = pane_effective_height(
+        let (proj_h, bottom_inset) = axis.scale_effective_height_and_inset(
+            &ValueScaleId::Right,
+            frame.model,
+            frame.main_series_style,
+            frame.main_series_visible,
             rect.height,
-            non_negative,
-            axis.scale.is_inverted(),
-            axis.scale.mode(),
-            axis.scale.min(),
             frame.style.label_font_size,
         );
         let projection = axis.scale.projection(rect.top, proj_h);
@@ -300,12 +324,12 @@ fn paint_core(
             .resolved_extra_scales_scratch
             .reserve(axis.extra_scales.len());
         for sec in &axis.extra_scales {
-            let (sec_proj_h, sec_bottom_inset) = pane_effective_height(
+            let (sec_proj_h, sec_bottom_inset) = axis.scale_effective_height_and_inset(
+                &sec.id,
+                frame.model,
+                frame.main_series_style,
+                frame.main_series_visible,
                 rect.height,
-                sec.all_non_negative,
-                sec.scale.is_inverted(),
-                sec.scale.mode(),
-                sec.scale.min(),
                 frame.style.label_font_size,
             );
             let sec_proj = sec.scale.projection(rect.top, sec_proj_h);
@@ -476,7 +500,7 @@ fn paint_core(
         pane_bounds,
         stack_bounds,
         time_axis_bounds,
-        text_cache: frame.text_cache,
+        text_cache,
         time_projection: time_projection.as_ref(),
         style: frame.style,
         palette,

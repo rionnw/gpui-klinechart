@@ -1,10 +1,11 @@
-//! Intraday time-sharing chart example demonstrating pure composition of
-//! `KLineChart`, `IndicatorOverlayController` (`Vwap` + `Volume`),
-//! `PriceLinePrimitive`, and `LegendPrimitive` with zero kernel changes.
+//! Intraday time-sharing chart example demonstrating native mirrored dual-axis
+//! scaling (`Right` = Price `Linear`, `Left` = `Chg %` `Percentage` anchored
+//! at `PREV_CLOSE`, synchronized on zoom/pan/reset) alongside
+//! `IndicatorOverlayController` (`Vwap` + `Volume`), `PriceLinePrimitive`,
+//! and `LegendPrimitive`.
 //!
-//! Uses a single right-side value axis anchored to `PREV_CLOSE` with a
-//! `Price / Chg %` scale-mode toggle (`ValueScaleMode::Linear` vs
-//! `ValueScaleMode::Percentage`).
+//! Includes a toggle button to switch between mirrored dual-axis and
+//! single-axis mode.
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example intraday_timesharing`
@@ -17,7 +18,7 @@ use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ValueScaleMode, civil_time_parts};
 use gpui_klinechart::{
     AreaStyle, ChartStyle, Color, KLineChart, LinePattern, LineStyle, MainSeriesStyle, PaneId,
-    SeriesAppearance, SeriesStyle, TrendPalette,
+    SeriesAppearance, SeriesStyle, TrendPalette, ValueScaleId,
 };
 use gpui_klinechart_indicators::{IndicatorId, IndicatorOverlayController, Volume, Vwap};
 use gpui_klinechart_overlays::{
@@ -47,7 +48,7 @@ struct IntradayTimeSharingView {
     prev_close_line_id: PriceLineId,
     dark: bool,
     red_up: bool,
-    percentage_scale: bool,
+    dual_axis: bool,
     vwap_visible: bool,
     last_bar: Bar,
     last_vwap: Option<f64>,
@@ -119,6 +120,7 @@ impl IntradayTimeSharingView {
                 chart
                     .try_set_pane_scale_mode(&PaneId::Main, ValueScaleMode::Linear, cx)
                     .expect("set linear scale mode");
+                configure_dual_axis(chart, true, cx);
 
                 let added_vwap = indicators
                     .try_add_indicator(chart, Box::new(Vwap::new()), PaneId::Main, cx)
@@ -167,7 +169,7 @@ impl IntradayTimeSharingView {
             prev_close_line_id,
             dark,
             red_up,
-            percentage_scale: false,
+            dual_axis: true,
             vwap_visible: true,
             last_bar: initial_last,
             last_vwap,
@@ -224,20 +226,11 @@ impl IntradayTimeSharingView {
     }
 
     fn toggle_scale(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.percentage_scale = !self.percentage_scale;
-        let mode = if self.percentage_scale {
-            ValueScaleMode::Percentage
-        } else {
-            ValueScaleMode::Linear
-        };
+        self.dual_axis = !self.dual_axis;
+        let dual_axis = self.dual_axis;
         self.chart.update(cx, |chart, cx| {
             chart.batch(cx, |chart, cx| {
-                chart
-                    .try_set_pane_scale_base(&PaneId::Main, Some(PREV_CLOSE), cx)
-                    .expect("keep prev close base");
-                chart
-                    .try_set_pane_scale_mode(&PaneId::Main, mode, cx)
-                    .expect("switch scale mode");
+                configure_dual_axis(chart, dual_axis, cx);
             });
         });
         cx.notify();
@@ -353,10 +346,10 @@ impl Render for IntradayTimeSharingView {
             self.bar_count
         );
 
-        let scale_label = if self.percentage_scale {
-            "Scale: Chg %"
+        let scale_label = if self.dual_axis {
+            "Axis: Dual"
         } else {
-            "Scale: Price"
+            "Axis: Single"
         };
         let vwap_label = if self.vwap_visible {
             "VWAP: On"
@@ -473,7 +466,7 @@ impl Render for IntradayTimeSharingView {
                             .child(button(
                                 "toggle-scale",
                                 scale_label,
-                                self.percentage_scale,
+                                self.dual_axis,
                                 border.into(),
                                 active_bg.into(),
                                 text.into(),
@@ -526,6 +519,32 @@ impl Render for IntradayTimeSharingView {
                     .min_h_0()
                     .child(self.chart.clone()),
             )
+    }
+}
+
+fn configure_dual_axis(chart: &mut KLineChart, enabled: bool, cx: &mut Context<KLineChart>) {
+    if enabled {
+        chart
+            .try_ensure_pane_scale(&PaneId::Main, ValueScaleId::Left, cx)
+            .expect("ensure left scale");
+        chart
+            .try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, Some(PREV_CLOSE), cx)
+            .expect("set left prev close base");
+        chart
+            .try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Percentage,
+                cx,
+            )
+            .expect("set left percentage mode");
+        chart
+            .try_set_pane_left_scale_mirrored(&PaneId::Main, true, cx)
+            .expect("mirror left scale to right");
+    } else {
+        chart
+            .try_remove_pane_scale(&PaneId::Main, &ValueScaleId::Left, cx)
+            .expect("remove left scale");
     }
 }
 

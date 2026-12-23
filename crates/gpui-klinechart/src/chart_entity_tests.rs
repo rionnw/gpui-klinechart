@@ -3199,7 +3199,7 @@ fn entity_value_axis_width_hysteresis_and_dirty_check(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn entity_text_shape_cache_two_generation_keeps_hot_entries(cx: &mut TestAppContext) {
-    use crate::primitive::TextShapeCache;
+    use crate::render::TextShapeCache;
     use gpui_kit::{FontWeight, hsla};
 
     struct Dummy;
@@ -3484,28 +3484,23 @@ fn entity_time_tick_cache_hits_during_hover_sweep(cx: &mut TestAppContext) {
     let win: gpui_kit::AnyWindowHandle = handle.into();
     win.update(cx, |_, window, cx| {
         window.render_frame(cx);
-        let (misses_after_init, hits_after_init) = {
-            let cache = chart.read(cx).render_cache.borrow();
-            (
-                cache.time_ticks_scratch.cache_misses,
-                cache.time_ticks_scratch.cache_hits,
-            )
-        };
+        let (misses_after_init, hits_after_init) =
+            chart.read(cx).render_cache.time_tick_cache_stats();
         assert_eq!(misses_after_init, 1);
 
         for x in [120.0_f32, 200.0, 280.0, 360.0, 440.0] {
             window.pointer_move(point(px(x), px(220.0)), None, cx);
             window.render_frame(cx);
         }
-        let cache = chart.read(cx).render_cache.borrow();
+        let (misses_after_hover, hits_after_hover) =
+            chart.read(cx).render_cache.time_tick_cache_stats();
         assert_eq!(
-            cache.time_ticks_scratch.cache_misses, 1,
+            misses_after_hover, 1,
             "hover sweep must not recompute time ticks"
         );
         assert!(
-            cache.time_ticks_scratch.cache_hits >= hits_after_init + 5,
-            "expected >= 5 time tick cache hits, got {}",
-            cache.time_ticks_scratch.cache_hits
+            hits_after_hover >= hits_after_init + 5,
+            "expected >= 5 time tick cache hits, got {hits_after_hover}"
         );
     })
     .unwrap();
@@ -7649,5 +7644,606 @@ fn entity_primitive_layer_cached_and_paint_matches_hit_test_context(cx: &mut Tes
         assert_eq!(layer_calls_full.load(Ordering::Relaxed), 1);
         assert_eq!(paint_main.borrow().clone(), hit_main.borrow().clone());
         assert_eq!(paint_full.borrow().clone(), hit_full.borrow().clone());
+    });
+}
+
+#[gpui_kit::test]
+fn entity_chart_render_cache_reuses_text_shapes_and_frame_axis_widths(cx: &mut TestAppContext) {
+    use crate::PaneAxis;
+    use crate::render::{ChartFrame, ChartRenderCache, paint_chart_frame};
+    use crate::style::{ChartStyle, ValueFormat};
+    use gpui_kit::canvas;
+    use gpui_klinechart_core::{ChartModel, ValueScale, ValueScaleMode};
+    use std::cell::Cell;
+
+    let bars = demo_bars();
+    let mut model = ChartModel::default();
+    model.store_mut().try_replace_all(&bars).unwrap();
+    let _ = model.time_scale_mut().try_set_bar_spacing(8.0);
+    let _ = model.time_scale_mut().try_set_right_offset(1.0);
+    let right_scale = ValueScale::new(ValueScaleMode::Linear, 90.0, 120.0).unwrap();
+    let mut left_scale = ValueScale::new(ValueScaleMode::Percentage, 90.0, 120.0).unwrap();
+    left_scale.try_set_base(100.0).unwrap();
+    let axis = PaneAxis::new(PaneId::Main, right_scale, 1.0)
+        .with_left_scale(left_scale)
+        .with_left_value_format(Some(ValueFormat::Percent {
+            precision: 2,
+            min_move: 0.01,
+        }));
+    let style = ChartStyle::dark();
+    let cache = ChartRenderCache::new();
+    assert!(!cache.has_render_cache());
+    assert_eq!(cache.text_cache_len(), 0);
+    assert!(cache.cached_frame_right_axis_width().is_none());
+    assert!(cache.cached_frame_left_axis_width().is_none());
+
+    struct FrameHost {
+        model: ChartModel,
+        axis: PaneAxis,
+        style: ChartStyle,
+        cache: Rc<ChartRenderCache>,
+        style_rev: Cell<u64>,
+    }
+    impl Render for FrameHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let model = self.model.clone();
+            let axis = self.axis.clone();
+            let style = self.style.clone();
+            let cache = self.cache.clone();
+            let rev = self.style_rev.get();
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                        .with_cache(&cache, rev);
+                    paint_chart_frame(frame, bounds, window, cx);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let cache_rc = Rc::new(cache);
+    let host_cache = cache_rc.clone();
+    let handle = cx.open_window(size(px(800.0), px(480.0)), move |_, _| FrameHost {
+        model,
+        axis,
+        style,
+        cache: host_cache,
+        style_rev: Cell::new(0),
+    });
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(cache_rc.has_render_cache());
+        let text_len_first = cache_rc.text_cache_len();
+        let hits_first = cache_rc.text_cache_hits();
+        let misses_first = cache_rc.text_cache_misses();
+        let right_entry_first = cache_rc
+            .cached_frame_right_axis_width()
+            .expect("right axis width cached");
+        let left_entry_first = cache_rc
+            .cached_frame_left_axis_width()
+            .expect("left axis width cached");
+        assert!(text_len_first > 0);
+        assert!(right_entry_first.1 > 0.0);
+        assert!(left_entry_first.1 > 0.0);
+
+        // Second identical frame hits both TextShapeCache and cached axis widths.
+        window.render_frame(cx);
+        assert_eq!(cache_rc.text_cache_misses(), misses_first);
+        assert!(cache_rc.text_cache_hits() > hits_first);
+        assert_eq!(
+            cache_rc.cached_frame_right_axis_width(),
+            Some(right_entry_first)
+        );
+        assert_eq!(
+            cache_rc.cached_frame_left_axis_width(),
+            Some(left_entry_first)
+        );
+
+        // Clearing resets lazy render cache, text cache, and cached axis widths.
+        cache_rc.clear();
+        assert!(!cache_rc.has_render_cache());
+        assert_eq!(cache_rc.text_cache_len(), 0);
+        assert!(cache_rc.cached_frame_right_axis_width().is_none());
+        assert!(cache_rc.cached_frame_left_axis_width().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn entity_mirrored_dual_axis_syncs_drag_wheel_reset_and_left_axis_hit_pass(
+    cx: &mut TestAppContext,
+) {
+    use crate::ValueScaleId;
+    use crate::primitive::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+    use crate::style::ValueFormat;
+    use gpui_kit::App;
+    use gpui_klinechart_core::ValueScaleMode;
+    use std::cell::Cell;
+
+    struct LeftAxisProbe {
+        left_hits: Rc<Cell<usize>>,
+    }
+    impl Primitive for LeftAxisProbe {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            PrimitiveLayer::AboveSeries
+        }
+        fn hit_test(
+            &self,
+            pt: Point<Pixels>,
+            pass: PrimitiveHitPass,
+            ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            if pass != PrimitiveHitPass::LeftValueAxis {
+                return None;
+            }
+            let bounds = ctx.left_value_axis_bounds()?;
+            if bounds.contains(&pt) {
+                self.left_hits.set(self.left_hits.get() + 1);
+                Some(PrimitiveHit::new(
+                    "left-axis",
+                    Some(CursorStyle::PointingHand),
+                ))
+            } else {
+                None
+            }
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let left_hits = Rc::new(Cell::new(0));
+    let left_hits_probe = left_hits.clone();
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            assert_eq!(
+                c.try_ensure_pane_scale(&PaneId::Main, ValueScaleId::Right, cx),
+                Ok(())
+            );
+            assert_eq!(
+                c.try_ensure_pane_scale(&PaneId::Main, ValueScaleId::overlay("  "), cx),
+                Err(ChartError::InvalidScaleId)
+            );
+            assert_eq!(
+                c.try_remove_pane_scale(&PaneId::Main, &ValueScaleId::Right, cx),
+                Err(ChartError::CannotRemoveRightScale)
+            );
+            assert_eq!(
+                c.try_remove_pane_scale(&PaneId::Main, &ValueScaleId::Left, cx),
+                Err(ChartError::ValueScaleNotFound {
+                    pane: PaneId::Main,
+                    scale: ValueScaleId::Left,
+                })
+            );
+            c.try_set_pane_left_scale_mirrored(&PaneId::Main, true, cx)
+                .unwrap();
+            assert!(c.is_pane_left_scale_mirrored(&PaneId::Main));
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Percentage,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, Some(100.0), cx)
+                .unwrap();
+            c.try_set_pane_value_format_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                Some(ValueFormat::Percent {
+                    precision: 2,
+                    min_move: 0.01,
+                }),
+                cx,
+            )
+            .unwrap();
+            c.try_add_primitive(
+                Box::new(LeftAxisProbe {
+                    left_hits: left_hits_probe,
+                }),
+                cx,
+            )
+            .unwrap();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let (m, right_range, left_scale) = {
+            let c = chart.read(cx);
+            (
+                c.layout_metrics().unwrap(),
+                c.pane_scale_range(&PaneId::Main).unwrap(),
+                c.pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(left_scale.mode(), ValueScaleMode::Percentage);
+        assert!((left_scale.base() - 100.0).abs() < 1e-12);
+        assert!((left_scale.min() - right_range.0).abs() < 1e-12);
+        assert!((left_scale.max() - right_range.1).abs() < 1e-12);
+        let left_axis = m.left_value_axis_bounds.expect("left axis visible");
+        let right_axis = m.value_axis_bounds.expect("right axis visible");
+        let origin = chart_origin(window, &chart);
+
+        // Hit-test triggers PrimitiveHitPass::LeftValueAxis.
+        let left_mid_local = point(
+            left_axis.origin.x + left_axis.size.width * 0.5,
+            left_axis.origin.y + left_axis.size.height * 0.5,
+        );
+        let left_mid = origin + left_mid_local;
+        let hit = chart.read(cx).state.borrow().hit_test_primitives(left_mid);
+        assert_eq!(
+            hit.map(|(_, h)| h.part_id.into_owned()),
+            Some("left-axis".to_owned())
+        );
+        assert_eq!(left_hits.get(), 1);
+
+        // Drag Left axis -> both Right and Left update identically and exit auto_scale.
+        window.pointer_down(left_mid, MouseButton::Left, cx);
+        window.pointer_move(
+            point(left_mid.x, left_mid.y + px(40.0)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            point(left_mid.x, left_mid.y + px(40.0)),
+            MouseButton::Left,
+            cx,
+        );
+        window.render_frame(cx);
+        let (r_after_left_drag, l_after_left_drag, auto_after_drag) = {
+            let c = chart.read(cx);
+            let l = c
+                .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                .unwrap();
+            (
+                c.pane_scale_range(&PaneId::Main).unwrap(),
+                (l.min(), l.max()),
+                c.is_pane_auto_scale_enabled(&PaneId::Main),
+            )
+        };
+        assert_eq!(auto_after_drag, Some(false));
+        assert_ne!(r_after_left_drag, right_range);
+        assert!((r_after_left_drag.0 - l_after_left_drag.0).abs() < 1e-12);
+        assert!((r_after_left_drag.1 - l_after_left_drag.1).abs() < 1e-12);
+
+        // Wheel zoom on Right axis -> both Right and Left update identically.
+        let right_mid = origin
+            + point(
+                right_axis.origin.x + right_axis.size.width * 0.5,
+                right_axis.origin.y + right_axis.size.height * 0.5,
+            );
+        scroll_at(window, right_mid, 0.0, -30.0, cx);
+        let (r_after_right_wheel, l_after_right_wheel) = {
+            let c = chart.read(cx);
+            let l = c
+                .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                .unwrap();
+            (
+                c.pane_scale_range(&PaneId::Main).unwrap(),
+                (l.min(), l.max()),
+            )
+        };
+        assert_ne!(r_after_right_wheel, r_after_left_drag);
+        assert!((r_after_right_wheel.0 - l_after_right_wheel.0).abs() < 1e-12);
+        assert!((r_after_right_wheel.1 - l_after_right_wheel.1).abs() < 1e-12);
+
+        // Double-click Left axis resets both Right and Left back to auto_scale.
+        window.click_with_options(
+            "chart-host",
+            ClickOptions::new()
+                .with_offset(left_mid_local)
+                .with_count(2),
+            cx,
+        );
+        window.render_frame(cx);
+        let (r_reset, l_reset, auto_reset) = {
+            let c = chart.read(cx);
+            let l = c
+                .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+                .unwrap();
+            (
+                c.pane_scale_range(&PaneId::Main).unwrap(),
+                (l.min(), l.max()),
+                c.is_pane_auto_scale_enabled(&PaneId::Main),
+            )
+        };
+        assert_eq!(auto_reset, Some(true));
+        assert!((r_reset.0 - l_reset.0).abs() < 1e-12);
+        assert!((r_reset.1 - l_reset.1).abs() < 1e-12);
+        assert!((r_reset.0 - right_range.0).abs() < 1e-9);
+        assert!((r_reset.1 - right_range.1).abs() < 1e-9);
+
+        // Unmirror leaves Left pinned independently; explicit range on Right diverges.
+        chart.update(cx, |c, cx| {
+            c.try_set_pane_left_scale_mirrored(&PaneId::Main, false, cx)
+                .unwrap();
+            assert!(!c.is_pane_left_scale_mirrored(&PaneId::Main));
+            c.try_set_pane_range(&PaneId::Main, 50.0, 200.0, cx)
+                .unwrap();
+        });
+        let l_after_unmirror = chart
+            .read(cx)
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .unwrap();
+        assert!((l_after_unmirror.min() - r_reset.0).abs() < 1e-12);
+        assert!((l_after_unmirror.max() - r_reset.1).abs() < 1e-12);
+
+        // Removing Left clears the left axis strip cleanly.
+        chart.update(cx, |c, cx| {
+            c.try_remove_pane_scale(&PaneId::Main, &ValueScaleId::Left, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        assert!(
+            chart
+                .read(cx)
+                .layout_metrics()
+                .unwrap()
+                .left_value_axis_bounds
+                .is_none()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn entity_invalidate_primitives_refreshes_scope_layer_and_hit_testable(cx: &mut TestAppContext) {
+    use crate::primitive::{
+        Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer, PrimitivePaintContext,
+        PrimitiveScope,
+    };
+    use gpui_kit::App;
+
+    struct DynamicPrim {
+        scope: PrimitiveScope,
+        layer: PrimitiveLayer,
+        hit_testable: bool,
+        tag: &'static str,
+    }
+    impl Primitive for DynamicPrim {
+        fn scope(&self) -> PrimitiveScope {
+            self.scope.clone()
+        }
+        fn layer(&self) -> PrimitiveLayer {
+            self.layer
+        }
+        fn is_hit_testable(&self) -> bool {
+            self.hit_testable
+        }
+        fn hit_test(
+            &self,
+            _pt: Point<Pixels>,
+            pass: PrimitiveHitPass,
+            _ctx: &PrimitivePaintContext<'_>,
+        ) -> Option<PrimitiveHit> {
+            (pass == PrimitiveHitPass::Plot).then(|| PrimitiveHit::new(self.tag, None))
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let sub_pane = PaneId::named("sub");
+    let dynamic = Rc::new(RefCell::new(DynamicPrim {
+        scope: PrimitiveScope::Pane(PaneId::Main),
+        layer: PrimitiveLayer::BehindSeries,
+        hit_testable: false,
+        tag: "dynamic",
+    }));
+    let fixed_above = Rc::new(RefCell::new(DynamicPrim {
+        scope: PrimitiveScope::Pane(sub_pane.clone()),
+        layer: PrimitiveLayer::AboveSeries,
+        hit_testable: true,
+        tag: "fixed-above",
+    }));
+    let dyn_mount = dynamic.clone();
+    let fixed_mount = fixed_above.clone();
+    let sub_mount = sub_pane.clone();
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            c.try_ensure_pane(sub_mount, 0.5, cx).unwrap();
+            c.try_add_primitive(Box::new(fixed_mount), cx).unwrap();
+            c.try_add_primitive(Box::new(dyn_mount), cx).unwrap();
+        });
+        window.render_frame(cx);
+        let rects = chart.read(cx).pane_rects().unwrap();
+        let main_rect = rects.iter().find(|(id, _)| id.is_main()).unwrap().1;
+        let sub_rect = rects.iter().find(|(id, _)| *id == sub_pane).unwrap().1;
+        let main_mid = point(
+            main_rect.origin.x + main_rect.size.width * 0.5,
+            main_rect.origin.y + main_rect.size.height * 0.5,
+        );
+        let sub_mid = point(
+            sub_rect.origin.x + sub_rect.size.width * 0.5,
+            sub_rect.origin.y + sub_rect.size.height * 0.5,
+        );
+
+        // Initially dynamic is non-hit-testable on Main; fixed-above hits on sub.
+        assert!(
+            chart
+                .read(cx)
+                .state
+                .borrow()
+                .hit_test_primitives(main_mid)
+                .is_none()
+        );
+        assert_eq!(
+            chart
+                .read(cx)
+                .state
+                .borrow()
+                .hit_test_primitives(sub_mid)
+                .map(|(_, h)| h.part_id.into_owned()),
+            Some("fixed-above".to_owned())
+        );
+
+        // Flip hit_testable -> true, layer -> AboveCrosshair, scope -> sub_pane and invalidate.
+        {
+            let mut prim = dynamic.borrow_mut();
+            prim.hit_testable = true;
+            prim.layer = PrimitiveLayer::AboveCrosshair;
+            prim.scope = PrimitiveScope::Pane(sub_pane.clone());
+        }
+        chart.update(cx, |c, cx| {
+            c.invalidate_primitives(cx);
+        });
+        assert!(
+            chart
+                .read(cx)
+                .state
+                .borrow()
+                .hit_test_primitives(main_mid)
+                .is_none()
+        );
+        assert_eq!(
+            chart
+                .read(cx)
+                .state
+                .borrow()
+                .hit_test_primitives(sub_mid)
+                .map(|(_, h)| h.part_id.into_owned()),
+            Some("dynamic".to_owned())
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn entity_mirrored_left_projection_matches_right_when_right_has_bottom_inset(
+    cx: &mut TestAppContext,
+) {
+    use crate::ValueScaleId;
+    use crate::callbacks::{ChartHitRegion, PointerAction};
+    use crate::primitive::{Primitive, PrimitivePaintContext, PrimitiveScope};
+    use crate::style::{ChartStyle, LineStyle, SeriesStyle};
+    use gpui_kit::App;
+    use gpui_klinechart_core::ValueScaleMode;
+    use std::cell::Cell;
+
+    let prim_left_y = Rc::new(Cell::new(None::<f64>));
+    let prim_right_y = Rc::new(Cell::new(None::<f64>));
+    let prim_left_clone = prim_left_y.clone();
+    let prim_right_clone = prim_right_y.clone();
+
+    struct ProjProbe {
+        left_y: Rc<Cell<Option<f64>>>,
+        right_y: Rc<Cell<Option<f64>>>,
+    }
+    impl Primitive for ProjProbe {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+        fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {
+            self.right_y.set(ctx.value_to_y(50.0));
+            self.left_y
+                .set(ctx.value_to_y_on(&ValueScaleId::Left, 50.0));
+        }
+    }
+
+    let bars = demo_bars();
+    let mut main_series = ValueSeries::non_negative();
+    let pts: Vec<(i64, Option<f64>)> = bars
+        .iter()
+        .map(|b| (b.timestamp, Some((b.close - 100.0).max(0.0) * 10.0)))
+        .collect();
+    main_series.try_replace_all(&pts).unwrap();
+
+    let captured_event_val = Rc::new(Cell::new(None::<f64>));
+    let captured_ev_clone = captured_event_val.clone();
+    let harness = open_chart(cx);
+    with_window(cx, &harness, |window, cx, chart| {
+        chart.update(cx, |c, cx| {
+            let mut opts = c.options();
+            opts.emit_pointer_move_events = true;
+            c.try_set_options(opts, cx).unwrap();
+            c.try_set_main_series(
+                main_series,
+                SeriesStyle::Line(LineStyle::default()),
+                0.1,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_left_scale_mirrored(&PaneId::Main, true, cx)
+                .unwrap();
+            c.try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Percentage,
+                cx,
+            )
+            .unwrap();
+            c.try_set_pane_scale_base_for(&PaneId::Main, &ValueScaleId::Left, Some(50.0), cx)
+                .unwrap();
+            c.try_add_primitive(
+                Box::new(ProjProbe {
+                    left_y: prim_left_clone,
+                    right_y: prim_right_clone,
+                }),
+                cx,
+            )
+            .unwrap();
+            c.set_on_pointer_event(Some(Rc::new(move |pe| {
+                if pe.region == ChartHitRegion::LeftValueAxis
+                    && let Some(proj) = pe.value_projection
+                {
+                    captured_ev_clone.set(proj.value_to_y(50.0));
+                }
+                PointerAction::Propagate
+            })));
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Sanity: Right really has a non-zero bottom_inset (non-negative Linear with min == 0.0).
+        let (inset, metrics) = {
+            let c = chart.read(cx);
+            let m = c.layout_metrics().unwrap();
+            let main_rect = m.pane_rect(&PaneId::Main).unwrap();
+            let state = c.state.borrow();
+            let (_, inset) = state.panes[0].scale_effective_height_and_inset(
+                &ValueScaleId::Right,
+                &state.model,
+                state.main_series_style,
+                state.main_series_visible,
+                f32::from(main_rect.size.height) as f64,
+                ChartStyle::dark().label_font_size,
+            );
+            (inset, m)
+        };
+        assert!(
+            inset > 0.0,
+            "expected non-zero bottom_inset on Right, got {inset}"
+        );
+
+        let right_y = prim_right_y.get().expect("right y");
+        let left_y = prim_left_y.get().expect("left y");
+        assert!(
+            (right_y - left_y).abs() < 1e-9,
+            "PrimitivePaintContext Left ({left_y}) must match Right ({right_y})"
+        );
+
+        let left_axis = metrics.left_value_axis_bounds.expect("left axis");
+        let origin = chart_origin(window, &chart);
+        let probe = origin
+            + point(
+                left_axis.origin.x + left_axis.size.width * 0.5,
+                left_axis.origin.y + left_axis.size.height * 0.5,
+            );
+        window.pointer_move(probe, None, cx);
+        window.render_frame(cx);
+
+        let event_y = captured_event_val
+            .get()
+            .expect("ChartPointerEvent projection on LeftValueAxis");
+        assert!(
+            (event_y - right_y).abs() < 1e-9,
+            "ChartPointerEvent Left projection ({event_y}) must match Right ({right_y})"
+        );
     });
 }

@@ -6,9 +6,10 @@ use gpui_kit::{App, Bounds, ContentMask, Window, point, px, size};
 
 use crate::pane::main_pane_last_value;
 use crate::primitive::{
-    PrimitiveLayer, PrimitivePaintContext, VALUE_AXIS_TAG_GAP, ValueAxisTagScratch,
-    last_price_tag_height, value_axis_tag_height,
+    PrimitiveLayer, PrimitivePaintContext, TextShaper, VALUE_AXIS_TAG_GAP, last_price_tag_height,
+    value_axis_tag_height,
 };
+use crate::runtime::axis_tags::ValueAxisTagScratch;
 use crate::runtime::overlay::{build_fullstack_primitive_context, build_pane_primitive_context};
 
 use super::context::{RenderContext, ResolvedPane};
@@ -64,7 +65,7 @@ fn build_fullstack_context<'a>(
         visible,
         ctx.sf,
         primary.value_step,
-        ctx.text_cache,
+        ctx.text_cache.map(|c| c as &dyn TextShaper),
         ctx.main_series_style,
         ctx.main_series_visible,
         ctx.resolved_crosshair,
@@ -98,7 +99,7 @@ fn build_pane_context<'a>(
         visible,
         ctx.sf,
         resolved.value_step,
-        ctx.text_cache,
+        ctx.text_cache.map(|c| c as &dyn TextShaper),
         ctx.main_series_style,
         ctx.main_series_visible,
         ctx.resolved_crosshair,

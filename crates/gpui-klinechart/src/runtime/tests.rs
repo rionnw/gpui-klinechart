@@ -2788,6 +2788,7 @@ fn primitive_v2_hit_test_mirrors_11_stage_draw_order_and_autoscale() {
             let matched = match pass {
                 PrimitiveHitPass::Plot => self.accept_plot,
                 PrimitiveHitPass::ValueAxis => self.accept_price_axis,
+                PrimitiveHitPass::LeftValueAxis => false,
                 PrimitiveHitPass::TimeAxis => self.accept_time_axis,
             };
             matched.then(|| PrimitiveHit::new(self.name, Some(CursorStyle::PointingHand)))
@@ -5228,4 +5229,183 @@ fn primitive_layer_cached_once_at_registration_for_hit_test() {
         assert!(runtime.hit_test_primitives(mid).is_some());
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn sync_panes_retains_pinned_and_mirrored_secondary_scales() {
+    use crate::pane::ValueScaleId;
+
+    let mut runtime = ChartRuntime::new();
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.08).unwrap();
+
+    // Unpinned overlay scale bound to a series is removed when series is removed.
+    let sid = runtime
+        .try_add_series_on_scale(
+            PaneId::Main,
+            ValueScaleId::overlay("temp"),
+            sma2_series(&bars),
+            SeriesAppearance::ThemeLine {
+                palette_slot: 0,
+                overrides: LineStyleOverrides::default(),
+            },
+        )
+        .unwrap();
+    // Pinned overlay scale survives with zero series.
+    runtime
+        .try_ensure_pane_scale(&PaneId::Main, ValueScaleId::overlay("pinned"))
+        .unwrap();
+    // Mirrored Left scale survives with zero series.
+    runtime
+        .try_set_pane_left_scale_mirrored(&PaneId::Main, true)
+        .unwrap();
+
+    // Rejects removing a scale still referenced by an external series.
+    assert_eq!(
+        runtime.try_remove_pane_scale(&PaneId::Main, &ValueScaleId::overlay("temp")),
+        Err(ChartError::ValueScaleInUse {
+            pane: PaneId::Main,
+            scale: ValueScaleId::overlay("temp"),
+            series_count: 1,
+        })
+    );
+
+    runtime.try_remove_series(sid).unwrap();
+    assert!(
+        runtime
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::overlay("temp"))
+            .is_none()
+    );
+    assert!(
+        runtime
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::overlay("pinned"))
+            .is_some()
+    );
+    assert!(
+        runtime
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .is_some()
+    );
+    assert!(runtime.is_pane_left_scale_mirrored(&PaneId::Main));
+}
+
+#[test]
+fn mirrored_left_scale_rejects_log_non_positive_and_mirrors_autoscale_primitives() {
+    use crate::pane::ValueScaleId;
+    use crate::primitive::{Primitive, PrimitivePaintContext, PrimitiveScope};
+    use gpui_kit::{App, Bounds, Window, point, px, size};
+    use std::ops::Range;
+
+    struct BoundsPrim;
+    impl Primitive for BoundsPrim {
+        fn scope(&self) -> PrimitiveScope {
+            PrimitiveScope::Pane(PaneId::Main)
+        }
+        fn autoscale_info(
+            &self,
+            _model: &ChartModel,
+            _visible_range: Range<usize>,
+        ) -> Option<(f64, f64)> {
+            Some((-10.0, 250.0))
+        }
+        fn paint_plot(&self, _ctx: &PrimitivePaintContext<'_>, _w: &mut Window, _cx: &mut App) {}
+    }
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.08).unwrap();
+    runtime.try_add_primitive(Box::new(BoundsPrim)).unwrap();
+    runtime
+        .try_set_pane_left_scale_mirrored(&PaneId::Main, true)
+        .unwrap();
+
+    // Right's fitted range includes BoundsPrim (-10..250) and Left mirrors it exactly.
+    let right = runtime.pane_scale_range(&PaneId::Main).unwrap();
+    let left = runtime
+        .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+        .unwrap();
+    assert!(right.0 <= -10.0 && right.1 >= 250.0);
+    assert!((left.min() - right.0).abs() < 1e-12);
+    assert!((left.max() - right.1).abs() < 1e-12);
+
+    // Switching mirrored Left to Logarithmic fails atomically when Right has min <= 0.
+    assert!(
+        runtime
+            .try_set_pane_scale_mode_for(
+                &PaneId::Main,
+                &ValueScaleId::Left,
+                ValueScaleMode::Logarithmic,
+            )
+            .is_err()
+    );
+    let left_after = runtime
+        .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+        .unwrap();
+    assert_eq!(left_after.mode(), ValueScaleMode::Linear);
+    assert!((left_after.min() - right.0).abs() < 1e-12);
+}
+
+#[test]
+fn mirrored_log_left_rejects_non_positive_manual_and_preserves_autoscale_flag() {
+    use crate::interaction::AxisDragSnapshot;
+    use crate::pane::ValueScaleId;
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut runtime = ChartRuntime::new();
+    runtime.set_bounds(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(800.0), px(600.0)),
+    ));
+    let bars: Vec<Bar> = (0..10).map(|i| bar(i * 60, 100.0 + i as f64)).collect();
+    runtime.try_set_bars(&bars, 0.08).unwrap();
+    runtime
+        .try_set_pane_left_scale_mirrored(&PaneId::Main, true)
+        .unwrap();
+    runtime
+        .try_set_pane_scale_mode_for(
+            &PaneId::Main,
+            &ValueScaleId::Left,
+            ValueScaleMode::Logarithmic,
+        )
+        .unwrap();
+
+    // Put Right in a tight positive range and verify zoom/scale/pan to <= 0 fail atomically.
+    runtime
+        .try_set_pane_scale_range_for(&PaneId::Main, &ValueScaleId::Right, 1.0, 10.0)
+        .unwrap();
+    let saved = runtime.pane_scale_range(&PaneId::Main).unwrap();
+    assert!(!runtime.zoom_pane_scale(0, &ValueScaleId::Right, 5.0));
+    assert_eq!(runtime.pane_scale_range(&PaneId::Main), Some(saved));
+    assert_eq!(
+        runtime
+            .pane_scale_for(&PaneId::Main, &ValueScaleId::Left)
+            .map(|s| (s.min(), s.max())),
+        Some(saved)
+    );
+
+    assert!(!runtime.scale_pane_value_to(0, &ValueScaleId::Right, 200.0, 1.0, 10.0, 480.0));
+    assert_eq!(runtime.pane_scale_range(&PaneId::Main), Some(saved));
+
+    let snap = AxisDragSnapshot {
+        start_y: 100.0,
+        min: 1.0,
+        max: 10.0,
+    };
+    assert!(!runtime.pan_pane_value_from_snapshot(0, snap, -300.0));
+    assert_eq!(runtime.pane_scale_range(&PaneId::Main), Some(saved));
+
+    // When autoscale pushes Right to <= 0, sync_mirrored_left_from_right leaves Left's range
+    // and auto_scale consistent (does NOT flip Left's auto_scale to true).
+    runtime.panes[0].scale.try_set_range(-5.0, 10.0).unwrap();
+    runtime.panes[0].auto_scale = true;
+    assert!(!runtime.sync_mirrored_left_from_right(0));
+    let left_sec = runtime.panes[0]
+        .secondary_scale(&ValueScaleId::Left)
+        .unwrap();
+    assert_eq!((left_sec.scale.min(), left_sec.scale.max()), saved);
+    assert!(!left_sec.auto_scale);
 }

@@ -1,6 +1,7 @@
 //! Pure Layer-1 value and timestamp label formatting helpers plus axis tick
 //! spacing metrics shared across `primitive`, `runtime`, and `render`.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gpui_klinechart_core::{TimeTickWeight, ValueScaleMode, civil_time_parts};
@@ -155,6 +156,37 @@ pub(crate) fn format_time_label(timestamp: i64, style: &ChartStyle) -> String {
             } else {
                 format!("{hour:02}:{minute:02}")
             }
+        }
+    }
+}
+
+pub(crate) fn hash_value_format<H: Hasher>(format: &Option<ValueFormat>, hasher: &mut H) {
+    match format {
+        None => 0u8.hash(hasher),
+        Some(ValueFormat::Decimal {
+            precision,
+            min_move,
+        }) => {
+            (1u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Compact {
+            precision,
+            min_move,
+        }) => {
+            (2u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Percent {
+            precision,
+            min_move,
+        }) => {
+            (3u8, *precision, min_move.to_bits()).hash(hasher);
+        }
+        Some(ValueFormat::Custom {
+            min_move,
+            formatter,
+        }) => {
+            let addr = Arc::as_ptr(formatter) as *const () as usize;
+            (4u8, min_move.to_bits(), addr).hash(hasher);
         }
     }
 }

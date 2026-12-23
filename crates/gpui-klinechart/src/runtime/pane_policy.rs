@@ -80,23 +80,7 @@ impl ChartRuntime {
         slot: usize,
         scale: &ValueScaleId,
     ) -> Option<(f64, Option<f64>)> {
-        let axis = self.panes.get(slot)?;
-        let (mode, all_nn, has_hist, baseline) = if scale.is_right() {
-            (
-                axis.scale.mode(),
-                axis.all_non_negative,
-                axis.has_histogram,
-                axis.baseline,
-            )
-        } else {
-            let sec = axis.secondary_scale(scale)?;
-            (
-                sec.scale.mode(),
-                sec.all_non_negative,
-                sec.has_histogram,
-                sec.baseline,
-            )
-        };
+        let (mode, all_nn, has_hist, baseline) = self.panes.get(slot)?.scale_policy_for(scale)?;
         if mode != ValueScaleMode::Linear {
             return None;
         }
@@ -107,6 +91,40 @@ impl ChartRuntime {
         } else {
             None
         }
+    }
+
+    pub(crate) fn sync_mirrored_left_from_right(&mut self, slot: usize) -> bool {
+        let Some(axis) = self.panes.get_mut(slot) else {
+            return false;
+        };
+        let right_min = axis.scale.min();
+        let right_max = axis.scale.max();
+        let right_auto = axis.auto_scale;
+        let Some(sec) = axis.secondary_scale_mut(&ValueScaleId::Left) else {
+            return false;
+        };
+        if !sec.mirrored_to_right {
+            return false;
+        }
+        let range_changed =
+            (sec.scale.min() - right_min).abs() > 0.0 || (sec.scale.max() - right_max).abs() > 0.0;
+        let mut applied = false;
+        if range_changed {
+            if sec.scale.try_set_range(right_min, right_max).is_ok() {
+                applied = true;
+            } else {
+                // Keep Left's auto_scale consistent with its unchanged range.
+                return false;
+            }
+        }
+        let auto_changed = sec.auto_scale != right_auto;
+        if auto_changed {
+            sec.auto_scale = right_auto;
+        }
+        if applied || auto_changed {
+            self.left_axis_width_sig = None;
+        }
+        applied
     }
 
     pub(crate) fn refresh_pane_policies(&mut self) {
@@ -151,24 +169,14 @@ impl ChartRuntime {
         slot: usize,
         scale: &ValueScaleId,
     ) -> Option<&mut ValueScale> {
-        let axis = self.panes.get_mut(slot)?;
-        if scale.is_right() {
-            Some(&mut axis.scale)
-        } else {
-            axis.secondary_scale_mut(scale).map(|sec| &mut sec.scale)
-        }
+        self.panes.get_mut(slot)?.scale_mut_for(scale)
     }
 
     pub(crate) fn is_pane_scale_auto_enabled(&self, slot: usize, scale: &ValueScaleId) -> bool {
-        let Some(axis) = self.panes.get(slot) else {
-            return false;
-        };
-        if scale.is_right() {
-            axis.auto_scale
-        } else {
-            axis.secondary_scale(scale)
-                .is_some_and(|sec| sec.auto_scale)
-        }
+        self.panes
+            .get(slot)
+            .and_then(|axis| axis.scale_auto_for(scale))
+            .unwrap_or(false)
     }
 
     pub(crate) fn try_set_pane_range_by_slot(&mut self, slot: usize, min: f64, max: f64) -> bool {
@@ -185,7 +193,18 @@ impl ChartRuntime {
         let Some(axis) = self.panes.get_mut(slot) else {
             return false;
         };
-        if scale.is_right() {
+        let target_is_right =
+            scale.is_right() || (scale.is_left() && axis.is_left_scale_mirrored());
+        let ok = if target_is_right {
+            if let Some(left) = axis
+                .secondary_scale(&ValueScaleId::Left)
+                .filter(|sec| sec.mirrored_to_right)
+            {
+                let mut probe = left.scale.clone();
+                if probe.try_set_range(min, max).is_err() {
+                    return false;
+                }
+            }
             if axis.scale.try_set_range(min, max).is_ok() {
                 axis.auto_scale = false;
                 true
@@ -199,7 +218,11 @@ impl ChartRuntime {
             true
         } else {
             false
+        };
+        if ok && target_is_right {
+            let _ = self.sync_mirrored_left_from_right(slot);
         }
+        ok
     }
 
     pub(crate) fn pane_weight(&self, slot: usize) -> Option<f64> {
@@ -233,19 +256,29 @@ impl ChartRuntime {
         if !factor.is_finite() || factor <= 0.0 {
             return false;
         }
-        let Some((min, max)) = self.pane_axis_range_for(slot, scale) else {
+        let target = if scale.is_left()
+            && self
+                .panes
+                .get(slot)
+                .is_some_and(crate::pane::PaneAxis::is_left_scale_mirrored)
+        {
+            &ValueScaleId::Right
+        } else {
+            scale
+        };
+        let Some((min, max)) = self.pane_axis_range_for(slot, target) else {
             return false;
         };
-        let next = match self.pane_scale_policy_for(slot, scale) {
+        let next = match self.pane_scale_policy_for(slot, target) {
             Some((pivot, floor)) => scaled_range_anchored(min, max, pivot, floor, factor),
             None => self
-                .pane_scale_ref(slot, scale)
+                .pane_scale_ref(slot, target)
                 .and_then(|s| s.scaled_range_around_center(min, max, factor)),
         };
         let Some((next_min, next_max)) = next else {
             return false;
         };
-        self.try_set_pane_range_by_slot_for(slot, scale, next_min, next_max)
+        self.try_set_pane_range_by_slot_for(slot, target, next_min, next_max)
     }
 
     pub(crate) fn pane_padding(&self, slot: usize) -> f64 {
@@ -253,16 +286,9 @@ impl ChartRuntime {
     }
 
     pub(crate) fn pane_scale_padding(&self, slot: usize, scale: &ValueScaleId) -> f64 {
-        let Some(axis) = self.panes.get(slot) else {
-            return self.value_padding;
-        };
-        if scale.is_right() {
-            axis.padding_fraction.unwrap_or(self.value_padding)
-        } else {
-            axis.secondary_scale(scale)
-                .and_then(|sec| sec.padding_fraction)
-                .unwrap_or(self.value_padding)
-        }
+        self.panes.get(slot).map_or(self.value_padding, |axis| {
+            axis.scale_padding_for(scale, self.value_padding)
+        })
     }
 
     #[cfg(test)]
@@ -292,18 +318,28 @@ impl ChartRuntime {
         let current_inv = (plot_h - current_rel).max(0.0);
         let h_pad = plot_h.max(1.0) * 0.2;
         let coeff = ((start_inv + h_pad) / (current_inv + h_pad)).clamp(0.1, 20.0);
-        let next = match self.pane_scale_policy_for(slot, scale) {
+        let target = if scale.is_left()
+            && self
+                .panes
+                .get(slot)
+                .is_some_and(crate::pane::PaneAxis::is_left_scale_mirrored)
+        {
+            &ValueScaleId::Right
+        } else {
+            scale
+        };
+        let next = match self.pane_scale_policy_for(slot, target) {
             Some((pivot, floor)) => {
                 scaled_range_anchored(snapshot_min, snapshot_max, pivot, floor, coeff)
             }
             None => self
-                .pane_scale_ref(slot, scale)
+                .pane_scale_ref(slot, target)
                 .and_then(|s| s.scaled_range_around_center(snapshot_min, snapshot_max, coeff)),
         };
         let Some((min, max)) = next else {
             return false;
         };
-        self.try_set_pane_range_by_slot_for(slot, scale, min, max)
+        self.try_set_pane_range_by_slot_for(slot, target, min, max)
     }
 
     pub(crate) fn pan_pane_value_from_snapshot(
@@ -408,18 +444,25 @@ impl ChartRuntime {
     }
 
     pub(crate) fn reset_pane_scale_for(&mut self, slot: usize, scale: &ValueScaleId) {
-        let padding = self.pane_scale_padding(slot, scale);
         let Some(axis) = self.panes.get_mut(slot) else {
             return;
         };
-        if scale.is_right() {
+        let target_is_right =
+            scale.is_right() || (scale.is_left() && axis.is_left_scale_mirrored());
+        let fit_scale = if target_is_right {
             axis.auto_scale = true;
+            &ValueScaleId::Right
         } else if let Some(sec) = axis.secondary_scale_mut(scale) {
             sec.auto_scale = true;
+            scale
         } else {
             return;
+        };
+        let padding = self.pane_scale_padding(slot, fit_scale);
+        let _ = self.fit_pane_scale(slot, fit_scale, padding);
+        if target_is_right {
+            let _ = self.sync_mirrored_left_from_right(slot);
         }
-        let _ = self.fit_pane_scale(slot, scale, padding);
     }
 
     /// Fits one specific `(slot, scale)` pair. Preserves existing scale on error.
@@ -429,7 +472,13 @@ impl ChartRuntime {
         scale_id: &ValueScaleId,
         padding_fraction: f64,
     ) -> Result<bool, ChartError> {
-        if scale_id.is_right() {
+        if scale_id.is_right()
+            || (scale_id.is_left()
+                && self
+                    .panes
+                    .get(slot)
+                    .is_some_and(crate::pane::PaneAxis::is_left_scale_mirrored))
+        {
             return self.fit_pane_slot(slot, padding_fraction);
         }
         let range = self.autoscale_bar_range();
@@ -568,9 +617,11 @@ impl ChartRuntime {
             let scale = &mut self.panes[slot].scale;
             if (low != scale.min() || high != scale.max()) && scale.try_set_range(low, high).is_ok()
             {
-                return Ok((scale.min(), scale.max()) != previous);
+                let _ = self.sync_mirrored_left_from_right(slot);
+                return Ok((self.panes[slot].scale.min(), self.panes[slot].scale.max()) != previous);
             }
         }
+        let _ = self.sync_mirrored_left_from_right(slot);
         Ok(false)
     }
 
@@ -848,6 +899,7 @@ impl ChartRuntime {
             );
         }
         self.panes[main_slot].scale.try_set_range(low, high)?;
+        let _ = self.sync_mirrored_left_from_right(main_slot);
         Ok((
             self.panes[main_slot].scale.min(),
             self.panes[main_slot].scale.max(),
@@ -1030,25 +1082,33 @@ impl ChartRuntime {
                 }
             }
         }
-        // Fit all secondary (`Left` / `Overlay`) scales independently across every pane.
-        if !range.is_empty() {
-            for slot in 0..self.panes.len() {
-                let sec_count = self.panes[slot].extra_scales.len();
-                for sec_idx in 0..sec_count {
-                    let (scale_id, auto_scale, sec_padding) = {
-                        let sec = &self.panes[slot].extra_scales[sec_idx];
-                        (sec.id.clone(), sec.auto_scale, sec.padding_fraction)
-                    };
-                    if !auto_scale {
-                        continue;
-                    }
-                    let padding = override_padding
-                        .or(sec_padding)
-                        .unwrap_or(self.value_padding);
-                    changed |= self
-                        .fit_pane_scale(slot, &scale_id, padding)
-                        .unwrap_or(false);
+        // Fit all secondary (`Left` / `Overlay`) scales independently across every pane,
+        // and mirror `Right` -> `Left` on panes with `mirrored_to_right`.
+        for slot in 0..self.panes.len() {
+            changed |= self.sync_mirrored_left_from_right(slot);
+            if range.is_empty() {
+                continue;
+            }
+            let sec_count = self.panes[slot].extra_scales.len();
+            for sec_idx in 0..sec_count {
+                let (scale_id, auto_scale, sec_padding, mirrored) = {
+                    let sec = &self.panes[slot].extra_scales[sec_idx];
+                    (
+                        sec.id.clone(),
+                        sec.auto_scale,
+                        sec.padding_fraction,
+                        sec.mirrored_to_right,
+                    )
+                };
+                if mirrored || !auto_scale {
+                    continue;
                 }
+                let padding = override_padding
+                    .or(sec_padding)
+                    .unwrap_or(self.value_padding);
+                changed |= self
+                    .fit_pane_scale(slot, &scale_id, padding)
+                    .unwrap_or(false);
             }
         }
         changed

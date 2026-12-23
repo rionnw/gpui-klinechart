@@ -18,7 +18,8 @@ pub use color::Color;
 pub use error::StyleError;
 pub use format::TimeZoneOffsetResolver;
 pub(crate) use format::{
-    format_pane_label, format_time_label, format_time_tick_label, value_tick_metrics,
+    format_pane_label, format_time_label, format_time_tick_label, hash_value_format,
+    value_tick_metrics,
 };
 pub use histogram::{HistogramColorMode, HistogramStyle, HistogramStyleOverrides};
 pub use line::{LinePattern, LineStyle, LineStyleOverrides, LineType, PointShape};

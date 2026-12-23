@@ -359,7 +359,9 @@ impl LegendPrimitive {
             main_series_visible: ctx.is_main_series_visible(),
             ohlc_primary: matches!(
                 ctx.main_series_style(),
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar
+                MainSeriesStyle::Candlestick
+                    | MainSeriesStyle::HollowCandlestick
+                    | MainSeriesStyle::OhlcBar
             ),
             meta_hash: hasher.finish(),
         }
@@ -492,12 +494,10 @@ impl LegendPrimitive {
     /// buttons on series items with a [`SeriesId`].
     ///
     /// Defaults to `false` so passive legends never intercept plot clicks.
-    /// Because `KLineChart` caches [`Primitive::is_hit_testable`] when a
-    /// primitive is mounted via `try_add_primitive` (and
-    /// `invalidate_primitives()` does not refresh that cached flag), call
-    /// `set_interactive(true)` **before** mounting to opt in to hit-testing;
-    /// toggling `false -> true` after mount requires removing and re-adding the
-    /// primitive. It may still be toggled off and back on at runtime afterwards.
+    /// `KLineChart` caches [`Primitive::is_hit_testable`] at mount time and
+    /// refreshes it on [`gpui_klinechart::KLineChart::invalidate_primitives`],
+    /// so call `invalidate_primitives` after changing this flag on a mounted
+    /// legend.
     ///
     /// When `true`, hidden series remain rendered dimmed so users can click
     /// toggle to show them again.
@@ -1106,7 +1106,9 @@ impl LegendPrimitive {
         if !model.is_scalar_main()
             && matches!(
                 style,
-                MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar
+                MainSeriesStyle::Candlestick
+                    | MainSeriesStyle::HollowCandlestick
+                    | MainSeriesStyle::OhlcBar
             )
         {
             let Some(bar) = model.view_bar(idx) else {
@@ -1813,6 +1815,127 @@ mod tests {
             captured[0],
             *captured.last().unwrap(),
             "toggling tabular_nums must change LegendPrimitive::cache_key"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hollow_candlestick_displays_ohlc_and_sets_ohlc_cache_key(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas};
+        use gpui_klinechart::core::{Bar, ChartModel};
+        use gpui_klinechart::{
+            ChartFrame, ChartStyle, MainSeriesStyle, PaneAxis, PaneId, Primitive,
+            PrimitivePaintContext, PrimitiveScope, paint_chart_frame,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Probe {
+            inner: LegendPrimitive,
+            ohlc_key: Rc<RefCell<Option<bool>>>,
+            labels: Rc<RefCell<Vec<String>>>,
+        }
+        impl Primitive for Probe {
+            fn scope(&self) -> PrimitiveScope {
+                self.inner.scope()
+            }
+            fn paint_plot(
+                &self,
+                ctx: &PrimitivePaintContext<'_>,
+                window: &mut Window,
+                _cx: &mut App,
+            ) {
+                let key = self.inner.cache_key(ctx);
+                *self.ohlc_key.borrow_mut() = Some(key.ohlc_primary);
+                let mut items = Vec::new();
+                let muted = ctx.palette().muted_text;
+                let text = ctx.palette().text;
+                let up = ctx.palette().up_candle;
+                let down = ctx.palette().down_candle;
+                self.inner.collect_primary_items(
+                    ctx,
+                    Some(window),
+                    0,
+                    muted,
+                    text,
+                    up,
+                    down,
+                    &mut items,
+                );
+                *self.labels.borrow_mut() = items
+                    .into_iter()
+                    .filter_map(|item| item.label.map(|s| s.text.to_string()))
+                    .collect();
+            }
+        }
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[Bar::new(1_000, 100.0, 110.0, 95.0, 105.0, 500.0).unwrap()])
+            .unwrap();
+        let ohlc_key = Rc::new(RefCell::new(None));
+        let labels = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(Probe {
+            inner: LegendPrimitive::new(),
+            ohlc_key: ohlc_key.clone(),
+            labels: labels.clone(),
+        });
+
+        struct Host {
+            model: ChartModel,
+            probe: Rc<Probe>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let model = self.model.clone();
+                let probe = self.probe.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let scale = gpui_klinechart::core::ValueScale::new(
+                            gpui_klinechart::core::ValueScaleMode::Linear,
+                            90.0,
+                            120.0,
+                        )
+                        .unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame =
+                            gpui_klinechart::PrimitiveFrame::new(&scope, probe.as_ref());
+                        let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                            .with_main_series_style(MainSeriesStyle::HollowCandlestick)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                model,
+                probe,
+            })
+            .into();
+        win.update(cx, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert_eq!(*ohlc_key.borrow(), Some(true));
+        let got = labels.borrow().clone();
+        assert!(
+            ["O", "H", "L", "C"]
+                .iter()
+                .all(|lbl| got.iter().any(|g| g == lbl)),
+            "expected O/H/L/C labels for HollowCandlestick, got {got:?}"
         );
     }
 }

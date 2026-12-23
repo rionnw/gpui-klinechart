@@ -257,7 +257,11 @@ fn find_visible_extremes(
             return (None, None);
         }
         match ctx.main_series_style() {
-            MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar if !model.is_scalar_main() => {
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar
+                if !model.is_scalar_main() =>
+            {
                 for view_index in visible {
                     if let Some(bar) = model.view_bar(view_index) {
                         consider_high(view_index, bar.high);
@@ -609,5 +613,89 @@ mod tests {
             ext.autoscale_margins(&model, 0..10, &style, false),
             (0.0, 0.0)
         );
+    }
+
+    #[gpui_kit::test]
+    fn extremes_uses_bar_high_low_for_hollow_candlestick(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas};
+        use gpui_klinechart::core::{Bar, ValueScale, ValueScaleMode};
+        use gpui_klinechart::{
+            ChartFrame, MainSeriesStyle, PaneAxis, PrimitiveFrame, paint_chart_frame,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[
+                Bar::new(1_000, 100.0, 125.0, 80.0, 105.0, 10.0).unwrap(),
+                Bar::new(2_000, 105.0, 112.0, 98.0, 108.0, 12.0).unwrap(),
+            ])
+            .unwrap();
+        let captured = Rc::new(RefCell::new(None));
+        let cap_probe = captured.clone();
+
+        type ExtremesCapture = Rc<RefCell<Option<(Option<f64>, Option<f64>)>>>;
+        struct Probe(ExtremesCapture);
+        impl Primitive for Probe {
+            fn scope(&self) -> PrimitiveScope {
+                PrimitiveScope::Pane(PaneId::Main)
+            }
+            fn paint_plot(
+                &self,
+                ctx: &PrimitivePaintContext<'_>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) {
+                let (hi, lo) = find_visible_extremes(ctx);
+                *self.0.borrow_mut() = Some((hi.map(|v| v.value), lo.map(|v| v.value)));
+            }
+        }
+
+        struct Host {
+            model: ChartModel,
+            probe: Rc<Probe>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let model = self.model.clone();
+                let probe = self.probe.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let scale = ValueScale::new(ValueScaleMode::Linear, 70.0, 130.0).unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame = PrimitiveFrame::new(&scope, probe.as_ref());
+                        let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                            .with_main_series_style(MainSeriesStyle::HollowCandlestick)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let probe = Rc::new(Probe(cap_probe));
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                model,
+                probe,
+            })
+            .into();
+        win.update(cx, |_, window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert_eq!(*captured.borrow(), Some((Some(125.0), Some(80.0))));
     }
 }

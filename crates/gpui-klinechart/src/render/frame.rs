@@ -1,12 +1,10 @@
-use std::cell::RefCell;
-
 use gpui_klinechart_core::ChartModel;
 
 use crate::options::{CrosshairMode, PinnedCrosshair};
 use crate::pane::PaneAxis;
 use crate::style::{BarColorOverride, ChartStyle, MainSeriesStyle};
 
-use super::cache::{RenderCache, TextShapeCache};
+use super::cache::ChartRenderCache;
 use super::context::{PrimitiveFrame, SeriesFrame};
 
 /// Borrowed read-only inputs for one stateless chart paint pass.
@@ -23,9 +21,8 @@ pub struct ChartFrame<'a> {
     pub cursor_local: Option<(f64, f64)>,
     pub(super) pinned_crosshair: Option<&'a PinnedCrosshair>,
     pub(super) external_crosshair_timestamp: Option<i64>,
-    pub(super) render_cache: Option<&'a RefCell<RenderCache>>,
+    pub(super) cache: Option<&'a ChartRenderCache>,
     pub(super) style_revision: u64,
-    pub(super) text_cache: Option<&'a RefCell<TextShapeCache>>,
     pub(super) main_series_style: MainSeriesStyle,
     pub(super) main_series_visible: bool,
     pub(super) bar_colors: &'a [Option<BarColorOverride>],
@@ -50,9 +47,8 @@ impl<'a> ChartFrame<'a> {
             cursor_local: None,
             pinned_crosshair: None,
             external_crosshair_timestamp: None,
-            render_cache: None,
+            cache: None,
             style_revision: 0,
-            text_cache: None,
             main_series_style: MainSeriesStyle::Candlestick,
             main_series_visible: true,
             bar_colors: &[],
@@ -66,22 +62,19 @@ impl<'a> ChartFrame<'a> {
         }
     }
 
-    /// Sets the style-revision keyed render cache.
+    /// Attaches a reusable [`ChartRenderCache`] keyed by `style_revision` so
+    /// repeated stateless frames reuse shaped text, resolved style colors, and
+    /// measured value-axis widths.
+    ///
+    /// Increment `style_revision` whenever `style` or any
+    /// [`crate::SeriesFrame::style`] changes (or call
+    /// [`ChartRenderCache::clear`]). Prefer one [`ChartRenderCache`] per
+    /// chart or series configuration so sibling frames with different series
+    /// styles do not thrash cached resolved colors.
     #[must_use]
-    pub(crate) fn with_render_cache(
-        mut self,
-        cache: &'a RefCell<RenderCache>,
-        style_revision: u64,
-    ) -> Self {
-        self.render_cache = Some(cache);
+    pub fn with_cache(mut self, cache: &'a ChartRenderCache, style_revision: u64) -> Self {
+        self.cache = Some(cache);
         self.style_revision = style_revision;
-        self
-    }
-
-    /// Sets the bounded shaped-text cache used for axis/overlay labels.
-    #[must_use]
-    pub(crate) fn with_text_cache(mut self, cache: &'a RefCell<TextShapeCache>) -> Self {
-        self.text_cache = Some(cache);
         self
     }
 

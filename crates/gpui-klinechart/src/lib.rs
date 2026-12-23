@@ -66,7 +66,9 @@ pub use primitive::{
     Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer, PrimitivePaintContext,
     PrimitiveScope, RenderPalette,
 };
-pub use render::{ChartFrame, PrimitiveFrame, SeriesFrame, paint_chart, paint_chart_frame};
+pub use render::{
+    ChartFrame, ChartRenderCache, PrimitiveFrame, SeriesFrame, paint_chart, paint_chart_frame,
+};
 pub use style::{
     AreaStyle, BarColorOverride, BaselineStyle, ChartStyle, ChartStyleOverrides, Color,
     HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern, LineStyle,

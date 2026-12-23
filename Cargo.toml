@@ -17,6 +17,7 @@ repository = "https://github.com/rionnw/gpui-klinechart"
 readme = "README.md"
 
 [workspace.dependencies]
+criterion = { version = "0.5", default-features = false }
 gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.3.0" }
 gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.3.0" }
 gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.3.0" }

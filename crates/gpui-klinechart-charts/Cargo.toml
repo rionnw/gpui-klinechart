@@ -30,8 +30,13 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 gpui-kit = { workspace = true, features = ["test-support", "driver"] }
 serde_json.workspace = true
+
+[[bench]]
+name = "charts_layout"
+harness = false
 
 [[example]]
 name = "watchlist_sparklines"

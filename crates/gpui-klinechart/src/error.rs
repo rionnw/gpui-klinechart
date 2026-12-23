@@ -107,6 +107,19 @@ pub enum ChartError {
         /// Rejected value scale mode.
         mode: ValueScaleMode,
     },
+    /// The primary right vertical value scale cannot be removed.
+    #[error("cannot remove the right value scale")]
+    CannotRemoveRightScale,
+    /// A vertical value scale cannot be removed while series are still bound to it.
+    #[error("value scale {scale} on pane {pane} still has {series_count} mounted series")]
+    ValueScaleInUse {
+        /// Target pane identifier.
+        pane: PaneId,
+        /// Target value scale identifier.
+        scale: ValueScaleId,
+        /// Number of series still bound to the scale.
+        series_count: usize,
+    },
     /// The primary pane hosting the main series cannot be removed.
     #[error("cannot remove the main pane")]
     CannotRemoveMainPane,

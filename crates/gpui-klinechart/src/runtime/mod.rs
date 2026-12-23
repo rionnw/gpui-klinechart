@@ -1,6 +1,7 @@
 //! Internal chart runtime: data, homogeneous panes, mounted series, overlays,
 //! styles, and interaction math used by [`crate::KLineChart`].
 
+pub(crate) mod axis_tags;
 pub(crate) mod crosshair;
 pub(crate) mod overlay;
 pub(crate) mod pane_layout;
@@ -11,7 +12,6 @@ mod viewport;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{Bounds, Pixels, Point};
@@ -19,6 +19,7 @@ use gpui_klinechart_core::{
     Bar, ChartModel, ChartModelError, LastUpdate, ValueConstraint, ValueScaleMode,
 };
 
+use self::axis_tags::ValueAxisTagScratch;
 use self::overlay::PrimitiveEntry;
 use self::series::ExternalSeriesEntry;
 use crate::error::ChartError;
@@ -28,10 +29,10 @@ use crate::layout::{
 };
 use crate::options::{ChartOptions, PinnedCrosshair};
 use crate::pane::{PaneAxis, PaneId, ValueScaleId, main_pane_is_non_negative};
-use crate::primitive::{RenderPalette, ValueAxisTagScratch};
+use crate::primitive::RenderPalette;
 use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, MainSeriesAppearance, MainSeriesStyle,
-    ValueFormat,
+    ValueFormat, hash_value_format,
 };
 
 pub(crate) struct ChartRuntime {
@@ -367,6 +368,7 @@ impl ChartRuntime {
                 let _ = self.fit_auto_panes(&range, Some(padding_fraction));
             }
         }
+        let _ = self.sync_mirrored_left_from_right(main_slot);
         Ok(())
     }
 
@@ -613,37 +615,6 @@ impl ChartRuntime {
     ) -> Result<(), ChartError> {
         let merged = self.style.try_with_overrides(overrides)?;
         self.try_set_style(merged)
-    }
-}
-
-fn hash_value_format(format: &Option<ValueFormat>, hasher: &mut DefaultHasher) {
-    match format {
-        None => 0u8.hash(hasher),
-        Some(ValueFormat::Decimal {
-            precision,
-            min_move,
-        }) => {
-            (1u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Compact {
-            precision,
-            min_move,
-        }) => {
-            (2u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Percent {
-            precision,
-            min_move,
-        }) => {
-            (3u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Custom {
-            min_move,
-            formatter,
-        }) => {
-            let addr = Arc::as_ptr(formatter) as *const () as usize;
-            (4u8, min_move.to_bits(), addr).hash(hasher);
-        }
     }
 }
 

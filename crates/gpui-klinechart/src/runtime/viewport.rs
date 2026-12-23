@@ -10,7 +10,6 @@ use super::ChartRuntime;
 use crate::callbacks::{ChartHitRegion, ChartPointerEvent, PointerEventKind};
 use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
-use crate::layout::pane_effective_height;
 use crate::options::CrosshairMode;
 use crate::pane::{PaneId, ValueScaleId};
 use crate::primitive::{PrimitiveHit, PrimitiveId};
@@ -194,23 +193,32 @@ impl ChartRuntime {
                 let axis = self.panes.get(idx)?;
                 let origin_y = f32::from(bounds.origin.y) as f64;
                 let wy = f32::from(window_position.y) as f64;
-                let (scale, non_negative) = if region == ChartHitRegion::LeftValueAxis {
+                let (scale, scale_id, non_negative) = if region == ChartHitRegion::LeftValueAxis {
                     let sec = axis.secondary_scale(&ValueScaleId::Left)?;
-                    (&sec.scale, sec.all_non_negative)
+                    let non_neg = if sec.mirrored_to_right {
+                        axis.is_non_negative(
+                            &self.model,
+                            self.main_series_style,
+                            self.main_series_visible,
+                        )
+                    } else {
+                        sec.all_non_negative
+                    };
+                    (&sec.scale, &ValueScaleId::Left, non_neg)
                 } else {
                     let non_neg = axis.is_non_negative(
                         &self.model,
                         self.main_series_style,
                         self.main_series_visible,
                     );
-                    (&axis.scale, non_neg)
+                    (&axis.scale, &ValueScaleId::Right, non_neg)
                 };
-                let (proj_h, _) = pane_effective_height(
+                let (proj_h, _) = axis.scale_effective_height_and_inset(
+                    scale_id,
+                    &self.model,
+                    self.main_series_style,
+                    self.main_series_visible,
                     rect.height,
-                    non_negative,
-                    scale.is_inverted(),
-                    scale.mode(),
-                    scale.min(),
                     self.style.label_font_size,
                 );
                 let proj = scale.projection(origin_y + rect.top, proj_h)?;
@@ -606,23 +614,13 @@ impl ChartRuntime {
         let slot = self.pane_slot(pane)?;
         let rect = self.pane_rect(slot)?;
         let axis = self.panes.get(slot)?;
-        let (scale, non_negative) = if scale_id.is_right() {
-            let non_neg = axis.is_non_negative(
-                &self.model,
-                self.main_series_style,
-                self.main_series_visible,
-            );
-            (&axis.scale, non_neg)
-        } else {
-            let sec = axis.secondary_scale(scale_id)?;
-            (&sec.scale, sec.all_non_negative)
-        };
-        let (proj_h, _) = pane_effective_height(
+        let scale = axis.scale_for(scale_id)?;
+        let (proj_h, _) = axis.scale_effective_height_and_inset(
+            scale_id,
+            &self.model,
+            self.main_series_style,
+            self.main_series_visible,
             rect.height,
-            non_negative,
-            scale.is_inverted(),
-            scale.mode(),
-            scale.min(),
             self.style.label_font_size,
         );
         scale.projection(origin_y + rect.top, proj_h)
@@ -1002,16 +1000,18 @@ impl ChartRuntime {
                 }
                 let sec_count = self.panes[slot].extra_scales.len();
                 for sec_idx in 0..sec_count {
-                    let (scale_id, auto_scale) = {
+                    let (scale_id, auto_scale, mirrored) = {
                         let sec = &self.panes[slot].extra_scales[sec_idx];
-                        (sec.id.clone(), sec.auto_scale)
+                        (sec.id.clone(), sec.auto_scale, sec.mirrored_to_right)
                     };
-                    if auto_scale
+                    if !mirrored
+                        && auto_scale
                         && let Ok(c) = self.fit_pane_scale(slot, &scale_id, padding_fraction)
                     {
                         changed |= c;
                     }
                 }
+                changed |= self.sync_mirrored_left_from_right(slot);
             }
         }
         Ok(changed)

@@ -3,8 +3,9 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
-use gpui_kit::{Bounds, Pixels, Point, point, px, size};
+use gpui_kit::{App, Bounds, Pixels, Point, Window, point, px, size};
 use gpui_klinechart_core::{ChartModel, TimeProjection, ValueProjection};
 
 use crate::error::ChartError;
@@ -13,7 +14,7 @@ use crate::options::CrosshairMode;
 use crate::pane::{PaneAxis, PaneId, main_pane_last_value};
 use crate::primitive::{
     Primitive, PrimitiveContextSpec, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer,
-    PrimitivePaintContext, PrimitiveScope, RenderPalette, SeriesList, TextShapeCache,
+    PrimitivePaintContext, PrimitiveScope, RenderPalette, SeriesList, TextShaper,
     VALUE_AXIS_TAG_GAP, last_price_tag_height, value_axis_tag_height,
 };
 use crate::style::{ChartStyle, MainSeriesStyle, value_tick_metrics};
@@ -23,15 +24,18 @@ use super::crosshair::{ResolvedCrosshair, resolve_external_crosshair, resolve_pi
 
 pub(crate) struct PrimitiveEntry {
     pub(crate) id: PrimitiveId,
-    /// Cached once at [`ChartRuntime::try_add_primitive`] so render and
-    /// hit-test loops never re-query `primitive.scope()`.
+    /// Cached at [`ChartRuntime::try_add_primitive`] and refreshed on
+    /// [`ChartRuntime::invalidate_primitives`] so render and hit-test loops
+    /// never re-query `primitive.scope()`.
     pub(crate) scope: PrimitiveScope,
-    /// Cached once at [`ChartRuntime::try_add_primitive`] so render and
-    /// hit-test loops never re-query `primitive.layer()`.
+    /// Cached at [`ChartRuntime::try_add_primitive`] and refreshed on
+    /// [`ChartRuntime::invalidate_primitives`] so render and hit-test loops
+    /// never re-query `primitive.layer()`.
     pub(crate) layer: PrimitiveLayer,
     pub(crate) primitive: Box<dyn Primitive>,
-    /// Cached once at [`ChartRuntime::try_add_primitive`] so non-interactive
-    /// overlays skip hit-test geometry setup and traversal on pointer move.
+    /// Cached at [`ChartRuntime::try_add_primitive`] and refreshed on
+    /// [`ChartRuntime::invalidate_primitives`] so non-interactive overlays
+    /// skip hit-test geometry setup and traversal on pointer move.
     pub(crate) hit_testable: bool,
     /// When `false`, skipped by painting, autoscale, and hit-testing without
     /// losing registration order or [`PrimitiveId`].
@@ -61,7 +65,7 @@ fn build_primitive_context_inner<'a>(
     visible_range: Range<usize>,
     scale_factor: f64,
     value_step: f64,
-    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    text_shaper: Option<&'a dyn TextShaper>,
     main_series_style: MainSeriesStyle,
     main_series_visible: bool,
     resolved_crosshair: Option<ResolvedCrosshair>,
@@ -89,7 +93,7 @@ fn build_primitive_context_inner<'a>(
         pane_bounds,
         value_axis_bounds,
         left_value_axis_bounds,
-        extra_scales: axis.extra_scales.as_slice(),
+        pane_axis: axis,
         pane_rect_top: rect.top,
         pane_rect_height: rect.height,
         time_axis_bounds,
@@ -100,7 +104,7 @@ fn build_primitive_context_inner<'a>(
         value_base: axis.scale.base(),
         value_step,
         value_format: axis.value_format.as_ref(),
-        text_cache,
+        text_shaper,
         main_series_style,
         main_series_visible,
         crosshair_index: resolved_crosshair.and_then(|c| c.nearest_index),
@@ -132,7 +136,7 @@ pub(crate) fn build_fullstack_primitive_context<'a>(
     visible_range: Range<usize>,
     scale_factor: f64,
     value_step: f64,
-    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    text_shaper: Option<&'a dyn TextShaper>,
     main_series_style: MainSeriesStyle,
     main_series_visible: bool,
     resolved_crosshair: Option<ResolvedCrosshair>,
@@ -159,7 +163,7 @@ pub(crate) fn build_fullstack_primitive_context<'a>(
         visible_range,
         scale_factor,
         value_step,
-        text_cache,
+        text_shaper,
         main_series_style,
         main_series_visible,
         resolved_crosshair,
@@ -187,7 +191,7 @@ pub(crate) fn build_pane_primitive_context<'a>(
     visible_range: Range<usize>,
     scale_factor: f64,
     value_step: f64,
-    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    text_shaper: Option<&'a dyn TextShaper>,
     main_series_style: MainSeriesStyle,
     main_series_visible: bool,
     resolved_crosshair: Option<ResolvedCrosshair>,
@@ -216,7 +220,7 @@ pub(crate) fn build_pane_primitive_context<'a>(
         visible_range,
         scale_factor,
         value_step,
-        text_cache,
+        text_shaper,
         main_series_style,
         main_series_visible,
         resolved_crosshair,
@@ -349,6 +353,24 @@ impl ChartRuntime {
     }
 
     pub(crate) fn invalidate_primitives(&mut self) -> bool {
+        let panes = &self.panes;
+        let main_slot = self.main_pane_slot;
+        for entry in &mut self.primitives {
+            let scope = entry.primitive.scope();
+            let valid_scope = match &scope {
+                PrimitiveScope::FullStack => true,
+                PrimitiveScope::Pane(pane) => Self::validate_pane(pane).is_ok(),
+            };
+            if valid_scope {
+                entry.pane_slot = match &scope {
+                    PrimitiveScope::FullStack => None,
+                    PrimitiveScope::Pane(pane) => pane_slot_in(panes, main_slot, pane),
+                };
+                entry.scope = scope;
+            }
+            entry.layer = entry.primitive.layer();
+            entry.hit_testable = entry.primitive.is_hit_testable();
+        }
         self.refit_auto_panes()
     }
 
@@ -716,6 +738,19 @@ impl ChartRuntime {
             return hit_pane(pane_slot, PrimitiveHitPass::ValueAxis, None);
         }
 
+        // Stage 7 reverse (Left): LeftValueAxis hit-testing when pane owns a Left scale.
+        if left_axis_w > 0.0 && wx >= x0 && wx < plot_x {
+            let pane_slot = above_crosshair_pane?;
+            if self
+                .panes
+                .get(pane_slot)
+                .is_some_and(PaneAxis::has_left_scale)
+            {
+                return hit_pane(pane_slot, PrimitiveHitPass::LeftValueAxis, None);
+            }
+            return None;
+        }
+
         // Stages 6 → 4 → 2 reverse: Plot hit-testing inside target pane's half-open band.
         if wx < plot_x || wx > plot_right {
             return None;
@@ -746,5 +781,148 @@ impl ChartRuntime {
                 )
             })
             .or_else(|| hit_fullstack(PrimitiveHitPass::Plot, Some(PrimitiveLayer::BehindGrid)))
+    }
+}
+
+impl<T: Primitive> Primitive for Rc<RefCell<T>> {
+    fn scope(&self) -> PrimitiveScope {
+        match self.try_borrow() {
+            Ok(inner) => inner.scope(),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during scope()"
+                );
+                PrimitiveScope::Pane(PaneId::Main)
+            }
+        }
+    }
+
+    fn layer(&self) -> PrimitiveLayer {
+        match self.try_borrow() {
+            Ok(inner) => inner.layer(),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during layer()"
+                );
+                PrimitiveLayer::AboveSeries
+            }
+        }
+    }
+
+    fn is_hit_testable(&self) -> bool {
+        match self.try_borrow() {
+            Ok(inner) => inner.is_hit_testable(),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during is_hit_testable()"
+                );
+                false
+            }
+        }
+    }
+
+    fn autoscale_info(
+        &self,
+        model: &ChartModel,
+        visible_range: Range<usize>,
+    ) -> Option<(f64, f64)> {
+        match self.try_borrow() {
+            Ok(inner) => inner.autoscale_info(model, visible_range),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during autoscale_info()"
+                );
+                None
+            }
+        }
+    }
+
+    fn autoscale_margins(
+        &self,
+        model: &ChartModel,
+        visible_range: Range<usize>,
+        style: &ChartStyle,
+        inverted: bool,
+    ) -> (f64, f64) {
+        match self.try_borrow() {
+            Ok(inner) => inner.autoscale_margins(model, visible_range, style, inverted),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during autoscale_margins()"
+                );
+                (0.0, 0.0)
+            }
+        }
+    }
+
+    fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        match self.try_borrow() {
+            Ok(inner) => inner.paint_plot(ctx, window, cx),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_plot()"
+                );
+            }
+        }
+    }
+
+    fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
+        match self.try_borrow() {
+            Ok(inner) => inner.collect_value_axis_tags(ctx, out),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during collect_value_axis_tags()"
+                );
+            }
+        }
+    }
+
+    fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        match self.try_borrow() {
+            Ok(inner) => inner.paint_value_axis(ctx, window, cx),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_value_axis()"
+                );
+            }
+        }
+    }
+
+    fn paint_time_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
+        match self.try_borrow() {
+            Ok(inner) => inner.paint_time_axis(ctx, window, cx),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_time_axis()"
+                );
+            }
+        }
+    }
+
+    fn hit_test(
+        &self,
+        point: Point<Pixels>,
+        pass: PrimitiveHitPass,
+        ctx: &PrimitivePaintContext<'_>,
+    ) -> Option<PrimitiveHit> {
+        match self.try_borrow() {
+            Ok(inner) => inner.hit_test(point, pass, ctx),
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "Primitive Rc<RefCell<T>> was mutably borrowed during hit_test()"
+                );
+                None
+            }
+        }
     }
 }

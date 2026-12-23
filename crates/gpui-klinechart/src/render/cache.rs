@@ -1,14 +1,150 @@
-use gpui_kit::{Bounds, Hsla, Pixels};
+use std::cell::{Cell, RefCell};
+use std::fmt;
+
+use gpui_kit::{Bounds, FontWeight, Hsla, Pixels, ShapedLine, Window};
 
 use crate::layout::PaneRect;
+pub(crate) use crate::primitive::RenderPalette;
 use crate::primitive::color_to_hsla as to_hsla;
-pub(crate) use crate::primitive::{
-    RenderPalette, TextShapeCache, ValueAxisTagScratch, shape_line_uncached,
-};
 use crate::style::{ChartStyle, MainSeriesStyle, SeriesStyle};
 
 use super::context::{ResolvedExtraScale, ResolvedPane, SeriesSource};
+use super::text::TextShapeCache;
 use super::time_axis::TimeTickScratch;
+use crate::runtime::axis_tags::ValueAxisTagScratch;
+
+/// Opaque reusable render cache for stateless [`crate::ChartFrame`] painting
+/// and [`crate::KLineChart`] rendering.
+///
+/// Retains shaped-text glyphs, cached stateless value-axis widths, and a
+/// lazily allocated style-revision color/scratch buffer so repeated frames
+/// avoid re-measuring unchanged text or reallocating scratch vectors. Hosts
+/// that only call [`Self::shape_text`] (such as companion charts) pay zero
+/// `RenderCache` / time-tick buffer allocation cost.
+pub struct ChartRenderCache {
+    render: RefCell<Option<Box<RenderCache>>>,
+    text: RefCell<TextShapeCache>,
+    frame_right_axis_width: Cell<Option<(u64, f64)>>,
+    frame_left_axis_width: Cell<Option<(u64, f64)>>,
+}
+
+impl ChartRenderCache {
+    /// Creates an empty cache with lazy internal buffer allocation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            render: RefCell::new(None),
+            text: RefCell::new(TextShapeCache::new()),
+            frame_right_axis_width: Cell::new(None),
+            frame_left_axis_width: Cell::new(None),
+        }
+    }
+
+    /// Clears all cached style colors, scratch buffers, shaped-text entries,
+    /// and measured stateless value-axis widths.
+    pub fn clear(&self) {
+        self.render.borrow_mut().take();
+        self.text.borrow_mut().clear();
+        self.frame_right_axis_width.set(None);
+        self.frame_left_axis_width.set(None);
+    }
+
+    /// Shapes `text` through this cache's bounded two-generation glyph cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shape_text(
+        &self,
+        window: &mut Window,
+        text: &str,
+        font_size: f32,
+        color: Hsla,
+        weight: FontWeight,
+        font_family: &str,
+        tabular_nums: bool,
+    ) -> ShapedLine {
+        self.text.borrow_mut().shape(
+            window,
+            text,
+            font_size,
+            color,
+            weight,
+            font_family,
+            tabular_nums,
+        )
+    }
+
+    pub(crate) fn render_slot(&self) -> &RefCell<Option<Box<RenderCache>>> {
+        &self.render
+    }
+
+    pub(crate) fn text_cache(&self) -> &RefCell<TextShapeCache> {
+        &self.text
+    }
+
+    pub(crate) fn frame_right_axis_width(&self) -> &Cell<Option<(u64, f64)>> {
+        &self.frame_right_axis_width
+    }
+
+    pub(crate) fn frame_left_axis_width(&self) -> &Cell<Option<(u64, f64)>> {
+        &self.frame_left_axis_width
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_render_cache(&self) -> bool {
+        self.render.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_cache_len(&self) -> usize {
+        self.text.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_cache_hits(&self) -> usize {
+        self.text.borrow().hits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_cache_misses(&self) -> usize {
+        self.text.borrow().misses()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_frame_right_axis_width(&self) -> Option<(u64, f64)> {
+        self.frame_right_axis_width.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_frame_left_axis_width(&self) -> Option<(u64, f64)> {
+        self.frame_left_axis_width.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn time_tick_cache_stats(&self) -> (u64, u64) {
+        let guard = self.render.borrow();
+        let inner = guard.as_deref().expect("render cache initialized");
+        (
+            inner.time_ticks_scratch.cache_misses,
+            inner.time_ticks_scratch.cache_hits,
+        )
+    }
+}
+
+impl Default for ChartRenderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ChartRenderCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_render = self.render.try_borrow().map_or(true, |r| r.is_some());
+        f.debug_struct("ChartRenderCache")
+            .field("has_render_cache", &has_render)
+            .field("frame_right_axis_width", &self.frame_right_axis_width.get())
+            .field("frame_left_axis_width", &self.frame_left_axis_width.get())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Pre-resolved static `Hsla` colors for one series (external or main scalar).
 ///
