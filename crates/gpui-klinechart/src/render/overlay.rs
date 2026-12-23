@@ -6,9 +6,10 @@ use gpui_kit::{App, Bounds, ContentMask, Window, point, px, size};
 
 use crate::pane::main_pane_last_value;
 use crate::primitive::{
-    PrimitiveLayer, PrimitivePaintContext, VALUE_AXIS_TAG_GAP, ValueAxisTagScratch,
-    last_price_tag_height, value_axis_tag_height,
+    PrimitiveLayer, PrimitivePaintContext, TextShaper, VALUE_AXIS_TAG_GAP, last_price_tag_height,
+    value_axis_tag_height,
 };
+use crate::runtime::axis_tags::ValueAxisTagScratch;
 use crate::runtime::overlay::{build_fullstack_primitive_context, build_pane_primitive_context};
 
 use super::context::{RenderContext, ResolvedPane};
@@ -64,7 +65,7 @@ fn build_fullstack_context<'a>(
         visible,
         ctx.sf,
         primary.value_step,
-        ctx.text_cache,
+        ctx.text_cache.map(|c| c as &dyn TextShaper),
         ctx.main_series_style,
         ctx.main_series_visible,
         ctx.resolved_crosshair,
@@ -98,7 +99,7 @@ fn build_pane_context<'a>(
         visible,
         ctx.sf,
         resolved.value_step,
-        ctx.text_cache,
+        ctx.text_cache.map(|c| c as &dyn TextShaper),
         ctx.main_series_style,
         ctx.main_series_visible,
         ctx.resolved_crosshair,
@@ -167,14 +168,12 @@ pub(super) fn paint_pane_overlays(
     visible: Range<usize>,
     ctx: &RenderContext<'_>,
 ) {
-    if resolved.projection.is_none() {
+    let Some(prim_ctx) = build_pane_context(pane_slot, resolved, visible, ctx) else {
         return;
-    }
+    };
     ctx.primitives
         .for_each_in_pane_layer(pane_slot, ctx.pane_axes, layer, |primitive| {
-            if let Some(prim_ctx) = build_pane_context(pane_slot, resolved, visible.clone(), ctx) {
-                primitive.paint_plot(&prim_ctx, window, cx);
-            }
+            primitive.paint_plot(&prim_ctx, window, cx);
         });
 }
 
@@ -199,6 +198,9 @@ pub(super) fn paint_overlay_axes(
         let Some(ref projection) = resolved.projection else {
             continue;
         };
+        let Some(base_ctx) = build_pane_context(pane_slot, resolved, visible.clone(), ctx) else {
+            continue;
+        };
 
         // Pass 1: Collect desired tag centers from all pane-scoped primitives
         // in registration order (independent of layer).
@@ -206,11 +208,7 @@ pub(super) fn paint_overlay_axes(
         ctx.primitives
             .for_each_in_pane(pane_slot, ctx.pane_axes, |primitive| {
                 let start = tag_scratch.raw_ys.len();
-                if let Some(base_ctx) =
-                    build_pane_context(pane_slot, resolved, visible.clone(), ctx)
-                {
-                    primitive.collect_value_axis_tags(&base_ctx, &mut tag_scratch.raw_ys);
-                }
+                primitive.collect_value_axis_tags(&base_ctx, &mut tag_scratch.raw_ys);
                 let end = tag_scratch.raw_ys.len();
                 tag_scratch.ranges.push((start, end));
             });
@@ -256,15 +254,11 @@ pub(super) fn paint_overlay_axes(
                         let range = tag_scratch.ranges.get(prim_idx).copied().unwrap_or((0, 0));
                         prim_idx += 1;
                         let slice = tag_scratch.resolved_ys.get(range.0..range.1).unwrap_or(&[]);
-                        if let Some(prim_ctx) =
-                            build_pane_context(pane_slot, resolved, visible.clone(), ctx)
-                        {
-                            primitive.paint_value_axis(
-                                &prim_ctx.with_resolved_axis_tag_ys(slice),
-                                window,
-                                cx,
-                            );
-                        }
+                        primitive.paint_value_axis(
+                            &base_ctx.with_resolved_axis_tag_ys(slice),
+                            window,
+                            cx,
+                        );
                     });
             },
         );
@@ -295,13 +289,13 @@ pub(super) fn paint_time_axis_primitives(
             {
                 continue;
             }
+            let Some(prim_ctx) = build_pane_context(pane_slot, resolved, visible.clone(), ctx)
+            else {
+                continue;
+            };
             ctx.primitives
                 .for_each_in_pane(pane_slot, ctx.pane_axes, |primitive| {
-                    if let Some(prim_ctx) =
-                        build_pane_context(pane_slot, resolved, visible.clone(), ctx)
-                    {
-                        primitive.paint_time_axis(&prim_ctx, window, cx);
-                    }
+                    primitive.paint_time_axis(&prim_ctx, window, cx);
                 });
         }
     });

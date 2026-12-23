@@ -6,6 +6,155 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to Semantic Versioning (public APIs are not stable before
 `1.0.0`).
 
+## [0.4.0] - 2026-12-23
+
+### Changed
+
+- **Breaking (`gpui-klinechart-overlays`, `ShapeKind` struct-variant fields)**:
+  Added optional/configurable fields with `#[cfg_attr(feature = "serde", serde(default))]`
+  to existing `ShapeKind` variants (`TrendLine::show_stats`,
+  `ParallelChannel::{show_midline, extend_left, extend_right}`,
+  `RiskReward::{quantity, account_size}`, and `TextCallout::leader`). Existing
+  `v0.3.0` persisted JSON deserializes cleanly with defaults (`ParallelChannel::show_midline`
+  defaults to `false` on legacy JSON and `true` in `ShapeKind::parallel_channel()`).
+  External Rust callers constructing or matching these variants without `..`
+  must add the new fields.
+- **`Shift` line snapping behavior (`gpui-klinechart-overlays`)**: `Shift`
+  during 2-point line-like placement now snaps to **45° increments in screen
+  pixel space** (and H/V dominant axis on body drag; circle lock on `Ellipse`)
+  instead of the legacy 5%/2% price-ratio heuristic.
+- **Double-click reset/fit timing (`gpui-klinechart`)**: built-in plot
+  `fit_content()` and axis double-click resets now fire after
+  `PointerEventKind::DoubleClick` dispatch on `MouseUp` (only if unconsumed and
+  enabled via `HandleScaleOptions`) rather than prematurely inside `MouseDown`.
+- **Internal modularization**: split `primitive.rs` (Layer-1 purity: moved
+  `TextShapeCache` → `render/text.rs`, `PrimitivePaintContext` paint methods →
+  `render/primitive_paint.rs`, `ValueAxisTagScratch`/PAVA → `runtime/axis_tags.rs`,
+  `impl Primitive for Rc<RefCell<T>>` → `runtime/overlay.rs`), `time_axis.rs`,
+  `chart.rs`, `chart_entity_tests.rs`, `runtime/tests.rs`, `legend.rs`,
+  `trading/mod.rs`, `shapes/`, and `tests/overlays_rfc.rs`.
+
+### Added
+
+- **`gpui-klinechart` (architecture, perf & interaction feel)**:
+  - Public opaque `ChartRenderCache` + `ChartFrame::with_cache` (reusing
+    `RenderCache`, `TextShapeCache`, and stateless frame axis-width caches
+    across frames).
+  - Native **mirrored dual-axis** APIs (`try_ensure_pane_scale`,
+    `try_remove_pane_scale`, `try_set_pane_left_scale_mirrored`,
+    `is_pane_left_scale_mirrored`), `PaneAxis::with_left_value_format`
+    (preserving SemVer `PaneAxis::with_left_scale(scale)`), left-axis crosshair
+    value badge, `PrimitiveHitPass::LeftValueAxis`, and shared
+    `(proj_h, bottom_inset)` projection helper.
+  - `ChartError::CannotRemoveRightScale` and `ChartError::ValueScaleInUse`.
+  - Granular `HandleScrollOptions` and `HandleScaleOptions` on `ChartOptions`
+    (with `with_*` builders, validation, and `serde(default)`): dominant-axis
+    trackpad lock, optional modifier-gated wheel zoom, drag-start deadzone
+    (`3.0` px default), configurable kinetic damping, and per-region scale/reset
+    toggles.
+  - Symmetric exponential value-axis drag scaling, independent non-auto `Left`
+    vertical plot pan, keyboard nav (`PageUp`/`PageDown`/`0`/`Alt+R`),
+    `ExternalCapture` cursor flicker fix, `KLineChart::set_cursor_override`, and
+    `ChartPointerEvent::{time_to_x, time_to_local_x, logical_to_x, logical_to_local_x}`.
+  - `PrimitivePaintContext::value_format_fingerprint()` and metadata refresh
+    (`scope`/`layer`/`is_hit_testable`) in `invalidate_primitives()`.
+  - Kernel perf: selective `refit_auto_panes_for_primitives()` (tracking
+    `had_primitive_autoscale` to clear stale bounds), cached `ResolvedCrosshair`,
+    zero-alloc `format_*_into` scratch formatting, and GPU draw-call batching
+    (`area`, dashed grids, `Diamond` markers, `baseline`, bordered/hollow
+    candles, per-pane primitive context reuse).
+  - Enforced Layer-1 purity (`paint_quad`/`paint_path`/`text_system(`/
+    `with_content_mask` forbidden outside `#[cfg(test)]`) in
+    `scripts/check-boundaries.py`.
+  - Dev-only Criterion benchmark suites under `benches/` for
+    `gpui-klinechart-core`, `gpui-klinechart-indicators`, `gpui-klinechart`, and
+    `gpui-klinechart-charts`.
+- **`gpui-klinechart-overlays` (perf & TradingView-grade drawing)**:
+  - Perf: `BandFillPrimitive` and `ExtremesPrimitive` override
+    `is_hit_testable() -> false`; layout/scan caches on `ExtremesPrimitive`,
+    `LegendPrimitive` (including `value_format_fingerprint()`),
+    `VolumeProfilePrimitive` (fixed historical range + excluded-tail +
+    incremental tail upsert), and `MarksPrimitive`; batched Buy/Sell execution
+    triangles in `TradingPrimitive`; `PathBuilder::dash_array` +
+    `MAX_DASH_SEGMENTS` guard and `stroke::paint_polyline`.
+  - TV-grade drawing ergonomics: true screen-space `Shift` constraints,
+    ephemeral `Shift+Click` quick `MeasureOverlay` ruler (with value-axis tag
+    collision avoidance), hover halo & semantic cursors, `desired_cursor()`,
+    `Cmd/Ctrl` temporary magnet + `set_snap_to_indicators` /
+    `handle_pointer_event_with_series`, multi-select (`Cmd/Ctrl+Click`, marquee
+    box), `Alt+Drag`/`Cmd/Ctrl+Drag` clone-on-drag, `Cmd/Ctrl+D` duplicate
+    (skipping locked/hidden), Arrow-key nudge, transactional `ShapeCommand::Batch`
+    with Z-index-preserving Undo/Redo, Z-order helpers (`bring_to_front`,
+    `send_to_back`, `move_forward`, `move_backward`), and
+    `ShapesPrimitive::selected_screen_bounds`.
+  - Upgraded tools: `TrendLine` stats badge, 8-handle `Rect` /
+    `PriceDateRange`, `ParallelChannel` midline/extensions/midpoint offset
+    handle, `RiskReward` independent right-edge width handle +
+    `quantity`/`account_size` readout, `TextCallout` leader + multiline `\n`,
+    `Polyline` `Alt+Click` vertex delete / `DoubleClick` segment insert /
+    click-first-vertex close.
+  - 7 new `ShapeKind` variants (8 new `DrawingTool` modes): `CrossLine`,
+    `PriceRange`, `DateRange`, `AnchoredVwap` (`VwapPriceSource` + ±σ bands,
+    weighted Welford), `Brush` (`Brush`/`Highlighter` with O(1) incremental
+    append and iterative RDP simplification), `Ellipse`, and `Triangle`.
+  - Zero-alloc `hit_test_shape_body` (inline scalar Welford mean for
+    `AnchoredVwap`, `StackBuf` range formatting) and O(1) indexed
+    `paint_value_axis` tag lookup.
+  - Updated `intraday_timesharing` example to native mirrored dual-axis (with
+    Dual/Single toggle) and `drawing_tools` workbench with all 26 tool modes.
+- **`gpui-klinechart-charts`**:
+  - Wired `gpui_klinechart::ChartRenderCache` across `render_util.rs` and all 5
+    interactive chart entities (`TreemapChart`, `ReturnsHeatmapChart`,
+    `DepthChart`, `EquityCurveChart`, `TermStructureChart`) plus root-exported
+    `paint_treemap_with_cache`.
+  - **3 new companion chart features** (9 companion charts total, default-on):
+    - `payoff`: `OptionPayoffChart` + stateless `paint_option_payoff` /
+      `paint_option_payoff_with_cache`, custom `PayoffLeg` (option/underlying),
+      `PayoffEvalParams`, 10 thin strategy constructors (`long_call`,
+      `short_put`, `bull_call_spread`, `bear_put_spread`, `long_straddle`,
+      `long_strangle`, `iron_condor`, `long_butterfly`, `covered_call`,
+      `protective_put`), zero-dep European BSM `bsm_price_and_greeks` (portfolio
+      Greeks), exact analytical breakevens / finite-or-unlimited
+      `PayoffLimit`, lognormal `±1σ/±2σ` expected-move bands, analytical PoP,
+      `PayoffCurve` + `PayoffReferenceLine` host-injected curves, and cursor
+      zoom / drag pan / double-click reset / legend toggles.
+    - `allocation`: `AllocationChart` + pure `compute_allocation_layout` +
+      `paint_allocation` / `paint_allocation_with_cache` supporting smooth
+      Donut (center KPI, polar hover explode, legend) and diverging long/short
+      `ExposureBar` layouts with `TrendPalette`.
+    - `distribution`: `ReturnDistributionChart` + pure `compute_distribution`
+      + `paint_return_distribution` / `paint_return_distribution_with_cache`
+      / `paint_distribution_data` with Freedman–Diaconis/Sturges bins, sample
+      moments (mean/median/std/skew/excess kurtosis/win rate), historical
+      `VaR`/`CVaR` (`cvar <= var`), Normal PDF, Silverman-bandwidth Gaussian
+      KDE, and collision-avoided reference pills.
+  - Examples: `option_payoff`, `portfolio_allocation`, and `return_distribution`
+    (plus README screenshots `option-payoff.png`,
+    `portfolio-allocation.png`, `return-distribution.png`,
+    `intraday-timesharing.png`).
+
+### Fixed
+
+- `LegendPrimitive` and `ExtremesPrimitive` now treat
+  `MainSeriesStyle::HollowCandlestick` as OHLC (instead of close-only scalar).
+- `stateless_frame_preview` now renders `TileKind::HollowCandles` with
+  `MainSeriesStyle::HollowCandlestick`.
+- Mirrored `Logarithmic` `Left` scales atomically reject non-positive manual
+  ranges and avoid desyncing `auto_scale` on failed autoscale syncs.
+- Degenerate/collinear `Triangle` hit-testing no longer hits the whole chart;
+  diagonal corner resize cursors match standard `nwse`/`nesw` semantics;
+  `invert_value_y` and `invert_time_x` guard close log spans, extreme `f64::MAX`,
+  and `i128` overflow; multi-item drag deletion preserves pre-drag snapshots.
+- `gpui-klinechart-charts`: `OptionPayoffChart` now enforces zero-quad parity
+  on invalid `params`/`legs`, clears stale hover across zoom/pan/reset/legend
+  toggles, omits hidden `Exp P&L` tooltip rows, and avoids clamping custom
+  curves outside their X domain; `AllocationChart` clears `selected_id` when
+  switching modes or updating items filters out the selected entry;
+  `ReturnDistributionChart::try_set_style` clears hover cleanly once when data
+  or layout changes; `ChartsError::InvalidRatio`/`InvalidCount` messages match
+  actual bounds; `gpui-klinechart-charts` packages `LICENSE` and gates
+  `[[bench]] charts_layout` with `required-features`.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

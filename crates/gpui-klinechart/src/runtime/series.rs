@@ -272,6 +272,7 @@ impl ChartRuntime {
         if !range.is_empty() {
             let _ = self.fit_auto_panes(&range, Some(padding_fraction));
         }
+        let _ = self.sync_mirrored_left_from_right(main_slot);
         Ok(())
     }
 
@@ -292,6 +293,7 @@ impl ChartRuntime {
             .ok_or(ChartError::MainSeriesNotScalar)?
             .try_upsert_last(timestamp, value)?;
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         if matches!(update, LastUpdate::Appended(_)) {
             let added_right = self.model.view_len().saturating_sub(old_view_len);
             self.reconcile_time_scale_after_append(old_view_len, added_right, old_strict);
@@ -314,6 +316,7 @@ impl ChartRuntime {
             .ok_or(ChartError::MainSeriesNotScalar)?
             .try_prepend_points(points)?;
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         self.enforce_time_scale_bounds();
         self.refit_auto_panes();
         Ok(())
@@ -428,6 +431,7 @@ impl ChartRuntime {
         self.external_series[index].series.try_replace_all(points)?;
         self.external_series[index].point_colors.clear();
         self.external_series[index].sync_alignment(&self.model);
+        self.invalidate_crosshair_cache();
         self.refit_auto_panes();
         Ok(())
     }
@@ -445,6 +449,7 @@ impl ChartRuntime {
             .series
             .try_upsert_last(timestamp, value)?;
         self.external_series[index].sync_alignment(&self.model);
+        self.invalidate_crosshair_cache();
         let pane_slot = self.external_series[index].pane_slot;
         let scale_id = self.external_series[index].value_scale.clone();
         let visible = self.external_series[index].visible;

@@ -6,7 +6,7 @@ use gpui_kit::{
     App, Bounds, ContentMask, Corners, Edges, FontWeight, PathBuilder, Pixels, TextAlign, Window,
     fill, point, px, size,
 };
-use gpui_klinechart::{Color, LinePattern};
+use gpui_klinechart::{ChartRenderCache, Color, LinePattern};
 
 use super::{
     CurveInterpolation, TermHoverInfo, TermSeries, TermStructureStyle, TermXAxisMode,
@@ -494,6 +494,7 @@ fn format_signed_delta(delta: f64, unit: &str, scale: f64) -> String {
 fn estimate_y_axis_width(
     y_range: Option<(f64, f64)>,
     style: &TermStructureStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
 ) -> f64 {
     let mut widest = Y_AXIS_MIN_WIDTH;
@@ -506,6 +507,7 @@ fn estimate_y_axis_width(
             axis_hsla,
             FontWeight::NORMAL,
             &style.font_family,
+            text_cache,
         );
         widest = widest.max(f32::from(shaped.width) as f64 + 14.0);
     };
@@ -893,6 +895,7 @@ fn paint_legend_strip(
     rect: Bounds<Pixels>,
     series: &[TermSeries],
     style: &TermStructureStyle,
+    text_cache: Option<&ChartRenderCache>,
 ) -> Vec<LegendChipHit> {
     let mut hits = Vec::with_capacity(series.len());
     let mut cursor_x = f32::from(rect.origin.x);
@@ -921,6 +924,7 @@ fn paint_legend_strip(
                 color_to_hsla(fg),
                 FontWeight::MEDIUM,
                 &style.font_family,
+                text_cache,
             );
             let chip_w = 10.0 + 12.0 + 6.0 + f32::from(shaped.width) + 8.0;
             if cursor_x + chip_w > max_x && !hits.is_empty() {
@@ -996,6 +1000,7 @@ fn prepare_term_frame(
     style: &TermStructureStyle,
     slots: &[CanonicalSlot],
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
 ) -> TermPreparedFrame {
     let (u_min, u_max) = u_bounds(slots, style.x_axis_mode);
@@ -1019,7 +1024,7 @@ fn prepare_term_frame(
     }
 
     let y_range = compute_y_bounds(&sampled_runs, style.padding_fraction);
-    let y_axis_w = estimate_y_axis_width(y_range, style, window);
+    let y_axis_w = estimate_y_axis_width(y_range, style, text_cache, window);
     let layout = TermLayout::compute(bounds, series, style, u_min, u_max, y_axis_w);
     TermPreparedFrame {
         sampled_runs,
@@ -1036,6 +1041,7 @@ pub(super) fn paint_term_structure_cached(
     hover: Option<&TermHoverInfo>,
     cached_slots: Option<&[CanonicalSlot]>,
     render_cache: Option<(&std::cell::RefCell<Option<TermRenderCache>>, u64, u64)>,
+    text_cache: Option<&ChartRenderCache>,
     #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -1081,7 +1087,7 @@ pub(super) fn paint_term_structure_cached(
             if let Some(counter) = rebuild_counter {
                 counter.set(counter.get() + 1);
             }
-            let frame = prepare_term_frame(series, style, slots, bounds, window);
+            let frame = prepare_term_frame(series, style, slots, bounds, text_cache, window);
             *cache_cell.borrow_mut() = Some(TermRenderCache { key, frame });
         }
         let borrow = cache_cell.borrow();
@@ -1093,13 +1099,16 @@ pub(super) fn paint_term_structure_cached(
             slots,
             &entry.frame,
             bounds,
+            text_cache,
             window,
             cx,
         );
     }
 
-    let frame = prepare_term_frame(series, style, slots, bounds, window);
-    paint_term_structure_prepared(series, style, hover, slots, &frame, bounds, window, cx)
+    let frame = prepare_term_frame(series, style, slots, bounds, text_cache, window);
+    paint_term_structure_prepared(
+        series, style, hover, slots, &frame, bounds, text_cache, window, cx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1110,6 +1119,7 @@ fn paint_term_structure_prepared(
     slots: &[CanonicalSlot],
     prepared: &TermPreparedFrame,
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Option<TermLayout>, Vec<LegendChipHit>) {
@@ -1131,7 +1141,7 @@ fn paint_term_structure_prepared(
 
         // Optional clickable legend strip.
         if let Some(legend_rect) = layout.legend_rect {
-            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style);
+            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
         }
 
         let plot = layout.plot;
@@ -1229,6 +1239,7 @@ fn paint_term_structure_prepared(
                             rx.line.color,
                             (style.label_font_size - 1.0).max(9.0),
                             &style.font_family,
+                            text_cache,
                         );
                     }
                 }
@@ -1348,6 +1359,7 @@ fn paint_term_structure_prepared(
                             axis_color,
                             FontWeight::NORMAL,
                             &style.font_family,
+                            text_cache,
                         );
                     }
                 },
@@ -1381,6 +1393,7 @@ fn paint_term_structure_prepared(
                         axis_color,
                         FontWeight::NORMAL,
                         &style.font_family,
+                        text_cache,
                     );
                     let lw = f32::from(shaped.width);
                     let lx = (cx_px - lw * 0.5).clamp(min_x, (max_x - lw).max(min_x));
@@ -1413,6 +1426,7 @@ fn paint_term_structure_prepared(
                         style.legend_text_color,
                         (style.label_font_size - 0.5).max(9.0),
                         &style.font_family,
+                        text_cache,
                     );
                 }
             });
@@ -1504,6 +1518,7 @@ fn paint_term_structure_prepared(
                     style.tooltip_border,
                     style.label_font_size,
                     &style.font_family,
+                    text_cache,
                 );
             }
         }

@@ -27,5 +27,10 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 gpui-kit = { workspace = true, features = ["test-support", "driver"] }
 serde_json.workspace = true
+
+[[bench]]
+name = "render_and_runtime"
+harness = false

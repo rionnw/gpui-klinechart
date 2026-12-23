@@ -55,9 +55,14 @@ pub(crate) enum ActiveDrag {
     #[default]
     None,
     PanTime {
+        origin_x: f64,
+        origin_y: f64,
+        press_time_ms: f64,
         last_x: f64,
         pane: usize,
+        engaged: bool,
         value_scroll: Option<AxisDragSnapshot>,
+        left_value_scroll: Option<AxisDragSnapshot>,
     },
     ScaleValue {
         pane: usize,
@@ -97,12 +102,13 @@ pub(crate) struct KineticScroll {
     last_position: f64,
     speed_px_per_ms: f64,
     duration_ms: f64,
+    damping: f64,
 }
 
 impl KineticScroll {
     const MIN_SPEED: f64 = 0.2;
     const MAX_SPEED: f64 = 7.0;
-    const DAMPING: f64 = 0.997;
+    const DEFAULT_DAMPING: f64 = 0.997;
     const MIN_MOVE: f64 = 5.0;
     const MAX_START_DELAY_MS: f64 = 50.0;
     const EPSILON_DISTANCE: f64 = 1.0;
@@ -116,6 +122,7 @@ impl KineticScroll {
             last_position: 0.0,
             speed_px_per_ms: 0.0,
             duration_ms: 0.0,
+            damping: Self::DEFAULT_DAMPING,
         }
     }
 
@@ -148,10 +155,15 @@ impl KineticScroll {
         self.samples[0] = Some((position, time_ms));
     }
 
-    pub(crate) fn begin(&mut self, position: f64, time_ms: f64) -> bool {
+    pub(crate) fn begin(&mut self, position: f64, time_ms: f64, damping: f64) -> bool {
         if !position.is_finite() || !time_ms.is_finite() {
             return false;
         }
+        let damping = if damping.is_finite() && damping > 0.0 && damping < 1.0 {
+            damping
+        } else {
+            Self::DEFAULT_DAMPING
+        };
         let Some((p1, t1)) = self.samples[0] else {
             return false;
         };
@@ -208,7 +220,7 @@ impl KineticScroll {
         if !speed.is_finite() || speed.abs() < Self::MIN_SPEED {
             return false;
         }
-        let ln_damping = Self::DAMPING.ln();
+        let ln_damping = damping.ln();
         let helper = (Self::EPSILON_DISTANCE * ln_damping) / -speed.abs();
         if helper <= 0.0 {
             return false;
@@ -223,6 +235,7 @@ impl KineticScroll {
         self.last_position = position;
         self.speed_px_per_ms = speed;
         self.duration_ms = duration;
+        self.damping = damping;
         true
     }
 
@@ -232,7 +245,7 @@ impl KineticScroll {
         }
         let elapsed = (time_ms - self.start_time_ms).clamp(0.0, self.duration_ms);
         let position = self.start_position
-            + self.speed_px_per_ms * (Self::DAMPING.powf(elapsed) - 1.0) / Self::DAMPING.ln();
+            + self.speed_px_per_ms * (self.damping.powf(elapsed) - 1.0) / self.damping.ln();
         let delta = position - self.last_position;
         self.last_position = position;
         if elapsed >= self.duration_ms {
@@ -255,10 +268,10 @@ mod tests {
     #[test]
     fn kinetic_scroll_clamps_speed_and_stops_at_duration() {
         let mut kinetic = KineticScroll::new();
-        assert!(!kinetic.begin(100.0, 0.0));
+        assert!(!kinetic.begin(100.0, 0.0, 0.997));
         kinetic.add_position(100.0, 0.0);
         kinetic.add_position(130.0, 10.0);
-        assert!(kinetic.begin(130.0, 15.0));
+        assert!(kinetic.begin(130.0, 15.0, 0.997));
         let (delta, active) = kinetic.step(25.0);
         assert!(delta > 0.0);
         assert!(active);
@@ -273,7 +286,22 @@ mod tests {
         let mut kinetic = KineticScroll::new();
         kinetic.add_position(f64::NAN, 0.0);
         kinetic.add_position(10.0, f64::INFINITY);
-        assert!(!kinetic.begin(f64::NAN, 0.0));
-        assert!(!kinetic.begin(0.0, 0.0));
+        assert!(!kinetic.begin(f64::NAN, 0.0, 0.997));
+        assert!(!kinetic.begin(0.0, 0.0, 0.997));
+    }
+
+    #[test]
+    fn kinetic_scroll_respects_custom_damping() {
+        let mut slow = KineticScroll::new();
+        let mut fast = KineticScroll::new();
+        for k in [&mut slow, &mut fast] {
+            k.add_position(100.0, 0.0);
+            k.add_position(140.0, 10.0);
+        }
+        assert!(slow.begin(140.0, 15.0, 0.99));
+        assert!(fast.begin(140.0, 15.0, 0.998));
+        let (d_slow, _) = slow.step(100.0);
+        let (d_fast, _) = fast.step(100.0);
+        assert!(d_fast > d_slow);
     }
 }

@@ -1,9 +1,10 @@
 //! Visible-range high/low extreme price callout overlay (`ExtremesPrimitive`).
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use gpui_kit::{App, Bounds, FontWeight, Hsla, Pixels, TextAlign, Window, point, px};
-use gpui_klinechart::core::ChartModel;
+use gpui_klinechart::core::{ChartModel, ValueSeries};
 use gpui_klinechart::{
     ChartStyle, Color, LinePattern, MainSeriesStyle, PaneId, Primitive, PrimitiveLayer,
     PrimitivePaintContext, PrimitiveScope,
@@ -22,10 +23,34 @@ const MAX_STEM_RISE: f64 = 14.0;
 const LABEL_GAP: f64 = 3.0;
 const EDGE_PAD: f64 = 2.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExtremesCacheKey {
+    store_id: u64,
+    generation: u64,
+    revision: u64,
+    view_revision: u64,
+    view_len: usize,
+    visible_start: usize,
+    visible_end: usize,
+    first_ts: Option<i64>,
+    last_ts: Option<i64>,
+    is_scalar_main: bool,
+    main_series_revision: Option<u64>,
+    main_style_discriminant: u8,
+    main_series_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedExtremes {
+    key: Option<ExtremesCacheKey>,
+    high: Option<VisibleExtreme>,
+    low: Option<VisibleExtreme>,
+}
+
 /// Pane-scoped `AboveSeries` primitive annotating the highest and lowest
 /// values currently visible on screen with an outward slanted leader line and
 /// formatted price label.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExtremesPrimitive {
     pane: PaneId,
     visible: bool,
@@ -36,6 +61,23 @@ pub struct ExtremesPrimitive {
     font_size: Option<f32>,
     stem_length: f64,
     stem_width: f32,
+    cached_extremes: RefCell<CachedExtremes>,
+    #[cfg(test)]
+    scan_count: std::cell::Cell<usize>,
+}
+
+impl PartialEq for ExtremesPrimitive {
+    fn eq(&self, other: &Self) -> bool {
+        self.pane == other.pane
+            && self.visible == other.visible
+            && self.show_high == other.show_high
+            && self.show_low == other.show_low
+            && self.high_color == other.high_color
+            && self.low_color == other.low_color
+            && self.font_size == other.font_size
+            && self.stem_length == other.stem_length
+            && self.stem_width == other.stem_width
+    }
 }
 
 impl Default for ExtremesPrimitive {
@@ -58,6 +100,9 @@ impl ExtremesPrimitive {
             font_size: None,
             stem_length: DEFAULT_STEM_LENGTH,
             stem_width: DEFAULT_STEM_WIDTH,
+            cached_extremes: RefCell::new(CachedExtremes::default()),
+            #[cfg(test)]
+            scan_count: std::cell::Cell::new(0),
         }
     }
 
@@ -257,7 +302,11 @@ fn find_visible_extremes(
             return (None, None);
         }
         match ctx.main_series_style() {
-            MainSeriesStyle::Candlestick | MainSeriesStyle::OhlcBar if !model.is_scalar_main() => {
+            MainSeriesStyle::Candlestick
+            | MainSeriesStyle::HollowCandlestick
+            | MainSeriesStyle::OhlcBar
+                if !model.is_scalar_main() =>
+            {
                 for view_index in visible {
                     if let Some(bar) = model.view_bar(view_index) {
                         consider_high(view_index, bar.high);
@@ -403,6 +452,71 @@ fn paint_extreme_marker(
     );
 }
 
+fn main_style_discriminant(style: MainSeriesStyle) -> u8 {
+    match style {
+        MainSeriesStyle::Candlestick => 0,
+        MainSeriesStyle::HollowCandlestick => 1,
+        MainSeriesStyle::OhlcBar => 2,
+        MainSeriesStyle::Scalar(_) => 3,
+        _ => 4,
+    }
+}
+
+impl ExtremesPrimitive {
+    fn visible_extremes_cached(
+        &self,
+        ctx: &PrimitivePaintContext<'_>,
+    ) -> (Option<VisibleExtreme>, Option<VisibleExtreme>) {
+        // Non-main panes read external `SeriesFrame` slices that do not carry a
+        // mutation revision, so bypass caching there to avoid stale extremes.
+        if !ctx.pane().is_some_and(PaneId::is_main) {
+            #[cfg(test)]
+            self.scan_count.set(self.scan_count.get() + 1);
+            return find_visible_extremes(ctx);
+        }
+        let model = ctx.model();
+        let store = model.store();
+        let visible = ctx.visible_range();
+        let (first_ts, last_ts) = if visible.is_empty() {
+            (None, None)
+        } else {
+            (
+                model.view_timestamp(visible.start),
+                model.view_timestamp(visible.end - 1),
+            )
+        };
+        let key = ExtremesCacheKey {
+            store_id: store.id(),
+            generation: store.generation(),
+            revision: store.revision(),
+            view_revision: model.view_revision(),
+            view_len: model.view_len(),
+            visible_start: visible.start,
+            visible_end: visible.end,
+            first_ts,
+            last_ts,
+            is_scalar_main: model.is_scalar_main(),
+            main_series_revision: model.main_series().map(ValueSeries::revision),
+            main_style_discriminant: main_style_discriminant(ctx.main_series_style()),
+            main_series_visible: ctx.is_main_series_visible(),
+        };
+        {
+            let cache = self.cached_extremes.borrow();
+            if cache.key == Some(key) {
+                return (cache.high, cache.low);
+            }
+        }
+        #[cfg(test)]
+        self.scan_count.set(self.scan_count.get() + 1);
+        let (high, low) = find_visible_extremes(ctx);
+        let mut cache = self.cached_extremes.borrow_mut();
+        cache.key = Some(key);
+        cache.high = high;
+        cache.low = low;
+        (high, low)
+    }
+}
+
 impl Primitive for ExtremesPrimitive {
     fn scope(&self) -> PrimitiveScope {
         PrimitiveScope::Pane(self.pane.clone())
@@ -412,13 +526,18 @@ impl Primitive for ExtremesPrimitive {
         PrimitiveLayer::AboveSeries
     }
 
+    fn is_hit_testable(&self) -> bool {
+        false
+    }
+
     fn autoscale_margins(
         &self,
-        _model: &ChartModel,
+        model: &ChartModel,
         visible_range: Range<usize>,
         style: &ChartStyle,
         inverted: bool,
     ) -> (f64, f64) {
+        let _ = model;
         if !self.visible || (!self.show_high && !self.show_low) || visible_range.is_empty() {
             return (0.0, 0.0);
         }
@@ -442,7 +561,7 @@ impl Primitive for ExtremesPrimitive {
         if !self.visible || (!self.show_high && !self.show_low) {
             return;
         }
-        let (high, low) = find_visible_extremes(ctx);
+        let (high, low) = self.visible_extremes_cached(ctx);
         let default_color = ctx.palette().text;
         let font_size = self
             .font_size
@@ -608,6 +727,205 @@ mod tests {
         assert_eq!(
             ext.autoscale_margins(&model, 0..10, &style, false),
             (0.0, 0.0)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn extremes_uses_bar_high_low_for_hollow_candlestick(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas};
+        use gpui_klinechart::core::{Bar, ValueScale, ValueScaleMode};
+        use gpui_klinechart::{
+            ChartFrame, MainSeriesStyle, PaneAxis, PrimitiveFrame, paint_chart_frame,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[
+                Bar::new(1_000, 100.0, 125.0, 80.0, 105.0, 10.0).unwrap(),
+                Bar::new(2_000, 105.0, 112.0, 98.0, 108.0, 12.0).unwrap(),
+            ])
+            .unwrap();
+        let captured = Rc::new(RefCell::new(None));
+        let cap_probe = captured.clone();
+
+        type ExtremesCapture = Rc<RefCell<Option<(Option<f64>, Option<f64>)>>>;
+        struct Probe(ExtremesCapture);
+        impl Primitive for Probe {
+            fn scope(&self) -> PrimitiveScope {
+                PrimitiveScope::Pane(PaneId::Main)
+            }
+            fn paint_plot(
+                &self,
+                ctx: &PrimitivePaintContext<'_>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) {
+                let (hi, lo) = find_visible_extremes(ctx);
+                *self.0.borrow_mut() = Some((hi.map(|v| v.value), lo.map(|v| v.value)));
+            }
+        }
+
+        struct Host {
+            model: ChartModel,
+            probe: Rc<Probe>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let model = self.model.clone();
+                let probe = self.probe.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let scale = ValueScale::new(ValueScaleMode::Linear, 70.0, 130.0).unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame = PrimitiveFrame::new(&scope, probe.as_ref());
+                        let frame = ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
+                            .with_main_series_style(MainSeriesStyle::HollowCandlestick)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let probe = Rc::new(Probe(cap_probe));
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                model,
+                probe,
+            })
+            .into();
+        win.update(cx, |_, window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert_eq!(*captured.borrow(), Some((Some(125.0), Some(80.0))));
+    }
+
+    #[gpui_kit::test]
+    fn extremes_caches_visible_scan_and_invalidates_on_data_view_or_style_change(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render, Styled as _, canvas};
+        use gpui_klinechart::core::{Bar, ValueScale, ValueScaleMode};
+        use gpui_klinechart::{
+            ChartFrame, MainSeriesStyle, PaneAxis, PrimitiveFrame, SeriesStyle, paint_chart_frame,
+        };
+        use std::rc::Rc;
+
+        let mut model = ChartModel::default();
+        model
+            .store_mut()
+            .try_replace_all(&[
+                Bar::new(1_000, 100.0, 120.0, 90.0, 105.0, 10.0).unwrap(),
+                Bar::new(2_000, 105.0, 115.0, 95.0, 110.0, 10.0).unwrap(),
+            ])
+            .unwrap();
+        let state = Rc::new(RefCell::new((model, MainSeriesStyle::Candlestick)));
+        let ext = Rc::new(ExtremesPrimitive::new());
+        assert!(!ext.is_hit_testable());
+
+        struct Host {
+            state: Rc<RefCell<(ChartModel, MainSeriesStyle)>>,
+            ext: Rc<ExtremesPrimitive>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let state = self.state.clone();
+                let ext = self.ext.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let guard = state.borrow();
+                        let scale = ValueScale::new(ValueScaleMode::Linear, 80.0, 150.0).unwrap();
+                        let axis = PaneAxis::new(PaneId::Main, scale, 1.0);
+                        let style = ChartStyle::dark();
+                        let scope = PrimitiveScope::Pane(PaneId::Main);
+                        let prim_frame = PrimitiveFrame::new(&scope, ext.as_ref());
+                        let frame = ChartFrame::new(&guard.0, std::slice::from_ref(&axis), &style)
+                            .with_main_series_style(guard.1)
+                            .with_primitives(std::slice::from_ref(&prim_frame));
+                        paint_chart_frame(frame, bounds, window, cx);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let w_state = state.clone();
+        let w_ext = ext.clone();
+        let win: gpui_kit::AnyWindowHandle = cx
+            .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+                state: w_state,
+                ext: w_ext,
+            })
+            .into();
+
+        // First paint scans once.
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(ext.scan_count.get(), 1);
+
+        // Repeated frame (e.g. hover move) reuses cached extremes without rescanning.
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(ext.scan_count.get(), 1);
+
+        // Tail bar upsert invalidates cache via revision.
+        state
+            .borrow_mut()
+            .0
+            .store_mut()
+            .try_upsert_last(Bar::new(2_000, 105.0, 140.0, 95.0, 130.0, 15.0).unwrap())
+            .unwrap();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(ext.scan_count.get(), 2);
+        assert_eq!(
+            ext.cached_extremes.borrow().high.map(|v| v.value),
+            Some(140.0)
+        );
+
+        // Switching main series style invalidates cache.
+        state.borrow_mut().1 =
+            MainSeriesStyle::Scalar(SeriesStyle::Line(gpui_klinechart::LineStyle::default()));
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(ext.scan_count.get(), 3);
+        assert_eq!(
+            ext.cached_extremes.borrow().high.map(|v| v.value),
+            Some(130.0)
+        );
+
+        // Changing view time ranges invalidates cache.
+        state
+            .borrow_mut()
+            .0
+            .try_set_view_time_ranges(&[(1_000, 1_500)])
+            .unwrap();
+        win.update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(ext.scan_count.get(), 4);
+        assert_eq!(
+            ext.cached_extremes.borrow().high.map(|v| v.value),
+            Some(105.0)
         );
     }
 }

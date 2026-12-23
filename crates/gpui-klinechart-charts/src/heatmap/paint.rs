@@ -6,6 +6,7 @@ use gpui_kit::{
     App, Bounds, ContentMask, Corners, Edges, FontWeight, Pixels, TextAlign, Window, fill, point,
     px, size,
 };
+use gpui_klinechart::ChartRenderCache;
 use gpui_klinechart::Color;
 use gpui_klinechart::core::civil_time_parts;
 
@@ -718,6 +719,7 @@ pub(super) fn paint_layout(
     hovered_cell: Option<&HeatmapCellHit>,
     cursor_local: Option<(f32, f32)>,
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -765,10 +767,11 @@ pub(super) fn paint_layout(
                     header_hsla.opacity(0.72),
                     FontWeight::NORMAL,
                     &style.font_family,
+                    text_cache,
                 );
             }
             if let Some(bar_rect) = layout.color_bar_rect {
-                paint_color_bar(ox, oy, bar_rect, style, window, cx);
+                paint_color_bar(ox, oy, bar_rect, style, text_cache, window, cx);
             }
             return;
         }
@@ -797,6 +800,7 @@ pub(super) fn paint_layout(
                     header_hsla,
                     lbl.weight,
                     &style.font_family,
+                    text_cache,
                 );
             });
         }
@@ -869,6 +873,7 @@ pub(super) fn paint_layout(
                             fg,
                             weight,
                             &style.font_family,
+                            text_cache,
                         );
                     }
                 },
@@ -877,7 +882,7 @@ pub(super) fn paint_layout(
 
         // Bottom diverging color-bar legend strip.
         if let Some(bar_rect) = layout.color_bar_rect {
-            paint_color_bar(ox, oy, bar_rect, style, window, cx);
+            paint_color_bar(ox, oy, bar_rect, style, text_cache, window, cx);
         }
 
         // Hover highlight border.
@@ -915,7 +920,9 @@ pub(super) fn paint_layout(
                 Some((lx, ly)) if lx.is_finite() && ly.is_finite() => (ox + lx, oy + ly),
                 _ => (ox + hit.x + hit.width * 0.5, oy + hit.y + hit.height * 0.5),
             };
-            paint_cell_tooltip(hit, anchor_x, anchor_y, bounds, style, window, cx);
+            paint_cell_tooltip(
+                hit, anchor_x, anchor_y, bounds, style, text_cache, window, cx,
+            );
         }
     });
 }
@@ -925,6 +932,7 @@ fn paint_color_bar(
     oy: f32,
     rect: (f32, f32, f32, f32),
     style: &HeatmapStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -980,6 +988,7 @@ fn paint_color_bar(
         label_color,
         FontWeight::NORMAL,
         &style.font_family,
+        text_cache,
     );
     let max_shaped = shape_text(
         window,
@@ -988,6 +997,7 @@ fn paint_color_bar(
         label_color,
         FontWeight::NORMAL,
         &style.font_family,
+        text_cache,
     );
     let center_shaped = shape_text(
         window,
@@ -996,6 +1006,7 @@ fn paint_color_bar(
         label_color,
         FontWeight::NORMAL,
         &style.font_family,
+        text_cache,
     );
     let min_w = f32::from(min_shaped.width);
     let max_w = f32::from(max_shaped.width);
@@ -1050,6 +1061,7 @@ fn paint_cell_tooltip(
     anchor_y: f32,
     container_bounds: Bounds<Pixels>,
     style: &HeatmapStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1085,5 +1097,6 @@ fn paint_cell_tooltip(
         style.tooltip_border,
         style.label_font_size.clamp(10.0, 12.5),
         &style.font_family,
+        text_cache,
     );
 }

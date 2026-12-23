@@ -2,18 +2,21 @@
 //! [`ShapesInteractionHelper`].
 //!
 //! Pre-seeds and supports interactive placement/editing of all shape kinds:
-//! - `TrendLine`, `Ray` (`extend_right`), `ExtendedLine` (via tool),
-//!   `HorizontalRay`, `HorizontalLine`, `VerticalLine`, `Rect`,
-//!   `ParallelChannel`, `FibRetracement`, `FibExtension`, `TextCallout`,
-//!   `PriceDateRange` ruler, `RiskReward` (long/short position), `Arrow`, and
-//!   `Polyline`.
-//! - Toolbar toggles for `Stay Drawing`, `Magnet` (OHLC snap), `Undo`/`Redo`,
-//!   custom `ShapeStyle` + handle styling, right/bottom `Axis Tags`, live
-//!   `Axis Tint` highlights while dragging/placing, `Clear All`, and
-//!   dark/light atomic theme switching.
-//! - Keyboard shortcuts: `Esc` cancels placement/drag or deselects;
+//! - `TrendLine` (optional inline stats), `Ray`, `ExtendedLine`,
+//!   `HorizontalRay`, `HorizontalLine`, `VerticalLine`, `CrossLine`, `Rect`,
+//!   `Ellipse`, `Triangle`, `ParallelChannel` (midline + extensions),
+//!   `FibRetracement`, `FibExtension`, `TextCallout` (multiline + leader),
+//!   `PriceDateRange`, `PriceRange`, `DateRange`, `RiskReward`, `Arrow`,
+//!   `Polyline` (close-on-first-vertex, `Alt+Click` delete vertex, double-click
+//!   insert vertex), `AnchoredVwap` (±σ bands), `Brush`, and `Highlighter`.
+//! - `Shift+Click` quick measure ruler, `Cmd/Ctrl+Click/Drag` multi-select &
+//!   marquee, `Alt+Drag` clone-on-drag, Z-order controls, `Stay Drawing`,
+//!   `Magnet` (OHLC snap), `Undo`/`Redo`, custom style/handles, axis tags/tint,
+//!   and dark/light theme switching.
+//! - Keyboard shortcuts: `Esc` cancels placement/drag/measure or deselects;
 //!   `Enter` commits a `Polyline`; `Cmd/Ctrl+Z` undoes; `Cmd/Ctrl+Shift+Z` or
-//!   `Ctrl+Y` redoes; `Delete`/`Backspace` removes the selected shape.
+//!   `Ctrl+Y` redoes; `Cmd/Ctrl+D` duplicates; `Arrow` keys nudge;
+//!   `Delete`/`Backspace` removes selected unlocked shape(s).
 //!
 //! Run with:
 //! `cargo run -p gpui-klinechart-overlays --example drawing_tools`
@@ -29,7 +32,7 @@ use gpui_klinechart::{
 };
 use gpui_klinechart_overlays::{
     DrawingTool, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
-    ShapesInteractionHelper, ShapesPrimitive,
+    ShapesInteractionHelper, ShapesPrimitive, VwapPriceSource,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -65,14 +68,20 @@ impl DrawingToolsView {
         ));
         seed_all_shapes(&mut shapes.borrow_mut(), &bars);
 
-        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
         let status = Rc::new(RefCell::new(
-            "All 13 ShapeKinds (14 shapes) seeded · Undo/Redo (Cmd/Ctrl+Z) · Magnet OHLC · Esc/Del"
+            "Shift+Click Quick Measure · Cmd/Ctrl+Click/Drag Multi-Select · Alt+Drag Clone · Arrows Nudge"
                 .to_owned(),
         ));
 
         let chart = cx.new(|_| KLineChart::new());
-        cx.observe(&chart, |_, _, cx| cx.notify()).detach();
+        let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+        let h_obs = helper.clone();
+        cx.observe(&chart, move |_, chart, cx| {
+            let desired = h_obs.borrow().desired_cursor();
+            chart.update(cx, |c, cx| c.set_cursor_override(desired, cx));
+            cx.notify();
+        })
+        .detach();
 
         let s_ptr = shapes.clone();
         let h_ptr = helper.clone();
@@ -117,7 +126,12 @@ impl DrawingToolsView {
                     *st_ptr.borrow_mut() = "Cancelled placement".to_owned();
                 } else if action == PointerAction::Consume
                     && (was_placing || prev_tool != DrawingTool::Select)
-                    && matches!(ev.kind, PointerEventKind::Down | PointerEventKind::DoubleClick)
+                    && matches!(
+                        ev.kind,
+                        PointerEventKind::Down
+                            | PointerEventKind::Up
+                            | PointerEventKind::DoubleClick
+                    )
                 {
                     *st_ptr.borrow_mut() = if h.tool() == DrawingTool::Select {
                         format!("Placed {prev_tool:?} · returned to Select")
@@ -148,11 +162,15 @@ impl DrawingToolsView {
                         "Redid shape command".to_owned()
                     } else if (mods.platform || mods.control) && key.eq_ignore_ascii_case("z") {
                         "Undid shape command".to_owned()
+                    } else if (mods.platform || mods.control) && key.eq_ignore_ascii_case("d") {
+                        "Duplicated selected shape(s)".to_owned()
                     } else {
                         match key {
                             "escape" => "Cancelled / deselected via Esc".to_owned(),
                             "enter" => "Committed Polyline via Enter".to_owned(),
-                            _ => "Deleted selected shape".to_owned(),
+                            "left" | "arrowleft" | "right" | "arrowright" | "up" | "arrowup"
+                            | "down" | "arrowdown" => "Nudged selected shape(s)".to_owned(),
+                            _ => "Deleted selected shape(s)".to_owned(),
                         }
                     };
                 }
@@ -174,7 +192,9 @@ impl DrawingToolsView {
     }
 
     fn invalidate(&self, cx: &mut Context<Self>) {
+        let desired = self.helper.borrow().desired_cursor();
         self.chart.update(cx, |chart, cx| {
+            chart.set_cursor_override(desired, cx);
             let _ = chart.invalidate_primitives(cx);
         });
         cx.notify();
@@ -308,15 +328,52 @@ impl DrawingToolsView {
         self.invalidate(cx);
     }
 
+    fn bring_front(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let moved = {
+            let mut s = self.shapes.borrow_mut();
+            let sel = s.selected();
+            sel.is_some_and(|id| {
+                self.helper
+                    .borrow_mut()
+                    .bring_to_front_recorded(&mut s, id)
+                    .is_some()
+            })
+        };
+        if moved {
+            *self.status.borrow_mut() = "Brought selected shape to front".to_owned();
+            self.invalidate(cx);
+        }
+    }
+
+    fn send_back(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let moved = {
+            let mut s = self.shapes.borrow_mut();
+            let sel = s.selected();
+            sel.is_some_and(|id| {
+                self.helper
+                    .borrow_mut()
+                    .send_to_back_recorded(&mut s, id)
+                    .is_some()
+            })
+        };
+        if moved {
+            *self.status.borrow_mut() = "Sent selected shape to back".to_owned();
+            self.invalidate(cx);
+        }
+    }
+
     fn reseed_demo(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut s = self.shapes.borrow_mut();
         seed_all_shapes(&mut s, &self.bars);
+        s.set_show_axis_labels(self.show_axis_tags);
+        s.set_show_axis_highlights(self.show_axis_tint);
         let mut h = self.helper.borrow_mut();
         h.clear_history();
         h.set_tool(DrawingTool::Select, &mut s);
         drop(h);
         drop(s);
-        *self.status.borrow_mut() = "Restored all 14 pre-seeded shapes (13 ShapeKinds)".to_owned();
+        *self.status.borrow_mut() =
+            "Restored pre-seeded shapes (incl. AVWAP, Ellipse, Callout leader)".to_owned();
         self.invalidate(cx);
     }
 
@@ -376,19 +433,29 @@ impl Render for DrawingToolsView {
             ("t-sel", "Select", DrawingTool::Select),
             ("t-trend", "TrendLine", DrawingTool::TrendLine),
             ("t-ray", "Ray", DrawingTool::Ray),
-            ("t-ext", "ExtendedLine", DrawingTool::ExtendedLine),
+            ("t-ext", "Extended", DrawingTool::ExtendedLine),
             ("t-hline", "H-Line", DrawingTool::HorizontalLine),
             ("t-hray", "H-Ray", DrawingTool::HorizontalRay),
             ("t-vline", "V-Line", DrawingTool::VerticalLine),
+            ("t-cross", "Cross", DrawingTool::CrossLine),
             ("t-rect", "Rect", DrawingTool::Rect),
+            ("t-ell", "Ellipse", DrawingTool::Ellipse),
+            ("t-tri", "Triangle", DrawingTool::Triangle),
             ("t-chan", "Channel", DrawingTool::ParallelChannel),
             ("t-fib-r", "FibRet", DrawingTool::FibRetracement),
             ("t-fib-e", "FibExt", DrawingTool::FibExtension),
-            ("t-rng", "Range", DrawingTool::PriceDateRange),
+            ("t-rng", "P&D Range", DrawingTool::PriceDateRange),
+            ("t-prng", "PriceRng", DrawingTool::PriceRange),
+            ("t-drng", "DateRng", DrawingTool::DateRange),
             ("t-long", "Long R:R", DrawingTool::LongPosition),
             ("t-short", "Short R:R", DrawingTool::ShortPosition),
             ("t-arrow", "Arrow", DrawingTool::Arrow),
             ("t-poly", "Polyline", DrawingTool::Polyline),
+            ("t-avwap", "AVWAP", DrawingTool::AnchoredVwap),
+            ("t-brush", "Brush", DrawingTool::Brush),
+            ("t-hi", "Highlight", DrawingTool::Highlighter),
+            ("t-txt", "Callout", DrawingTool::TextCallout),
+            ("t-erase", "Eraser", DrawingTool::Eraser),
         ];
 
         let mut tool_row = div().flex().flex_wrap().items_center().gap(px(5.0));
@@ -417,98 +484,97 @@ impl Render for DrawingToolsView {
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
+                            .child("drawing_tools")
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child("drawing_tools")
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(muted)
-                                            .child(format!("{shape_count} shapes · {status_text}")),
-                                    ),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(muted)
+                                    .child(format!("{shape_count} shapes · {status_text}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(btn("stay", "Stay Drawing", stay_drawing).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::toggle_stay_drawing),
+                            ))
+                            .child(
+                                btn("magnet", "Magnet", magnet_on).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::toggle_magnet),
+                                ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .gap(px(5.0))
-                                    .child(btn("stay", "Stay Drawing", stay_drawing).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_stay_drawing),
-                                    ))
-                                    .child(btn("magnet", "Magnet", magnet_on).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_magnet),
-                                    ))
-                                    .child(btn("undo", "Undo", can_undo).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::undo_cmd),
-                                    ))
-                                    .child(btn("redo", "Redo", can_redo).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::redo_cmd),
-                                    ))
-                                    .child(btn("style", "Style", self.custom_style).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_custom_style),
-                                    ))
-                                    .child(
-                                        btn("tags", "Axis Tags", self.show_axis_tags)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.show_axis_tags = !this.show_axis_tags;
-                                                    this.shapes
-                                                        .borrow_mut()
-                                                        .set_show_axis_labels(this.show_axis_tags);
-                                                    this.invalidate(cx);
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        btn("tint", "Axis Tint", self.show_axis_tint)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.show_axis_tint = !this.show_axis_tint;
-                                                    this.shapes
-                                                        .borrow_mut()
-                                                        .set_show_axis_highlights(
-                                                            this.show_axis_tint,
-                                                        );
-                                                    this.invalidate(cx);
-                                                }),
-                                            ),
-                                    )
-                                    .child(btn("clear", "Clear All", false).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::clear_all),
-                                    ))
-                                    .child(btn("reseed", "Reset Demo", false).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::reseed_demo),
-                                    ))
-                                    .child(
-                                        btn(
-                                            "theme",
-                                            if self.dark {
-                                                "Theme: Dark"
-                                            } else {
-                                                "Theme: Light"
-                                            },
-                                            !self.dark,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(Self::toggle_theme),
-                                        ),
-                                    ),
+                                btn("undo", "Undo", can_undo)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::undo_cmd)),
+                            )
+                            .child(
+                                btn("redo", "Redo", can_redo)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::redo_cmd)),
+                            )
+                            .child(btn("style", "Style", self.custom_style).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::toggle_custom_style),
+                            ))
+                            .child(btn("tags", "Axis Tags", self.show_axis_tags).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_axis_tags = !this.show_axis_tags;
+                                    this.shapes
+                                        .borrow_mut()
+                                        .set_show_axis_labels(this.show_axis_tags);
+                                    this.invalidate(cx);
+                                }),
+                            ))
+                            .child(btn("tint", "Axis Tint", self.show_axis_tint).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_axis_tint = !this.show_axis_tint;
+                                    this.shapes
+                                        .borrow_mut()
+                                        .set_show_axis_highlights(this.show_axis_tint);
+                                    this.invalidate(cx);
+                                }),
+                            ))
+                            .child(
+                                btn("front", "Front", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::bring_front),
+                                ),
+                            )
+                            .child(
+                                btn("back", "Back", false)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::send_back)),
+                            )
+                            .child(
+                                btn("clear", "Clear All", false)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::clear_all)),
+                            )
+                            .child(
+                                btn("reseed", "Reset Demo", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::reseed_demo),
+                                ),
+                            )
+                            .child(
+                                btn(
+                                    "theme",
+                                    if self.dark {
+                                        "Theme: Dark"
+                                    } else {
+                                        "Theme: Light"
+                                    },
+                                    !self.dark,
+                                )
+                                .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme)),
                             ),
                     )
                     .child(tool_row),
@@ -537,6 +603,7 @@ fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
             end: ShapeAnchor::new(bars[92].timestamp, bars[92].high),
             extend_left: false,
             extend_right: false,
+            show_stats: true,
         }))
         .expect("trendline");
     // 2. Ray
@@ -590,16 +657,17 @@ fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
     .expect("fib retracement");
     // 9. FibExtension
     s.try_add(ShapeEntity::new(ShapeKind::fib_extension(
-        ShapeAnchor::new(bars[110].timestamp, bars[110].low),
-        ShapeAnchor::new(bars[122].timestamp, bars[122].high),
-        ShapeAnchor::new(bars[130].timestamp, bars[130].low + 0.5),
+        ShapeAnchor::new(bars[104].timestamp, bars[104].low),
+        ShapeAnchor::new(bars[114].timestamp, bars[114].high),
+        ShapeAnchor::new(bars[120].timestamp, bars[120].low + 0.5),
     )))
     .expect("fib extension");
-    // 10. TextCallout
+    // 10. TextCallout with leader line
     s.try_add(ShapeEntity::new(ShapeKind::TextCallout {
         anchor: ShapeAnchor::new(bars[102].timestamp, bars[102].high + 1.0),
-        text: "Breakout Callout".to_owned(),
+        text: "Breakout\nCallout".to_owned(),
         fill_color: None,
+        leader: Some(ShapeAnchor::new(bars[98].timestamp, bars[98].high)),
     }))
     .expect("text callout");
     // 11. PriceDateRange ruler
@@ -609,11 +677,11 @@ fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
     )))
     .expect("price date range");
     // 12. RiskReward (long position)
-    let entry_p = bars[62].close;
+    let entry_p = bars[58].close;
     s.try_add(ShapeEntity::new(ShapeKind::long_position(
-        ShapeAnchor::new(bars[62].timestamp, entry_p),
-        ShapeAnchor::new(bars[62].timestamp, entry_p - 1.8),
-        ShapeAnchor::new(bars[76].timestamp, entry_p + 3.6),
+        ShapeAnchor::new(bars[58].timestamp, entry_p),
+        ShapeAnchor::new(bars[58].timestamp, entry_p - 1.8),
+        ShapeAnchor::new(bars[72].timestamp, entry_p + 3.6),
     )))
     .expect("long position");
     // 13. Arrow
@@ -635,6 +703,21 @@ fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
     ]));
     poly.style = ShapeStyle::default().with_color(Color::from_rgb_hex(0x10b981));
     s.try_add(poly).expect("polyline");
+    // 15. Anchored VWAP with ±1σ band
+    let mut avwap = ShapeEntity::new(ShapeKind::AnchoredVwap {
+        anchor_timestamp: bars[48].timestamp,
+        source: VwapPriceSource::Hlc3,
+        std_dev_bands: vec![1.0],
+    });
+    avwap.style = ShapeStyle::default().with_color(Color::from_rgb_hex(0x38bdf8));
+    s.try_add(avwap).expect("anchored vwap");
+    // 16. Ellipse
+    let mut ellipse = ShapeEntity::new(ShapeKind::ellipse(
+        ShapeAnchor::new(bars[134].timestamp, bars[134].low - 0.8),
+        ShapeAnchor::new(bars[146].timestamp, bars[146].high + 0.8),
+    ));
+    ellipse.style = ShapeStyle::default().with_color(Color::from_rgb_hex(0xe879f9));
+    s.try_add(ellipse).expect("ellipse");
 
     s.set_selected(Some(trend));
 }

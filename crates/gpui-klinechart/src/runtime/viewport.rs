@@ -10,7 +10,6 @@ use super::ChartRuntime;
 use crate::callbacks::{ChartHitRegion, ChartPointerEvent, PointerEventKind};
 use crate::error::ChartError;
 use crate::interaction::ActiveDrag;
-use crate::layout::pane_effective_height;
 use crate::options::CrosshairMode;
 use crate::pane::{PaneId, ValueScaleId};
 use crate::primitive::{PrimitiveHit, PrimitiveId};
@@ -102,15 +101,28 @@ impl ChartRuntime {
         x >= 0.0 && x <= width && y >= plot_bottom && y <= height
     }
 
+    pub(crate) fn set_cursor_override(&mut self, cursor: Option<CursorStyle>) -> bool {
+        if self.cursor_override == cursor {
+            return false;
+        }
+        self.cursor_override = cursor;
+        true
+    }
+
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         match self.pointer.drag {
             ActiveDrag::ScaleTime { .. } => return CursorStyle::ResizeLeftRight,
             ActiveDrag::ScaleValue { .. } | ActiveDrag::ResizePane { .. } => {
                 return CursorStyle::ResizeUpDown;
             }
-            ActiveDrag::PanTime { .. } => return CursorStyle::ClosedHand,
+            ActiveDrag::PanTime { engaged: true, .. } => return CursorStyle::ClosedHand,
+            ActiveDrag::PanTime { engaged: false, .. } => {}
             ActiveDrag::ExternalCapture { .. } => {
-                return self.pointer.hover_cursor.unwrap_or(CursorStyle::ClosedHand);
+                return self
+                    .pointer
+                    .hover_cursor
+                    .or(self.cursor_override)
+                    .unwrap_or(CursorStyle::Arrow);
             }
             ActiveDrag::None => {}
         }
@@ -130,7 +142,7 @@ impl ChartRuntime {
         } else if self.point_in_left_axis_strip(local) {
             CursorStyle::Arrow
         } else if self.point_in_bounds(local) {
-            CursorStyle::Crosshair
+            self.cursor_override.unwrap_or(CursorStyle::Crosshair)
         } else {
             CursorStyle::Arrow
         }
@@ -175,12 +187,14 @@ impl ChartRuntime {
 
         let pane = pane_index.and_then(|idx| self.panes.get(idx).map(|axis| axis.id.clone()));
 
-        let (mut logical_index, mut timestamp) = self
-            .bounds
-            .and_then(|bounds| {
-                let (plot_x, _, plot_w, _) = self.plot_area()?;
-                let origin_x = f32::from(bounds.origin.x) as f64;
-                let proj = self.model.time_projection(origin_x + plot_x, plot_w)?;
+        let time_projection = self.bounds.and_then(|bounds| {
+            let (plot_x, _, plot_w, _) = self.plot_area()?;
+            let origin_x = f32::from(bounds.origin.x) as f64;
+            self.model.time_projection(origin_x + plot_x, plot_w)
+        });
+        let (mut logical_index, mut timestamp) = time_projection
+            .as_ref()
+            .and_then(|proj| {
                 let logical = proj.x_to_logical(f32::from(window_position.x) as f64)?;
                 let ts = self.logical_to_timestamp(logical);
                 Some((Some(logical), ts))
@@ -194,23 +208,32 @@ impl ChartRuntime {
                 let axis = self.panes.get(idx)?;
                 let origin_y = f32::from(bounds.origin.y) as f64;
                 let wy = f32::from(window_position.y) as f64;
-                let (scale, non_negative) = if region == ChartHitRegion::LeftValueAxis {
+                let (scale, scale_id, non_negative) = if region == ChartHitRegion::LeftValueAxis {
                     let sec = axis.secondary_scale(&ValueScaleId::Left)?;
-                    (&sec.scale, sec.all_non_negative)
+                    let non_neg = if sec.mirrored_to_right {
+                        axis.is_non_negative(
+                            &self.model,
+                            self.main_series_style,
+                            self.main_series_visible,
+                        )
+                    } else {
+                        sec.all_non_negative
+                    };
+                    (&sec.scale, &ValueScaleId::Left, non_neg)
                 } else {
                     let non_neg = axis.is_non_negative(
                         &self.model,
                         self.main_series_style,
                         self.main_series_visible,
                     );
-                    (&axis.scale, non_neg)
+                    (&axis.scale, &ValueScaleId::Right, non_neg)
                 };
-                let (proj_h, _) = pane_effective_height(
+                let (proj_h, _) = axis.scale_effective_height_and_inset(
+                    scale_id,
+                    &self.model,
+                    self.main_series_style,
+                    self.main_series_visible,
                     rect.height,
-                    non_negative,
-                    scale.is_inverted(),
-                    scale.mode(),
-                    scale.min(),
                     self.style.label_font_size,
                 );
                 let proj = scale.projection(origin_y + rect.top, proj_h)?;
@@ -234,7 +257,11 @@ impl ChartRuntime {
         }
 
         let local_position = local.map(|(lx, ly)| point(px(lx as f32), px(ly as f32)));
+        let container_origin_x = self.bounds.map(|b| f32::from(b.origin.x) as f64);
         let container_origin_y = self.bounds.map(|b| f32::from(b.origin.y) as f64);
+        let view_timestamps = time_projection
+            .as_ref()
+            .map(|_| self.cached_view_timestamps());
 
         ChartPointerEvent {
             kind,
@@ -250,6 +277,9 @@ impl ChartRuntime {
             hit,
             value_projection,
             container_origin_y,
+            time_projection,
+            container_origin_x,
+            view_timestamps,
         }
     }
 
@@ -606,23 +636,13 @@ impl ChartRuntime {
         let slot = self.pane_slot(pane)?;
         let rect = self.pane_rect(slot)?;
         let axis = self.panes.get(slot)?;
-        let (scale, non_negative) = if scale_id.is_right() {
-            let non_neg = axis.is_non_negative(
-                &self.model,
-                self.main_series_style,
-                self.main_series_visible,
-            );
-            (&axis.scale, non_neg)
-        } else {
-            let sec = axis.secondary_scale(scale_id)?;
-            (&sec.scale, sec.all_non_negative)
-        };
-        let (proj_h, _) = pane_effective_height(
+        let scale = axis.scale_for(scale_id)?;
+        let (proj_h, _) = axis.scale_effective_height_and_inset(
+            scale_id,
+            &self.model,
+            self.main_series_style,
+            self.main_series_visible,
             rect.height,
-            non_negative,
-            scale.is_inverted(),
-            scale.mode(),
-            scale.min(),
             self.style.label_font_size,
         );
         scale.projection(origin_y + rect.top, proj_h)
@@ -829,8 +849,15 @@ impl ChartRuntime {
     /// Dispatches built-in keyboard navigation when enabled. Returns `true`
     /// when `key` matched a navigation shortcut (so callers stop propagation),
     /// regardless of whether the viewport hit an edge clamp.
-    pub(crate) fn handle_key_navigation(&mut self, key: &str, shift: bool) -> bool {
+    pub(crate) fn handle_key_navigation(&mut self, key: &str, shift: bool, alt: bool) -> bool {
         if !self.options.enable_keyboard_navigation {
+            return false;
+        }
+        if alt {
+            if key.eq_ignore_ascii_case("r") {
+                self.fit_content();
+                return true;
+            }
             return false;
         }
         let pan_bars = if shift {
@@ -838,11 +865,24 @@ impl ChartRuntime {
         } else {
             self.options.keyboard_pan_bars
         };
+        let page_bars = self
+            .visible_logical_range()
+            .map(|(from, to)| ((to - from).abs() * 0.8).max(1.0))
+            .unwrap_or(self.options.keyboard_pan_bars);
         if key.eq_ignore_ascii_case("left") || key.eq_ignore_ascii_case("arrowleft") {
             let _ = self.pan_by_bars(-pan_bars);
             true
         } else if key.eq_ignore_ascii_case("right") || key.eq_ignore_ascii_case("arrowright") {
             let _ = self.pan_by_bars(pan_bars);
+            true
+        } else if key.eq_ignore_ascii_case("pageup") {
+            let _ = self.pan_by_bars(-page_bars);
+            true
+        } else if key.eq_ignore_ascii_case("pagedown") {
+            let _ = self.pan_by_bars(page_bars);
+            true
+        } else if key == "0" {
+            self.fit_content();
             true
         } else if key == "+" || key == "=" {
             let factor = self.options.keyboard_zoom_factor;
@@ -1002,16 +1042,18 @@ impl ChartRuntime {
                 }
                 let sec_count = self.panes[slot].extra_scales.len();
                 for sec_idx in 0..sec_count {
-                    let (scale_id, auto_scale) = {
+                    let (scale_id, auto_scale, mirrored) = {
                         let sec = &self.panes[slot].extra_scales[sec_idx];
-                        (sec.id.clone(), sec.auto_scale)
+                        (sec.id.clone(), sec.auto_scale, sec.mirrored_to_right)
                     };
-                    if auto_scale
+                    if !mirrored
+                        && auto_scale
                         && let Ok(c) = self.fit_pane_scale(slot, &scale_id, padding_fraction)
                     {
                         changed |= c;
                     }
                 }
+                changed |= self.sync_mirrored_left_from_right(slot);
             }
         }
         Ok(changed)
@@ -1057,10 +1099,49 @@ impl ChartRuntime {
         self.reset_view_after_filter_change();
     }
 
+    pub(crate) fn handle_double_click(&mut self, local: (f64, f64)) -> bool {
+        self.pointer.kinetic.reset();
+        if !self.point_in_bounds(local) {
+            return false;
+        }
+        self.pointer.cursor_local = Some(local);
+        if self.point_in_time_axis(local) {
+            if self.options.handle_scale.axis_double_click_reset_time {
+                self.restore_default_time_scale();
+                true
+            } else {
+                false
+            }
+        } else if self.separator_at(local).is_some() {
+            false
+        } else if let Some(pane) = self.left_axis_pane_at(local) {
+            if self.options.handle_scale.axis_double_click_reset_price {
+                self.reset_pane_scale_for(pane, &ValueScaleId::Left);
+                true
+            } else {
+                false
+            }
+        } else if self.point_in_left_axis_strip(local) {
+            false
+        } else if let Some(pane) = self.axis_pane_at(local) {
+            if self.options.handle_scale.axis_double_click_reset_price {
+                self.reset_pane_scale(pane);
+                true
+            } else {
+                false
+            }
+        } else if self.options.handle_scale.plot_double_click_fit {
+            self.fit_content();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_pointer_press(
         &mut self,
         local: (f64, f64),
-        click_count: usize,
+        _click_count: usize,
         now_ms: f64,
     ) -> bool {
         self.pointer.kinetic.reset();
@@ -1068,45 +1149,35 @@ impl ChartRuntime {
             return false;
         }
         self.pointer.cursor_local = Some(local);
-        if click_count >= 2 {
-            if self.point_in_time_axis(local) {
-                self.restore_default_time_scale();
-            } else if self.separator_at(local).is_some() {
-                // Double-clicking a separator keeps pane sizes unchanged.
-            } else if let Some(pane) = self.left_axis_pane_at(local) {
-                self.reset_pane_scale_for(pane, &ValueScaleId::Left);
-            } else if self.point_in_left_axis_strip(local) {
-                // Blank gutter beside panes without a Left scale ignores double-click.
-                self.pointer.drag = ActiveDrag::None;
-                return false;
-            } else if let Some(pane) = self.axis_pane_at(local) {
-                self.reset_pane_scale(pane);
-            } else {
-                self.fit_content();
-            }
-            self.pointer.drag = ActiveDrag::None;
-            return true;
-        }
         if self.point_in_time_axis(local) {
+            if !self.options.handle_scale.axis_pressed_mouse_move_time {
+                return false;
+            }
             self.pointer.drag = ActiveDrag::ScaleTime {
                 start_x: local.0,
                 snapshot_spacing: self.model.time_scale().bar_spacing(),
                 snapshot_offset: self.model.time_scale().right_offset(),
             };
-        } else if let Some(boundary) = self.separator_at(local)
-            && let Some((upper_slot, lower_slot)) = self.resize_pair_for_boundary(boundary)
-        {
-            let upper_weight =
-                crate::layout::sanitize_weight(self.pane_weight(upper_slot).unwrap_or(1.0));
-            let lower_weight =
-                crate::layout::sanitize_weight(self.pane_weight(lower_slot).unwrap_or(1.0));
-            self.pointer.drag = ActiveDrag::ResizePane {
-                boundary,
-                start_y: local.1,
-                upper_weight,
-                lower_weight,
-            };
+        } else if let Some(boundary) = self.separator_at(local) {
+            if !self.options.handle_scale.pane_separator_drag {
+                return false;
+            }
+            if let Some((upper_slot, lower_slot)) = self.resize_pair_for_boundary(boundary) {
+                let upper_weight =
+                    crate::layout::sanitize_weight(self.pane_weight(upper_slot).unwrap_or(1.0));
+                let lower_weight =
+                    crate::layout::sanitize_weight(self.pane_weight(lower_slot).unwrap_or(1.0));
+                self.pointer.drag = ActiveDrag::ResizePane {
+                    boundary,
+                    start_y: local.1,
+                    upper_weight,
+                    lower_weight,
+                };
+            }
         } else if let Some(pane) = self.left_axis_pane_at(local) {
+            if !self.options.handle_scale.axis_pressed_mouse_move_price {
+                return false;
+            }
             if let Some(snapshot) = self.pane_drag_snapshot_for(pane, &ValueScaleId::Left, local.1)
             {
                 self.pointer.drag = ActiveDrag::ScaleValue {
@@ -1116,6 +1187,9 @@ impl ChartRuntime {
                 };
             }
         } else if let Some(pane) = self.axis_pane_at(local) {
+            if !self.options.handle_scale.axis_pressed_mouse_move_price {
+                return false;
+            }
             if let Some(snapshot) = self.pane_drag_snapshot(pane, local.1) {
                 self.pointer.drag = ActiveDrag::ScaleValue {
                     pane,
@@ -1127,18 +1201,43 @@ impl ChartRuntime {
             // Blank gutter beside panes without a Left scale must not start a plot pan.
             return false;
         } else {
+            if !self.options.handle_scroll.pressed_mouse_move {
+                return false;
+            }
             let pane = self.pane_at_y(local.1).unwrap_or(self.main_pane_slot);
             let value_scroll = if self.pane_auto_scale(pane) || self.pane_is_zero_locked(pane) {
                 None
             } else {
                 self.pane_drag_snapshot(pane, local.1)
             };
+            let left_value_scroll = self
+                .panes
+                .get(pane)
+                .filter(|axis| axis.has_left_scale() && !axis.is_left_scale_mirrored())
+                .and_then(|_| {
+                    let auto = self.is_pane_scale_auto_enabled(pane, &ValueScaleId::Left);
+                    let zero_locked = matches!(
+                        self.pane_scale_policy_for(pane, &ValueScaleId::Left),
+                        Some((_, Some(_)))
+                    );
+                    (!auto && !zero_locked)
+                        .then(|| self.pane_drag_snapshot_for(pane, &ValueScaleId::Left, local.1))
+                        .flatten()
+                });
+            let engaged = self.options.handle_scroll.drag_deadzone_px <= 0.0;
             self.pointer.drag = ActiveDrag::PanTime {
+                origin_x: local.0,
+                origin_y: local.1,
+                press_time_ms: now_ms,
                 last_x: local.0,
                 pane,
+                engaged,
                 value_scroll,
+                left_value_scroll,
             };
-            self.pointer.kinetic.add_position(local.0, now_ms);
+            if engaged && self.options.handle_scroll.kinetic {
+                self.pointer.kinetic.add_position(local.0, now_ms);
+            }
         }
         true
     }
@@ -1158,24 +1257,56 @@ impl ChartRuntime {
         match self.pointer.drag {
             ActiveDrag::None | ActiveDrag::ExternalCapture { .. } => {}
             ActiveDrag::PanTime {
+                origin_x,
+                origin_y,
+                press_time_ms,
                 last_x,
                 pane,
+                mut engaged,
                 value_scroll,
+                left_value_scroll,
             } => {
+                if !engaged {
+                    let dist = (local.0 - origin_x).hypot(local.1 - origin_y);
+                    if !dist.is_finite() || dist <= self.options.handle_scroll.drag_deadzone_px {
+                        return changed;
+                    }
+                    engaged = true;
+                    if self.options.handle_scroll.kinetic {
+                        self.pointer.kinetic.add_position(origin_x, press_time_ms);
+                    }
+                }
                 let dx = local.0 - last_x;
                 if dx != 0.0 && dx.is_finite() && self.pan_by_pixels(dx) {
                     changed = true;
                 }
-                self.pointer.kinetic.add_position(local.0, now_ms);
+                if self.options.handle_scroll.kinetic {
+                    self.pointer.kinetic.add_position(local.0, now_ms);
+                }
                 if let Some(snapshot) = value_scroll
                     && self.pan_pane_value_from_snapshot(pane, snapshot, local.1)
                 {
                     changed = true;
                 }
+                if let Some(left_snapshot) = left_value_scroll
+                    && self.pan_pane_scale_from_snapshot(
+                        pane,
+                        &ValueScaleId::Left,
+                        left_snapshot,
+                        local.1,
+                    )
+                {
+                    changed = true;
+                }
                 self.pointer.drag = ActiveDrag::PanTime {
+                    origin_x,
+                    origin_y,
+                    press_time_ms,
                     last_x: local.0,
                     pane,
+                    engaged,
                     value_scroll,
+                    left_value_scroll,
                 };
             }
             ActiveDrag::ScaleValue {
@@ -1235,9 +1366,15 @@ impl ChartRuntime {
     ) -> bool {
         let drag = std::mem::replace(&mut self.pointer.drag, ActiveDrag::None);
         match drag {
-            ActiveDrag::PanTime { last_x, .. } if !reduce_motion => {
+            ActiveDrag::PanTime {
+                last_x, engaged, ..
+            } if !reduce_motion && engaged && self.options.handle_scroll.kinetic => {
                 let position = local_x.unwrap_or(last_x);
-                let started = self.pointer.kinetic.begin(position, now_ms);
+                let started = self.pointer.kinetic.begin(
+                    position,
+                    now_ms,
+                    self.options.handle_scroll.kinetic_damping,
+                );
                 if !started {
                     self.pointer.kinetic.reset();
                 }
@@ -1259,7 +1396,13 @@ impl ChartRuntime {
         active
     }
 
-    pub(crate) fn scroll_wheel(&mut self, local: Option<(f64, f64)>, dx: f64, dy: f64) -> bool {
+    pub(crate) fn scroll_wheel(
+        &mut self,
+        local: Option<(f64, f64)>,
+        dx: f64,
+        dy: f64,
+        zoom_modifier_held: bool,
+    ) -> bool {
         self.pointer.kinetic.reset();
         let Some(local) = local else {
             return false;
@@ -1270,6 +1413,9 @@ impl ChartRuntime {
         self.pointer.cursor_local = Some(local);
         let mut changed = false;
         if self.point_in_time_axis(local) {
+            if !self.options.handle_scale.axis_wheel_time {
+                return false;
+            }
             let scale_delta = if dy.abs() >= dx.abs() { dy } else { -dx };
             if scale_delta.abs() > 0.1 {
                 let steps = (scale_delta / self.options.time_axis_wheel_step_px).clamp(-3.0, 3.0);
@@ -1278,6 +1424,9 @@ impl ChartRuntime {
                 }
             }
         } else if let Some(pane) = self.left_axis_pane_at(local) {
+            if !self.options.handle_scale.axis_wheel_price {
+                return false;
+            }
             if dy.abs() > 0.1 {
                 let clamped = dy.clamp(
                     -self.options.value_wheel_max_pixels,
@@ -1291,6 +1440,9 @@ impl ChartRuntime {
         } else if self.point_in_left_axis_strip(local) {
             return false;
         } else if let Some(pane) = self.axis_pane_at(local) {
+            if !self.options.handle_scale.axis_wheel_price {
+                return false;
+            }
             if dy.abs() > 0.1 {
                 let clamped = dy.clamp(
                     -self.options.value_wheel_max_pixels,
@@ -1302,10 +1454,25 @@ impl ChartRuntime {
                 }
             }
         } else {
-            if dx.abs() > 0.1 && self.pan_by_pixels(dx) {
+            let allow_pan = self.options.handle_scroll.mouse_wheel_pan;
+            let allow_zoom = self.options.handle_scale.mouse_wheel
+                && (!self.options.handle_scale.wheel_zoom_requires_modifier || zoom_modifier_held);
+            let has_dx = dx.abs() > 0.1;
+            let has_dy = dy.abs() > 0.1;
+            let (do_pan, do_zoom) =
+                if self.options.handle_scroll.dominant_axis_lock && has_dx && has_dy {
+                    if dx.abs() >= dy.abs() {
+                        (allow_pan, false)
+                    } else {
+                        (false, allow_zoom)
+                    }
+                } else {
+                    (allow_pan && has_dx, allow_zoom && has_dy)
+                };
+            if do_pan && self.pan_by_pixels(dx) {
                 changed = true;
             }
-            if dy.abs() > 0.1 {
+            if do_zoom {
                 let steps = (dy / self.options.time_axis_wheel_step_px).clamp(-3.0, 3.0);
                 if self.zoom_time_around(local.0, steps) {
                     changed = true;

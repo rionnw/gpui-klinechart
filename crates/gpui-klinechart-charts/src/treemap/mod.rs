@@ -17,7 +17,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, TextAlign,
     Window, canvas, div, fill, point, px, size,
 };
-use gpui_klinechart::{Color, TrendPalette, ValueFormatter};
+use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
 use crate::render_util::{
     color_to_hsla, format_compact_number, format_signed_pct, opt_arc_eq, paint_tooltip_card,
@@ -383,6 +383,31 @@ pub fn paint_treemap(
     window: &mut Window,
     cx: &mut App,
 ) {
+    paint_treemap_with_cache(
+        layout,
+        style,
+        hovered_index,
+        cursor_local,
+        container_bounds,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Variant of [`paint_treemap`] reusing a caller-owned [`ChartRenderCache`]
+/// for shaped tile and tooltip text across frames.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_treemap_with_cache(
+    layout: &TreemapLayout,
+    style: &TreemapStyle,
+    hovered_index: Option<usize>,
+    cursor_local: Option<(f32, f32)>,
+    container_bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if style.validate().is_err() {
         return;
     }
@@ -469,6 +494,7 @@ pub fn paint_treemap(
                                         chg_color,
                                         FontWeight::MEDIUM,
                                         &style.font_family,
+                                        text_cache,
                                     ))
                                 } else {
                                     None
@@ -485,6 +511,7 @@ pub fn paint_treemap(
                                     group_text,
                                     FontWeight::SEMIBOLD,
                                     &style.font_family,
+                                    text_cache,
                                 );
                                 window.with_content_mask(
                                     Some(ContentMask {
@@ -523,7 +550,7 @@ pub fn paint_treemap(
                         );
                     }
                 } else {
-                    paint_leaf_tile(tile, tile_bounds, style, window, cx);
+                    paint_leaf_tile(tile, tile_bounds, style, text_cache, window, cx);
                 }
             }
 
@@ -567,6 +594,7 @@ pub fn paint_treemap(
                     anchor_y,
                     container_bounds,
                     style,
+                    text_cache,
                     window,
                     cx,
                 );
@@ -579,6 +607,7 @@ fn paint_leaf_tile(
     tile: &TreemapTile,
     tile_bounds: Bounds<Pixels>,
     style: &TreemapStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -628,6 +657,7 @@ fn paint_leaf_tile(
                 fg,
                 FontWeight::BOLD,
                 &style.font_family,
+                text_cache,
             );
             let label_lh = (label_fs * 1.2).ceil();
 
@@ -641,6 +671,7 @@ fn paint_leaf_tile(
                         fg_muted,
                         FontWeight::MEDIUM,
                         &style.font_family,
+                        text_cache,
                     ),
                     (change_fs * 1.22).ceil(),
                 ))
@@ -663,6 +694,7 @@ fn paint_leaf_tile(
                             fg.opacity(0.76),
                             FontWeight::NORMAL,
                             &style.font_family,
+                            text_cache,
                         ),
                         sec_lh,
                     ))
@@ -721,6 +753,7 @@ fn paint_tile_tooltip(
     anchor_y: f32,
     container_bounds: Bounds<Pixels>,
     style: &TreemapStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -770,6 +803,7 @@ fn paint_tile_tooltip(
         border,
         style.label_font_size.clamp(10.0, 12.5),
         &style.font_family,
+        text_cache,
     );
 }
 
@@ -885,6 +919,7 @@ type ClickCallback = Box<dyn Fn(&TreemapTile)>;
 /// callbacks, and hierarchical drill-down breadcrumbs.
 pub struct TreemapChart {
     state: Rc<RefCell<TreemapSharedState>>,
+    text_cache: Rc<ChartRenderCache>,
     on_hover: Option<HoverCallback>,
     on_click: Option<ClickCallback>,
     // Mirror of the currently hovered tile so `hovered_tile(&self)` can return
@@ -912,6 +947,7 @@ impl TreemapChart {
                 hovered_index: None,
                 cursor_local: None,
             })),
+            text_cache: Rc::new(ChartRenderCache::new()),
             on_hover: None,
             on_click: None,
             hovered_snapshot: None,
@@ -1282,6 +1318,7 @@ impl Render for TreemapChart {
 
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
+        let text_cache = Rc::clone(&self.text_cache);
         let weak_self = cx.entity().downgrade();
         let weak_for_sync = weak_self.clone();
 
@@ -1348,12 +1385,13 @@ impl Render for TreemapChart {
                             );
                             let state = state_paint.borrow();
                             if let Some(entry) = &state.cache {
-                                paint_treemap(
+                                paint_treemap_with_cache(
                                     &entry.layout,
                                     &state.style,
                                     state.hovered_index,
                                     state.cursor_local,
                                     bounds,
+                                    Some(text_cache.as_ref()),
                                     window,
                                     cx,
                                 );

@@ -2,6 +2,9 @@
 //! crosshair resolution (single source of truth shared by `paint_crosshair`,
 //! `on_crosshair_change`, and `ChartPointerEvent`).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use gpui_klinechart_core::{ChartModel, TimeProjection, ValueProjection};
 
 use crate::error::ChartError;
@@ -22,6 +25,28 @@ pub(crate) fn mouse_up_out_temporary_magnet(active_drag: bool) -> Option<bool> {
 /// Vertical pixel radius within which [`CrosshairMode::MagnetWeak`] snaps to
 /// the nearest OHLC or series value.
 pub(crate) const MAGNET_WEAK_THRESHOLD_PX: f64 = 28.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CrosshairCacheKey {
+    cache_rev: u64,
+    cursor_x_bits: u64,
+    cursor_y_bits: u64,
+    mode: CrosshairMode,
+    bounds_bits: [u64; 4],
+    layout_bits: [u64; 3],
+    bar_spacing_bits: u64,
+    right_offset_bits: u64,
+    store_id: u64,
+    is_scalar_main: bool,
+    primary_rev: u64,
+    primary_gen: u64,
+    view_rev: u64,
+    view_len: usize,
+    style_rev: u64,
+    main_series_visible: bool,
+    main_style_disc: u8,
+    panes_hash: u64,
+}
 
 /// Fully resolved crosshair coordinates and semantic values for one frame or
 /// pointer event.
@@ -354,6 +379,7 @@ impl ChartRuntime {
             return false;
         }
         self.options.crosshair_mode = mode;
+        self.invalidate_crosshair_cache();
         true
     }
 
@@ -362,6 +388,7 @@ impl ChartRuntime {
             return false;
         }
         self.temporary_magnet_active = held;
+        self.invalidate_crosshair_cache();
         true
     }
 
@@ -456,6 +483,109 @@ impl ChartRuntime {
         )
     }
 
+    fn crosshair_cache_key(
+        &self,
+        cursor_local: (f64, f64),
+        mode: CrosshairMode,
+    ) -> Option<CrosshairCacheKey> {
+        let bounds = self.bounds?;
+        let mut panes_hasher = DefaultHasher::new();
+        self.panes.len().hash(&mut panes_hasher);
+        self.main_pane_slot.hash(&mut panes_hasher);
+        for axis in &self.panes {
+            axis.id.is_main().hash(&mut panes_hasher);
+            axis.weight.to_bits().hash(&mut panes_hasher);
+            axis.all_non_negative.hash(&mut panes_hasher);
+            axis.has_histogram.hash(&mut panes_hasher);
+            axis.scale.is_inverted().hash(&mut panes_hasher);
+            std::mem::discriminant(&axis.scale.mode()).hash(&mut panes_hasher);
+            axis.scale.min().to_bits().hash(&mut panes_hasher);
+            axis.scale.max().to_bits().hash(&mut panes_hasher);
+            axis.scale.base().to_bits().hash(&mut panes_hasher);
+        }
+        let main_style_disc = match self.main_series_style {
+            MainSeriesStyle::Candlestick => 0,
+            MainSeriesStyle::HollowCandlestick => 1,
+            MainSeriesStyle::OhlcBar => 2,
+            MainSeriesStyle::Scalar(_) => 3,
+        };
+        let is_scalar_main = self.model.is_scalar_main();
+        let primary_rev = if is_scalar_main {
+            self.model.main_series().map_or(0, |s| s.revision())
+        } else {
+            self.model.store().revision()
+        };
+        Some(CrosshairCacheKey {
+            cache_rev: self.crosshair_cache_rev,
+            cursor_x_bits: cursor_local.0.to_bits(),
+            cursor_y_bits: cursor_local.1.to_bits(),
+            mode,
+            bounds_bits: [
+                (f32::from(bounds.origin.x) as f64).to_bits(),
+                (f32::from(bounds.origin.y) as f64).to_bits(),
+                (f32::from(bounds.size.width) as f64).to_bits(),
+                (f32::from(bounds.size.height) as f64).to_bits(),
+            ],
+            layout_bits: [
+                self.effective_left_axis_width().to_bits(),
+                self.effective_value_axis_width().to_bits(),
+                self.effective_time_axis_height().to_bits(),
+            ],
+            bar_spacing_bits: self.model.time_scale().bar_spacing().to_bits(),
+            right_offset_bits: self.model.time_scale().right_offset().to_bits(),
+            store_id: self.model.store().id(),
+            is_scalar_main,
+            primary_rev,
+            primary_gen: self.model.primary_generation(),
+            view_rev: self.model.view_revision(),
+            view_len: self.model.view_len(),
+            style_rev: self.style_revision,
+            main_series_visible: self.main_series_visible,
+            main_style_disc,
+            panes_hash: panes_hasher.finish(),
+        })
+    }
+
+    /// Cached variant of [`Self::resolve_crosshair_with_rects`] sharing
+    /// `self.crosshair_cache` without re-borrowing `self.hit_rects_scratch`.
+    ///
+    /// Callers must pass `rects` computed from `self.panes` and the current
+    /// `self.plot_area()` origin/height, and `time_projection` computed from
+    /// `self.model.time_projection(plot_x, plot_w)`.
+    pub(crate) fn resolve_crosshair_cached_with_rects(
+        &self,
+        cursor_local: (f64, f64),
+        mode: CrosshairMode,
+        rects: &[PaneRect],
+        time_projection: Option<&TimeProjection>,
+    ) -> Option<ResolvedCrosshair> {
+        debug_assert_eq!(rects.len(), self.panes.len());
+        debug_assert_eq!(
+            time_projection.map(TimeProjection::bar_spacing),
+            self.bounds
+                .and_then(|_| self.plot_area())
+                .map(|_| self.model.time_scale().bar_spacing())
+                .filter(|_| time_projection.is_some())
+        );
+        if mode == CrosshairMode::Hidden || self.panes.is_empty() {
+            return None;
+        }
+        let key = self.crosshair_cache_key(cursor_local, mode)?;
+        let cached_hit = self
+            .crosshair_cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, cached)| *cached);
+        if let Some(hit) = cached_hit {
+            return hit;
+        }
+        let resolved =
+            self.resolve_crosshair_with_rects(cursor_local, mode, rects, time_projection);
+        *self.crosshair_cache.borrow_mut() = Some((key, resolved));
+        resolved
+    }
+
     pub(crate) fn resolve_crosshair_at(
         &self,
         cursor_local: (f64, f64),
@@ -464,6 +594,16 @@ impl ChartRuntime {
         if mode == CrosshairMode::Hidden || self.panes.is_empty() {
             return None;
         }
+        let key = self.crosshair_cache_key(cursor_local, mode)?;
+        let cached_hit = self
+            .crosshair_cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, cached)| *cached);
+        if let Some(hit) = cached_hit {
+            return hit;
+        }
         let bounds = self.bounds?;
         let (local_plot_x, local_plot_y, plot_w, stack_height) = self.plot_area()?;
         let plot_x = f32::from(bounds.origin.x) as f64 + local_plot_x;
@@ -471,7 +611,10 @@ impl ChartRuntime {
         let mut rects = self.hit_rects_scratch.borrow_mut();
         pane_rects_into(plot_y, stack_height, &self.panes, &mut rects);
         let time_projection = self.model.time_projection(plot_x, plot_w);
-        self.resolve_crosshair_with_rects(cursor_local, mode, &rects, time_projection.as_ref())
+        let resolved =
+            self.resolve_crosshair_with_rects(cursor_local, mode, &rects, time_projection.as_ref());
+        *self.crosshair_cache.borrow_mut() = Some((key, resolved));
+        resolved
     }
 
     /// Returns `(pane, timestamp, value)` for the LOCAL crosshair under the

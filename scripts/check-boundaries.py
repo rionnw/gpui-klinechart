@@ -238,8 +238,62 @@ def check_pkg_deps(
     check_gpui_kit_rules(pkg, errors)
 
 
+LAYER1_FORBIDDEN_PAINT = re.compile(
+    r"\b(?:paint_quad|paint_path|with_content_mask)\b|\btext_system\s*\("
+)
+CFG_TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def strip_cfg_test_items(code: str) -> str:
+    """Replace `#[cfg(test)]` items (modules, functions, impls) with spaces
+    while preserving newlines so Layer-1 purity checks ignore test code."""
+    chars = list(code)
+    n = len(chars)
+    for match in CFG_TEST_ATTR.finditer(code):
+        i = match.end()
+        # Skip any chained attributes and locate the item's opening `{` or `;`.
+        paren = 0
+        bracket = 0
+        brace_start = -1
+        item_end = -1
+        while i < n:
+            ch = code[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")" and paren > 0:
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+            elif paren == 0 and bracket == 0:
+                if ch == "{":
+                    brace_start = i
+                    break
+                if ch == ";":
+                    item_end = i + 1
+                    break
+            i += 1
+        if brace_start != -1:
+            depth = 1
+            j = brace_start + 1
+            while j < n and depth > 0:
+                if code[j] == "{":
+                    depth += 1
+                elif code[j] == "}":
+                    depth -= 1
+                j += 1
+            item_end = j
+        if item_end != -1:
+            for k in range(match.start(), item_end):
+                if chars[k] != "\n":
+                    chars[k] = " "
+    return "".join(chars)
+
+
 def check_internal_layer_boundaries(errors: list[str]) -> None:
-    """Enforce strictly downward internal layering inside `gpui-klinechart/src/`."""
+    """Enforce strictly downward internal layering and Layer-1 purity inside
+    `gpui-klinechart/src/`."""
     src_root = ROOT / "crates" / "gpui-klinechart" / "src"
     layer1_files = {
         "callbacks.rs",
@@ -250,13 +304,18 @@ def check_internal_layer_boundaries(errors: list[str]) -> None:
         "primitive.rs",
     }
     layer2_files = {"interaction.rs"}
-    layer4_files = {"chart.rs", "chart_entity_tests.rs", "lib.rs", "prelude.rs"}
+    layer4_files = {"lib.rs", "prelude.rs"}
 
     for path in sorted(src_root.rglob("*.rs")):
         rel = path.relative_to(src_root).as_posix()
-        if rel in layer4_files:
+        if (
+            rel in layer4_files
+            or rel.startswith("chart/")
+            or rel.startswith("chart_entity_tests/")
+        ):
             continue
-        if rel in layer1_files or rel.startswith("style/"):
+        is_layer1 = rel in layer1_files or rel.startswith("style/")
+        if is_layer1:
             forbidden = re.compile(r"\bcrate::(runtime|render|chart)\b")
             layer = "Layer 1"
         elif rel in layer2_files or rel.startswith("runtime/"):
@@ -277,6 +336,13 @@ def check_internal_layer_boundaries(errors: list[str]) -> None:
                 f"{layer} violation in crates/gpui-klinechart/src/{rel}: "
                 f"forbidden reference to crate::{match}"
             )
+        if is_layer1:
+            non_test_code = strip_cfg_test_items(code)
+            for match in sorted(set(LAYER1_FORBIDDEN_PAINT.findall(non_test_code))):
+                errors.append(
+                    f"Layer 1 purity violation in crates/gpui-klinechart/src/{rel}: "
+                    f"forbidden paint/text API `{match.strip()}`"
+                )
 
 
 BORROW_CALL = re.compile(r"\.borrow(?:_mut)?\s*\(")

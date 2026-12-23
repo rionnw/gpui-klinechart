@@ -284,6 +284,10 @@ impl Primitive for BandFillPrimitive {
         PrimitiveLayer::BehindSeries
     }
 
+    fn is_hit_testable(&self) -> bool {
+        false
+    }
+
     fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, _cx: &mut App) {
         if !self.visible || self.entries.is_empty() {
             return;

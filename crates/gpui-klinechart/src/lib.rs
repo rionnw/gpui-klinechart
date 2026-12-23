@@ -60,13 +60,17 @@ pub use callbacks::{
 pub use chart::KLineChart;
 pub use error::ChartError;
 pub use layout::ChartLayoutMetrics;
-pub use options::{ChartOptions, CrosshairMode, PinnedCrosshair};
+pub use options::{
+    ChartOptions, CrosshairMode, HandleScaleOptions, HandleScrollOptions, PinnedCrosshair,
+};
 pub use pane::{PaneAxis, PaneId, SeriesId, ValueScaleId};
 pub use primitive::{
     Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveId, PrimitiveLayer, PrimitivePaintContext,
     PrimitiveScope, RenderPalette,
 };
-pub use render::{ChartFrame, PrimitiveFrame, SeriesFrame, paint_chart, paint_chart_frame};
+pub use render::{
+    ChartFrame, ChartRenderCache, PrimitiveFrame, SeriesFrame, paint_chart, paint_chart_frame,
+};
 pub use style::{
     AreaStyle, BarColorOverride, BaselineStyle, ChartStyle, ChartStyleOverrides, Color,
     HistogramColorMode, HistogramStyle, HistogramStyleOverrides, LinePattern, LineStyle,

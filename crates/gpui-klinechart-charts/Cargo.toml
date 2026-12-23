@@ -7,20 +7,23 @@ repository.workspace = true
 readme.workspace = true
 keywords = ["gpui", "kline", "chart", "finance", "treemap"]
 categories = ["gui", "visualization", "finance"]
-description = "Standalone companion financial charts for gpui-klinechart (sparkline, treemap, equity curve, order-book depth, returns heatmap, and term structure)"
+description = "Standalone companion financial charts for gpui-klinechart (sparkline, treemap, equity curve, order-book depth, returns heatmap, term structure, option payoff, portfolio allocation, and return distribution)"
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure"]
+default = ["sparkline", "treemap", "equity", "depth", "heatmap", "term-structure", "payoff", "allocation", "distribution"]
 sparkline = []
 treemap = []
 equity = []
 depth = []
 heatmap = []
 term-structure = []
+payoff = []
+allocation = []
+distribution = []
 serde = ["dep:serde", "gpui-klinechart/serde"]
 
 [dependencies]
@@ -30,8 +33,14 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 gpui-kit = { workspace = true, features = ["test-support", "driver"] }
 serde_json.workspace = true
+
+[[bench]]
+name = "charts_layout"
+harness = false
+required-features = ["treemap", "equity", "depth", "heatmap", "term-structure", "payoff", "allocation", "distribution"]
 
 [[example]]
 name = "watchlist_sparklines"
@@ -56,6 +65,18 @@ required-features = ["heatmap"]
 [[example]]
 name = "term_structure"
 required-features = ["term-structure"]
+
+[[example]]
+name = "option_payoff"
+required-features = ["payoff"]
+
+[[example]]
+name = "portfolio_allocation"
+required-features = ["allocation"]
+
+[[example]]
+name = "return_distribution"
+required-features = ["distribution"]
 
 [lints]
 workspace = true

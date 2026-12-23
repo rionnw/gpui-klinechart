@@ -3,11 +3,11 @@ use std::ops::Range;
 use gpui_kit::{Hsla, PathBuilder, Window, point, px};
 use gpui_klinechart_core::ValueProjection;
 
-use crate::style::{LinePattern, LineStyle, LineType};
+use crate::style::{LinePattern, LineStyle, LineType, PointShape};
 
 use super::conflation::conflation_iteration_range;
 use super::context::{RenderContext, ScalarSlice};
-use super::draw::paint_point_marker;
+use super::draw::{append_diamond, paint_point_marker};
 
 pub(super) fn paint_line_series(
     window: &mut Window,
@@ -202,7 +202,7 @@ fn line_bucket_envelope_points(
     (points, count)
 }
 
-fn paint_line_points(
+pub(super) fn paint_line_points(
     window: &mut Window,
     values: ScalarSlice<'_>,
     style: &LineStyle,
@@ -213,6 +213,18 @@ fn paint_line_points(
 ) {
     let Some(time_projection) = ctx.time_projection else {
         return;
+    };
+    let is_diamond = style.point_shape == PointShape::Diamond;
+    let radius = f64::from(style.point_radius);
+    let mut diamond_builder = is_diamond.then(PathBuilder::fill);
+    let mut has_diamond = false;
+    let mut emit_point = |window: &mut Window, x: f64, y: f64| {
+        if let Some(ref mut builder) = diamond_builder {
+            append_diamond(builder, x, y, radius);
+            has_diamond = true;
+        } else {
+            paint_point_marker(window, x, y, style, color);
+        }
     };
     let step = ctx.conflation_step();
     if step <= 1 {
@@ -227,44 +239,51 @@ fn paint_line_points(
                 ) else {
                     return;
                 };
-                paint_point_marker(window, x, y, style, color);
+                emit_point(window, x, y);
             });
-        return;
-    }
-    let range = conflation_iteration_range(visible, ctx.model.view_len(), step);
-    if range.is_empty() {
-        return;
-    }
-    let mut current_bucket = usize::MAX;
-    let mut representative: Option<(usize, f64)> = None;
-    let paint_representative = |window: &mut Window, representative: &mut Option<(usize, f64)>| {
-        let Some((view_index, value)) = representative.take() else {
+    } else {
+        let range = conflation_iteration_range(visible, ctx.model.view_len(), step);
+        if range.is_empty() {
             return;
-        };
-        let (Some(x), Some(y)) = (
-            time_projection.bar_center_x(view_index),
-            projection.value_to_y(value),
-        ) else {
-            return;
-        };
-        paint_point_marker(window, x, y, style, color);
-    };
-    ctx.model
-        .for_each_source_index_in_view(range, |view_index, source_index| {
-            let bucket = view_index / step;
-            if bucket != current_bucket {
-                paint_representative(window, &mut representative);
-                current_bucket = bucket;
-            }
-            let Some(value) = values.get(source_index) else {
-                return;
+        }
+        let mut current_bucket = usize::MAX;
+        let mut representative: Option<(usize, f64)> = None;
+        let mut paint_representative =
+            |window: &mut Window, representative: &mut Option<(usize, f64)>| {
+                let Some((view_index, value)) = representative.take() else {
+                    return;
+                };
+                let (Some(x), Some(y)) = (
+                    time_projection.bar_center_x(view_index),
+                    projection.value_to_y(value),
+                ) else {
+                    return;
+                };
+                emit_point(window, x, y);
             };
-            if !value.is_finite() {
-                return;
-            }
-            representative = Some((view_index, value));
-        });
-    paint_representative(window, &mut representative);
+        ctx.model
+            .for_each_source_index_in_view(range, |view_index, source_index| {
+                let bucket = view_index / step;
+                if bucket != current_bucket {
+                    paint_representative(window, &mut representative);
+                    current_bucket = bucket;
+                }
+                let Some(value) = values.get(source_index) else {
+                    return;
+                };
+                if !value.is_finite() {
+                    return;
+                }
+                representative = Some((view_index, value));
+            });
+        paint_representative(window, &mut representative);
+    }
+    if has_diamond
+        && let Some(builder) = diamond_builder
+        && let Ok(path) = builder.build()
+    {
+        window.paint_path(path, color);
+    }
 }
 
 pub(super) fn line_stroke_visible_range(visible: Range<usize>, total: usize) -> Range<usize> {

@@ -37,8 +37,8 @@ pub enum ChartsError {
         /// Rejected padding fraction.
         value: f64,
     },
-    /// A ratio parameter fell outside `[0.0, 0.5]` or was non-finite.
-    #[error("field '{field}' must be finite and in [0.0, 0.5], got {value}")]
+    /// A ratio or bounded numeric parameter fell outside its valid range or was non-finite.
+    #[error("field '{field}' must be finite and within its valid range, got {value}")]
     InvalidRatio {
         /// Name of the offending field.
         field: &'static str,
@@ -68,6 +68,24 @@ pub enum ChartsError {
     InvalidTotalSlots {
         /// Rejected slot count.
         slots: usize,
+    },
+    /// A count parameter fell below its minimum allowed value.
+    #[error("field '{field}' must be at least {min}, got {value}")]
+    InvalidCount {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Minimum allowed count.
+        min: usize,
+        /// Rejected count value.
+        value: usize,
+    },
+    /// A probability or confidence level fell outside `(0.0, 1.0)` or was non-finite.
+    #[error("field '{field}' must be finite and in (0.0, 1.0), got {value}")]
+    InvalidProbability {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected probability value.
+        value: f64,
     },
     /// Underlying line or color style validation failed.
     #[error(transparent)]

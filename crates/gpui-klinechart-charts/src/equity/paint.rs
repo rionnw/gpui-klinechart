@@ -6,7 +6,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, point, px, size,
 };
 use gpui_klinechart::core::{ValueConstraint, civil_time_parts, fitted_value_range};
-use gpui_klinechart::{Color, LinePattern, LineStyle};
+use gpui_klinechart::{ChartRenderCache, Color, LinePattern, LineStyle};
 
 use super::{
     DrawdownSummary, EquityCurveStyle, EquityFillMode, EquityHoverState, EquityPoint,
@@ -362,6 +362,7 @@ fn estimate_y_axis_width(
     upper_range: Option<(f64, f64, f64)>,
     dd_floor: Option<f64>,
     style: &EquityCurveStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
 ) -> f64 {
     let mut widest = Y_AXIS_MIN_WIDTH;
@@ -374,6 +375,7 @@ fn estimate_y_axis_width(
             axis_hsla,
             FontWeight::NORMAL,
             &style.font_family,
+            text_cache,
         );
         widest = widest.max(f32::from(shaped.width) as f64 + 14.0);
     };
@@ -770,6 +772,7 @@ fn paint_legend_strip(
     legend_rect: Bounds<Pixels>,
     series: &[EquitySeries],
     style: &EquityCurveStyle,
+    text_cache: Option<&ChartRenderCache>,
 ) -> Vec<LegendChipHit> {
     let mut hits = Vec::with_capacity(series.len());
     window.with_content_mask(
@@ -811,6 +814,7 @@ fn paint_legend_strip(
                     color_to_hsla(text_color),
                     FontWeight::MEDIUM,
                     &style.font_family,
+                    text_cache,
                 );
                 let chip_w = 18.0 + f32::from(shaped.width) + 12.0;
                 if x + chip_w > max_x && !hits.is_empty() {
@@ -874,6 +878,7 @@ fn choose_time_ticks(
     layout: &EquityLayout,
     ref_series: Option<(&EquitySeries, bool)>,
     style: &EquityCurveStyle,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
 ) -> Vec<(i64, String)> {
     let span_ms = i128::from(layout.t_max) - i128::from(layout.t_min);
@@ -894,6 +899,7 @@ fn choose_time_ticks(
         color_to_hsla(style.axis_text_color),
         FontWeight::NORMAL,
         &style.font_family,
+        text_cache,
     );
     let est_w = (f32::from(shaped.width) as f64).max(36.0) + 22.0;
     let max_ticks = (plot_w / est_w).floor().clamp(2.0, 10.0) as usize;
@@ -932,6 +938,7 @@ fn paint_selection_summary(
     center_x: f32,
     upper_plot: Bounds<Pixels>,
     style: &EquityCurveStyle,
+    text_cache: Option<&ChartRenderCache>,
 ) {
     let ret_text = format!(
         "Return: {}",
@@ -986,6 +993,7 @@ fn paint_selection_summary(
             color_to_hsla(*color),
             *weight,
             &style.font_family,
+            text_cache,
         );
         max_text_w = max_text_w.max(f32::from(shaped.width));
         shaped_lines.push(shaped);
@@ -1060,12 +1068,14 @@ pub(super) struct EquityRenderCache {
     pub(super) frame: EquityPreparedFrame,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_equity_frame(
     series: &[EquitySeries],
     style: &EquityCurveStyle,
     dd_points: &[EquityPoint],
     dd_summary: Option<&DrawdownSummary>,
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
 ) -> EquityPreparedFrame {
     let primary_idx = find_primary_index(series);
@@ -1097,7 +1107,7 @@ fn prepare_equity_frame(
     let upper_range = upper_value_range(series, style);
     let t_range = time_bounds(series);
     let dd_axis_floor = (primary_visible && style.show_drawdown).then_some(dd_floor);
-    let y_axis_w = estimate_y_axis_width(upper_range, dd_axis_floor, style, window);
+    let y_axis_w = estimate_y_axis_width(upper_range, dd_axis_floor, style, text_cache, window);
     let layout = EquityLayout::compute(bounds, series, style, t_range, y_axis_w, primary_visible);
 
     let (series_runs, dd_runs) = if let Some(ref l) = layout {
@@ -1142,6 +1152,7 @@ pub(super) fn paint_equity_curve_cached(
     cached_summary: Option<&DrawdownSummary>,
     cached_metrics: Option<&PeriodMetrics>,
     render_cache: Option<EquityCacheRef<'_>>,
+    text_cache: Option<&ChartRenderCache>,
     #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -1194,7 +1205,9 @@ pub(super) fn paint_equity_curve_cached(
             if let Some(counter) = rebuild_counter {
                 counter.set(counter.get() + 1);
             }
-            let frame = prepare_equity_frame(series, style, dd_points, dd_summary, bounds, window);
+            let frame = prepare_equity_frame(
+                series, style, dd_points, dd_summary, bounds, text_cache, window,
+            );
             *cache_ref.cache.borrow_mut() = Some(EquityRenderCache { key, frame });
         }
         let borrow = cache_ref.cache.borrow();
@@ -1209,12 +1222,15 @@ pub(super) fn paint_equity_curve_cached(
             cached_metrics,
             &entry.frame,
             bounds,
+            text_cache,
             window,
             cx,
         );
     }
 
-    let frame = prepare_equity_frame(series, style, dd_points, dd_summary, bounds, window);
+    let frame = prepare_equity_frame(
+        series, style, dd_points, dd_summary, bounds, text_cache, window,
+    );
     paint_equity_prepared(
         series,
         style,
@@ -1225,6 +1241,7 @@ pub(super) fn paint_equity_curve_cached(
         cached_metrics,
         &frame,
         bounds,
+        text_cache,
         window,
         cx,
     )
@@ -1241,6 +1258,7 @@ fn paint_equity_prepared(
     cached_metrics: Option<&PeriodMetrics>,
     prepared: &EquityPreparedFrame,
     bounds: Bounds<Pixels>,
+    text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Option<EquityLayout>, Vec<LegendChipHit>) {
@@ -1285,10 +1303,10 @@ fn paint_equity_prepared(
 
         // Optional top legend strip with clickable series chips.
         if let Some(legend_rect) = layout.legend_rect {
-            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style);
+            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
         }
 
-        let time_ticks = choose_time_ticks(&layout, ref_series, style, window);
+        let time_ticks = choose_time_ticks(&layout, ref_series, style, text_cache, window);
         let grid_line = make_line(style.grid_color, 1.0, LinePattern::Solid);
         let zero_line = make_line(
             style.zero_line_color,
@@ -1508,6 +1526,7 @@ fn paint_equity_prepared(
                             style.palette.down,
                             (style.label_font_size - 1.0).max(9.0),
                             &style.font_family,
+                            text_cache,
                         );
                     }
 
@@ -1583,6 +1602,7 @@ fn paint_equity_prepared(
                             axis_color,
                             FontWeight::NORMAL,
                             &style.font_family,
+                            text_cache,
                         );
                     }
                 },
@@ -1682,6 +1702,7 @@ fn paint_equity_prepared(
                     color_to_hsla(style.axis_text_color.with_alpha(180)),
                     FontWeight::MEDIUM,
                     &style.font_family,
+                    text_cache,
                 );
 
                 // Synced hover crosshair + dot.
@@ -1751,6 +1772,7 @@ fn paint_equity_prepared(
                                 axis_color,
                                 FontWeight::NORMAL,
                                 &style.font_family,
+                                text_cache,
                             );
                         }
                     },
@@ -1773,6 +1795,7 @@ fn paint_equity_prepared(
                         axis_color,
                         FontWeight::NORMAL,
                         &style.font_family,
+                        text_cache,
                     );
                     let lw = f32::from(shaped.width);
                     let min_x = tx0 as f32;
@@ -1803,6 +1826,7 @@ fn paint_equity_prepared(
                         style.legend_text_color,
                         (style.label_font_size - 0.5).max(9.0),
                         &style.font_family,
+                        text_cache,
                     );
                 }
             });
@@ -1834,6 +1858,7 @@ fn paint_equity_prepared(
                     (left + width * 0.5) as f32,
                     upper,
                     style,
+                    text_cache,
                 );
             }
         }
@@ -1887,6 +1912,7 @@ fn paint_equity_prepared(
                     style.tooltip_border,
                     style.label_font_size,
                     &style.font_family,
+                    text_cache,
                 );
             }
         }

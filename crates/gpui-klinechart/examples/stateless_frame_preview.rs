@@ -3,7 +3,7 @@
 //!
 //! Demonstrates four chart presentations side-by-side:
 //! - Candlestick (`MainSeriesStyle::Candlestick`)
-//! - Hollow Candles (`ChartStyle::hollow_up_candles = true`)
+//! - Hollow Candles (`MainSeriesStyle::HollowCandlestick`)
 //! - Area (`SeriesStyle::Area(style.area_style())`)
 //! - Baseline (`SeriesStyle::Baseline(style.try_baseline_style(base))`)
 //!
@@ -17,7 +17,8 @@ use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::{Bar, ChartModel, ValueScale, ValueScaleMode};
 use gpui_klinechart::{
-    ChartFrame, ChartStyle, MainSeriesStyle, PaneAxis, PaneId, SeriesStyle, paint_chart_frame,
+    ChartFrame, ChartRenderCache, ChartStyle, MainSeriesStyle, PaneAxis, PaneId, SeriesStyle,
+    paint_chart_frame,
 };
 
 const BAR_STEP_MS: i64 = 300_000;
@@ -42,9 +43,12 @@ impl TileKind {
     }
 }
 
+type PreviewTile = (TileKind, Rc<RefCell<ChartModel>>, f64, Rc<ChartRenderCache>);
+
 struct StatelessPreviewView {
-    tiles: Vec<(TileKind, Rc<RefCell<ChartModel>>, f64)>,
+    tiles: Vec<PreviewTile>,
     dark: bool,
+    style_revision: u64,
 }
 
 impl StatelessPreviewView {
@@ -66,15 +70,25 @@ impl StatelessPreviewView {
                     .store_mut()
                     .try_replace_all(&bars)
                     .expect("valid tile bars");
-                (kind, Rc::new(RefCell::new(model)), base_price)
+                (
+                    kind,
+                    Rc::new(RefCell::new(model)),
+                    base_price,
+                    Rc::new(ChartRenderCache::new()),
+                )
             })
             .collect();
 
-        Self { tiles, dark: true }
+        Self {
+            tiles,
+            dark: true,
+            style_revision: 0,
+        }
     }
 
     fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
+        self.style_revision = self.style_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -82,7 +96,9 @@ impl StatelessPreviewView {
         kind: TileKind,
         model_rc: Rc<RefCell<ChartModel>>,
         base_price: f64,
+        cache: Rc<ChartRenderCache>,
         dark: bool,
+        style_revision: u64,
     ) -> impl IntoElement {
         let base_style = if dark {
             ChartStyle::dark()
@@ -95,11 +111,9 @@ impl StatelessPreviewView {
 
         let mut style = base_style;
         style.show_vertical_grid = false;
-        if matches!(kind, TileKind::HollowCandles) {
-            style.hollow_up_candles = true;
-        }
         let main_style = match kind {
-            TileKind::Candlestick | TileKind::HollowCandles => MainSeriesStyle::Candlestick,
+            TileKind::Candlestick => MainSeriesStyle::Candlestick,
+            TileKind::HollowCandles => MainSeriesStyle::HollowCandlestick,
             TileKind::Area => MainSeriesStyle::Scalar(SeriesStyle::Area(style.area_style())),
             TileKind::Baseline => MainSeriesStyle::Scalar(SeriesStyle::Baseline(
                 style
@@ -158,6 +172,7 @@ impl StatelessPreviewView {
                             let frame =
                                 ChartFrame::new(&model, std::slice::from_ref(&axis), &style)
                                     .with_main_series_style(main_style)
+                                    .with_cache(&cache, style_revision)
                                     .with_conflation(true);
                             paint_chart_frame(frame, bounds, window, cx);
                         },
@@ -180,10 +195,10 @@ impl Render for StatelessPreviewView {
         let text = rgba(style.text.to_rgba_u32());
         let muted = rgba(style.muted_text.to_rgba_u32());
 
-        let (t0, m0, b0) = self.tiles[0].clone();
-        let (t1, m1, b1) = self.tiles[1].clone();
-        let (t2, m2, b2) = self.tiles[2].clone();
-        let (t3, m3, b3) = self.tiles[3].clone();
+        let (t0, m0, b0, c0) = self.tiles[0].clone();
+        let (t1, m1, b1, c1) = self.tiles[1].clone();
+        let (t2, m2, b2, c2) = self.tiles[2].clone();
+        let (t3, m3, b3, c3) = self.tiles[3].clone();
 
         div()
             .flex()
@@ -248,8 +263,22 @@ impl Render for StatelessPreviewView {
                             .flex_1()
                             .min_h_0()
                             .gap(px(10.0))
-                            .child(Self::tile_element(t0, m0, b0, self.dark))
-                            .child(Self::tile_element(t1, m1, b1, self.dark)),
+                            .child(Self::tile_element(
+                                t0,
+                                m0,
+                                b0,
+                                c0,
+                                self.dark,
+                                self.style_revision,
+                            ))
+                            .child(Self::tile_element(
+                                t1,
+                                m1,
+                                b1,
+                                c1,
+                                self.dark,
+                                self.style_revision,
+                            )),
                     )
                     .child(
                         div()
@@ -257,8 +286,22 @@ impl Render for StatelessPreviewView {
                             .flex_1()
                             .min_h_0()
                             .gap(px(10.0))
-                            .child(Self::tile_element(t2, m2, b2, self.dark))
-                            .child(Self::tile_element(t3, m3, b3, self.dark)),
+                            .child(Self::tile_element(
+                                t2,
+                                m2,
+                                b2,
+                                c2,
+                                self.dark,
+                                self.style_revision,
+                            ))
+                            .child(Self::tile_element(
+                                t3,
+                                m3,
+                                b3,
+                                c3,
+                                self.dark,
+                                self.style_revision,
+                            )),
                     ),
             )
     }

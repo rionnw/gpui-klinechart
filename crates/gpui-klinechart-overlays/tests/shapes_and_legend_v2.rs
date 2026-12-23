@@ -1328,6 +1328,7 @@ mod shapes_v2_tests {
                     end: ShapeAnchor::new(bars[30].timestamp, bars[30].close),
                     extend_left: false,
                     extend_right: false,
+                    show_stats: false,
                 }))
                 .unwrap();
             chart.update(cx, |c, cx| {
@@ -1451,7 +1452,7 @@ mod shapes_v2_tests {
             assert!((end.price - bars[20].low).abs() < 1e-9);
             assert!((end.price - start.price).abs() > 1.0);
 
-            // 2. Shift locks TrendLine second anchor horizontally to start.price.
+            // 2. Shift snaps TrendLine second anchor to the nearest 45° screen-space angle.
             shapes.borrow_mut().clear();
             helper
                 .borrow_mut()
@@ -1478,8 +1479,26 @@ mod shapes_v2_tests {
             let ShapeKind::TrendLine { start, end, .. } = second_kind else {
                 panic!("expected TrendLine");
             };
-            assert!((end.price - start.price).abs() < 1e-9);
-            assert_eq!(end.timestamp, bars[20].timestamp);
+            {
+                let c = chart.read(cx);
+                let sx0 = c.time_to_x(start.timestamp).unwrap();
+                let sy0 = c.value_to_y(&PaneId::Main, start.price).unwrap();
+                let sx1 = c.time_to_x(end.timestamp).unwrap();
+                let sy1 = c.value_to_y(&PaneId::Main, end.price).unwrap();
+                let angle_deg = (sy1 - sy0).atan2(sx1 - sx0).to_degrees().abs();
+                let nearest_45 = (angle_deg / 45.0).round() * 45.0;
+                assert!(
+                    (angle_deg - nearest_45).abs() < 2.0,
+                    "expected screen angle near a 45° multiple, got {angle_deg}° (dx={}, dy={})",
+                    sx1 - sx0,
+                    sy1 - sy0
+                );
+                // Ensure Shift actually changed the unconstrained endpoint (diagonal 45° or horizontal/vertical).
+                let orig_dx = f32::from(p2.x) as f64 - f32::from(p1.x) as f64;
+                let orig_dy = f32::from(p2.y) as f64 - f32::from(p1.y) as f64;
+                let orig_angle = orig_dy.atan2(orig_dx).to_degrees().abs();
+                assert!((orig_angle - angle_deg).abs() > 1.0);
+            }
 
             // 3. Shift does NOT flatten Rect into a zero-height horizontal line.
             shapes.borrow_mut().clear();

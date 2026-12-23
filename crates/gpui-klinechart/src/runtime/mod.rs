@@ -1,6 +1,7 @@
 //! Internal chart runtime: data, homogeneous panes, mounted series, overlays,
 //! styles, and interaction math used by [`crate::KLineChart`].
 
+pub(crate) mod axis_tags;
 pub(crate) mod crosshair;
 pub(crate) mod overlay;
 pub(crate) mod pane_layout;
@@ -11,16 +12,18 @@ mod viewport;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::{Bounds, Pixels, Point};
+use gpui_kit::{Bounds, CursorStyle, Pixels, Point};
 use gpui_klinechart_core::{
     Bar, ChartModel, ChartModelError, LastUpdate, ValueConstraint, ValueScaleMode,
 };
 
+use self::axis_tags::ValueAxisTagScratch;
+use self::crosshair::{CrosshairCacheKey, ResolvedCrosshair};
 use self::overlay::PrimitiveEntry;
 use self::series::ExternalSeriesEntry;
+use crate::callbacks::CachedViewTimestamps;
 use crate::error::ChartError;
 use crate::interaction::PointerState;
 use crate::layout::{
@@ -28,11 +31,23 @@ use crate::layout::{
 };
 use crate::options::{ChartOptions, PinnedCrosshair};
 use crate::pane::{PaneAxis, PaneId, ValueScaleId, main_pane_is_non_negative};
-use crate::primitive::{RenderPalette, ValueAxisTagScratch};
+use crate::primitive::RenderPalette;
 use crate::style::{
     BarColorOverride, ChartStyle, ChartStyleOverrides, MainSeriesAppearance, MainSeriesStyle,
-    ValueFormat,
+    ValueFormat, hash_value_format,
 };
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewTimestampsCacheKey {
+    store_id: u64,
+    is_scalar_main: bool,
+    generation: u64,
+    view_revision: u64,
+    view_len: usize,
+    first_ts: Option<i64>,
+    last_ts: Option<i64>,
+}
 
 pub(crate) struct ChartRuntime {
     pub(crate) model: ChartModel,
@@ -58,9 +73,14 @@ pub(crate) struct ChartRuntime {
     pub(crate) bounds: Option<Bounds<Pixels>>,
     pub(crate) scale_factor: f64,
     pub(crate) pointer: PointerState,
+    pub(crate) cursor_override: Option<CursorStyle>,
     pub(crate) pinned_crosshair: Option<PinnedCrosshair>,
     pub(crate) external_crosshair_timestamp: Option<i64>,
     pub(crate) temporary_magnet_active: bool,
+    pub(crate) crosshair_cache_rev: u64,
+    pub(crate) crosshair_cache: RefCell<Option<(CrosshairCacheKey, Option<ResolvedCrosshair>)>>,
+    pub(crate) view_timestamps_cache:
+        RefCell<Option<(ViewTimestampsCacheKey, CachedViewTimestamps)>>,
     pub(crate) clock_origin: Instant,
     pub(crate) value_padding: f64,
     pub(crate) value_axis_width: f64,
@@ -112,9 +132,13 @@ impl ChartRuntime {
             bounds: None,
             scale_factor: 1.0,
             pointer: PointerState::new(),
+            cursor_override: None,
             pinned_crosshair: None,
             external_crosshair_timestamp: None,
             temporary_magnet_active: false,
+            crosshair_cache_rev: 0,
+            crosshair_cache: RefCell::new(None),
+            view_timestamps_cache: RefCell::new(None),
             clock_origin: Instant::now(),
             value_padding: default_value_padding,
             value_axis_width: DEFAULT_VALUE_AXIS_WIDTH,
@@ -251,7 +275,7 @@ impl ChartRuntime {
             axis.scale.min().to_bits().hash(&mut hasher);
             axis.scale.max().to_bits().hash(&mut hasher);
             axis.scale.base().to_bits().hash(&mut hasher);
-            hash_value_format(&axis.value_format, &mut hasher);
+            hash_value_format(axis.value_format.as_ref(), &mut hasher);
         }
         let last_val = match self.main_series_style {
             MainSeriesStyle::Candlestick
@@ -318,7 +342,7 @@ impl ChartRuntime {
             sec.scale.min().to_bits().hash(&mut hasher);
             sec.scale.max().to_bits().hash(&mut hasher);
             sec.scale.base().to_bits().hash(&mut hasher);
-            hash_value_format(&sec.value_format, &mut hasher);
+            hash_value_format(sec.value_format.as_ref(), &mut hasher);
         }
         Some(hasher.finish())
     }
@@ -326,6 +350,49 @@ impl ChartRuntime {
     pub(crate) fn invalidate_axis_width_sigs(&mut self) {
         self.axis_width_sig = None;
         self.left_axis_width_sig = None;
+        self.invalidate_crosshair_cache();
+    }
+
+    pub(crate) fn invalidate_crosshair_cache(&mut self) {
+        self.crosshair_cache_rev = self.crosshair_cache_rev.wrapping_add(1);
+        *self.crosshair_cache.borrow_mut() = None;
+    }
+
+    pub(crate) fn cached_view_timestamps(&self) -> CachedViewTimestamps {
+        let view_len = self.model.view_len();
+        let key = ViewTimestampsCacheKey {
+            store_id: self.model.store().id(),
+            is_scalar_main: self.model.is_scalar_main(),
+            generation: self.model.primary_generation(),
+            view_revision: self.model.view_revision(),
+            view_len,
+            first_ts: (view_len > 0)
+                .then(|| self.model.view_timestamp(0))
+                .flatten(),
+            last_ts: (view_len > 0)
+                .then(|| self.model.view_timestamp(view_len - 1))
+                .flatten(),
+        };
+        let cached_hit = self
+            .view_timestamps_cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, cached)| Arc::clone(cached));
+        if let Some(hit) = cached_hit {
+            return hit;
+        }
+        let timestamps: Vec<i64> = if self.model.view_time_ranges().is_none() {
+            self.model.primary_timestamps().to_vec()
+        } else {
+            (0..view_len)
+                .filter_map(|i| self.model.view_timestamp(i))
+                .collect()
+        };
+        let edge_steps = crate::layout::infer_view_edge_steps(&self.model);
+        let arc = Arc::new((timestamps, edge_steps));
+        *self.view_timestamps_cache.borrow_mut() = Some((key, Arc::clone(&arc)));
+        arc
     }
 
     pub(crate) fn try_set_bars(
@@ -367,6 +434,7 @@ impl ChartRuntime {
                 let _ = self.fit_auto_panes(&range, Some(padding_fraction));
             }
         }
+        let _ = self.sync_mirrored_left_from_right(main_slot);
         Ok(())
     }
 
@@ -379,6 +447,7 @@ impl ChartRuntime {
         let old_range = self.visible_bar_range();
         let update = self.model.store_mut().try_upsert_last(bar)?;
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         if matches!(update, LastUpdate::Appended(_)) {
             let added_right = self.model.view_len().saturating_sub(old_view_len);
             self.reconcile_time_scale_after_append(old_view_len, added_right, old_strict);
@@ -398,6 +467,7 @@ impl ChartRuntime {
         let old_range = self.visible_bar_range();
         let index = self.model.store_mut().try_append(bar)?;
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         let added_right = self.model.view_len().saturating_sub(old_view_len);
         self.reconcile_time_scale_after_append(old_view_len, added_right, old_strict);
         self.refit_after_tail_mutation(old_range, added_right > 0, None);
@@ -413,6 +483,7 @@ impl ChartRuntime {
         let old_range = self.visible_bar_range();
         self.model.store_mut().try_append_bars(bars)?;
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         let added_right = self.model.view_len().saturating_sub(old_view_len);
         self.reconcile_time_scale_after_append(old_view_len, added_right, old_strict);
         self.refit_after_tail_mutation(old_range, added_right > 0, None);
@@ -429,6 +500,7 @@ impl ChartRuntime {
                 .splice(0..0, std::iter::repeat_n(None, bars.len()));
         }
         self.sync_external_series_alignments();
+        self.invalidate_crosshair_cache();
         self.enforce_time_scale_bounds();
         self.refit_auto_panes();
         Ok(())
@@ -444,6 +516,7 @@ impl ChartRuntime {
         }
         self.main_series_visible = visible;
         self.axis_width_sig = None;
+        self.invalidate_crosshair_cache();
         self.refresh_pane_policies();
         self.refit_auto_panes();
         true
@@ -558,6 +631,7 @@ impl ChartRuntime {
             ts.try_set_spacing_bounds(self.options.min_bar_spacing, self.options.max_bar_spacing);
         ts.set_edge_locking(self.options.fix_left_edge, self.options.fix_right_edge);
         ts.set_conflation_enabled(self.options.enable_conflation);
+        self.invalidate_crosshair_cache();
         self.enforce_time_scale_bounds();
         self.refit_auto_panes();
         Ok(())
@@ -613,37 +687,6 @@ impl ChartRuntime {
     ) -> Result<(), ChartError> {
         let merged = self.style.try_with_overrides(overrides)?;
         self.try_set_style(merged)
-    }
-}
-
-fn hash_value_format(format: &Option<ValueFormat>, hasher: &mut DefaultHasher) {
-    match format {
-        None => 0u8.hash(hasher),
-        Some(ValueFormat::Decimal {
-            precision,
-            min_move,
-        }) => {
-            (1u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Compact {
-            precision,
-            min_move,
-        }) => {
-            (2u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Percent {
-            precision,
-            min_move,
-        }) => {
-            (3u8, *precision, min_move.to_bits()).hash(hasher);
-        }
-        Some(ValueFormat::Custom {
-            min_move,
-            formatter,
-        }) => {
-            let addr = Arc::as_ptr(formatter) as *const () as usize;
-            (4u8, min_move.to_bits(), addr).hash(hasher);
-        }
     }
 }
 

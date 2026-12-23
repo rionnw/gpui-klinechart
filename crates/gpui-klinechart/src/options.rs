@@ -103,6 +103,213 @@ impl CrosshairMode {
     }
 }
 
+/// Granular scroll, drag, kinetic, and trackpad axis-lock options matching
+/// Lightweight Charts `handleScroll` semantics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct HandleScrollOptions {
+    /// Enables horizontal panning from mouse wheel / trackpad horizontal delta
+    /// inside the plot area (default `true`).
+    pub mouse_wheel_pan: bool,
+    /// Enables click-and-drag panning inside the plot area (default `true`).
+    pub pressed_mouse_move: bool,
+    /// Enables damped kinetic coasting after releasing a plot drag (default `true`).
+    pub kinetic: bool,
+    /// Per-millisecond velocity retention factor for kinetic coasting; must be
+    /// finite and strictly inside `(0.0, 1.0)` (default `0.997`).
+    pub kinetic_damping: f64,
+    /// Minimum movement in logical pixels from the press origin before a plot
+    /// drag begins shifting bars or recording kinetic samples; `0.0` disables
+    /// (default `3.0`).
+    pub drag_deadzone_px: f64,
+    /// When both horizontal and vertical wheel deltas exceed `0.1px` inside the
+    /// plot area, locks the event to the dominant axis (default `true`).
+    pub dominant_axis_lock: bool,
+}
+
+impl Default for HandleScrollOptions {
+    fn default() -> Self {
+        Self {
+            mouse_wheel_pan: true,
+            pressed_mouse_move: true,
+            kinetic: true,
+            kinetic_damping: 0.997,
+            drag_deadzone_px: 3.0,
+            dominant_axis_lock: true,
+        }
+    }
+}
+
+impl HandleScrollOptions {
+    /// Sets [`Self::mouse_wheel_pan`] and returns `self`.
+    #[must_use]
+    pub const fn with_mouse_wheel_pan(mut self, enabled: bool) -> Self {
+        self.mouse_wheel_pan = enabled;
+        self
+    }
+
+    /// Sets [`Self::pressed_mouse_move`] and returns `self`.
+    #[must_use]
+    pub const fn with_pressed_mouse_move(mut self, enabled: bool) -> Self {
+        self.pressed_mouse_move = enabled;
+        self
+    }
+
+    /// Sets [`Self::kinetic`] and returns `self`.
+    #[must_use]
+    pub const fn with_kinetic(mut self, enabled: bool) -> Self {
+        self.kinetic = enabled;
+        self
+    }
+
+    /// Sets [`Self::kinetic_damping`] and returns `self`.
+    #[must_use]
+    pub const fn with_kinetic_damping(mut self, damping: f64) -> Self {
+        self.kinetic_damping = damping;
+        self
+    }
+
+    /// Sets [`Self::drag_deadzone_px`] and returns `self`.
+    #[must_use]
+    pub const fn with_drag_deadzone_px(mut self, pixels: f64) -> Self {
+        self.drag_deadzone_px = pixels;
+        self
+    }
+
+    /// Sets [`Self::dominant_axis_lock`] and returns `self`.
+    #[must_use]
+    pub const fn with_dominant_axis_lock(mut self, enabled: bool) -> Self {
+        self.dominant_axis_lock = enabled;
+        self
+    }
+}
+
+/// Granular scaling, axis-drag, double-click reset/fit, and separator-drag
+/// options matching Lightweight Charts `handleScale` semantics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct HandleScaleOptions {
+    /// Enables time-axis zooming from vertical wheel delta inside the plot area
+    /// (default `true`).
+    pub mouse_wheel: bool,
+    /// When `true`, plot wheel zooming requires the platform secondary modifier
+    /// (`Cmd` on macOS, `Ctrl` on Windows/Linux) (default `false`).
+    pub wheel_zoom_requires_modifier: bool,
+    /// Enables dragging the bottom time axis to stretch/compress bar spacing
+    /// (default `true`).
+    pub axis_pressed_mouse_move_time: bool,
+    /// Enables dragging a vertical value axis to stretch/compress its range
+    /// (default `true`).
+    pub axis_pressed_mouse_move_price: bool,
+    /// Enables wheel zooming directly over the bottom time axis (default `true`).
+    pub axis_wheel_time: bool,
+    /// Enables wheel zooming directly over a vertical value axis (default `true`).
+    pub axis_wheel_price: bool,
+    /// Enables double-clicking the time axis to restore default spacing/offset
+    /// (default `true`).
+    pub axis_double_click_reset_time: bool,
+    /// Enables double-clicking a vertical value axis to restore auto-scaling
+    /// (default `true`).
+    pub axis_double_click_reset_price: bool,
+    /// Enables double-clicking the plot area to run `fit_content()` (default `true`).
+    pub plot_double_click_fit: bool,
+    /// Enables dragging horizontal pane separators to resize panes (default `true`).
+    pub pane_separator_drag: bool,
+}
+
+impl Default for HandleScaleOptions {
+    fn default() -> Self {
+        Self {
+            mouse_wheel: true,
+            wheel_zoom_requires_modifier: false,
+            axis_pressed_mouse_move_time: true,
+            axis_pressed_mouse_move_price: true,
+            axis_wheel_time: true,
+            axis_wheel_price: true,
+            axis_double_click_reset_time: true,
+            axis_double_click_reset_price: true,
+            plot_double_click_fit: true,
+            pane_separator_drag: true,
+        }
+    }
+}
+
+impl HandleScaleOptions {
+    /// Sets [`Self::mouse_wheel`] and returns `self`.
+    #[must_use]
+    pub const fn with_mouse_wheel(mut self, enabled: bool) -> Self {
+        self.mouse_wheel = enabled;
+        self
+    }
+
+    /// Sets [`Self::wheel_zoom_requires_modifier`] and returns `self`.
+    #[must_use]
+    pub const fn with_wheel_zoom_requires_modifier(mut self, required: bool) -> Self {
+        self.wheel_zoom_requires_modifier = required;
+        self
+    }
+
+    /// Sets [`Self::axis_pressed_mouse_move_time`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_pressed_mouse_move_time(mut self, enabled: bool) -> Self {
+        self.axis_pressed_mouse_move_time = enabled;
+        self
+    }
+
+    /// Sets [`Self::axis_pressed_mouse_move_price`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_pressed_mouse_move_price(mut self, enabled: bool) -> Self {
+        self.axis_pressed_mouse_move_price = enabled;
+        self
+    }
+
+    /// Sets [`Self::axis_wheel_time`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_wheel_time(mut self, enabled: bool) -> Self {
+        self.axis_wheel_time = enabled;
+        self
+    }
+
+    /// Sets [`Self::axis_wheel_price`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_wheel_price(mut self, enabled: bool) -> Self {
+        self.axis_wheel_price = enabled;
+        self
+    }
+
+    /// Sets [`Self::axis_double_click_reset_time`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_double_click_reset_time(mut self, enabled: bool) -> Self {
+        self.axis_double_click_reset_time = enabled;
+        self
+    }
+
+    /// Sets [`Self::axis_double_click_reset_price`] and returns `self`.
+    #[must_use]
+    pub const fn with_axis_double_click_reset_price(mut self, enabled: bool) -> Self {
+        self.axis_double_click_reset_price = enabled;
+        self
+    }
+
+    /// Sets [`Self::plot_double_click_fit`] and returns `self`.
+    #[must_use]
+    pub const fn with_plot_double_click_fit(mut self, enabled: bool) -> Self {
+        self.plot_double_click_fit = enabled;
+        self
+    }
+
+    /// Sets [`Self::pane_separator_drag`] and returns `self`.
+    #[must_use]
+    pub const fn with_pane_separator_drag(mut self, enabled: bool) -> Self {
+        self.pane_separator_drag = enabled;
+        self
+    }
+}
+
 /// Public interaction and behavior thresholds for [`crate::KLineChart`].
 ///
 /// Time-scale defaults and clamping switches align with
@@ -184,6 +391,11 @@ pub struct ChartOptions {
     /// pointer moves inside the chart bounds while no built-in drag or external
     /// capture is active (default `false`).
     pub emit_pointer_move_events: bool,
+    /// Granular scroll, drag, kinetic, and dominant-axis-lock interaction
+    /// controls.
+    pub handle_scroll: HandleScrollOptions,
+    /// Granular scaling, axis-drag, double-click, and separator-drag controls.
+    pub handle_scale: HandleScaleOptions,
 }
 
 impl Default for ChartOptions {
@@ -210,6 +422,8 @@ impl Default for ChartOptions {
             keyboard_pan_bars: 5.0,
             keyboard_zoom_factor: 1.2,
             emit_pointer_move_events: false,
+            handle_scroll: HandleScrollOptions::default(),
+            handle_scale: HandleScaleOptions::default(),
         }
     }
 }
@@ -327,6 +541,20 @@ impl ChartOptions {
         self
     }
 
+    /// Sets [`Self::handle_scroll`] and returns `self`.
+    #[must_use]
+    pub const fn with_handle_scroll(mut self, options: HandleScrollOptions) -> Self {
+        self.handle_scroll = options;
+        self
+    }
+
+    /// Sets [`Self::handle_scale`] and returns `self`.
+    #[must_use]
+    pub const fn with_handle_scale(mut self, options: HandleScaleOptions) -> Self {
+        self.handle_scale = options;
+        self
+    }
+
     /// Validates finite, non-negative or strictly positive thresholds.
     pub(crate) fn validate(&self) -> Result<(), ChartError> {
         if !self.default_right_offset.is_finite() {
@@ -388,6 +616,23 @@ impl ChartOptions {
             return Err(ChartError::InvalidOption {
                 field: "time_zoom_step_fraction",
                 value: self.time_zoom_step_fraction,
+            });
+        }
+        if !self.handle_scroll.kinetic_damping.is_finite()
+            || self.handle_scroll.kinetic_damping <= 0.0
+            || self.handle_scroll.kinetic_damping >= 1.0
+        {
+            return Err(ChartError::InvalidOption {
+                field: "handle_scroll.kinetic_damping",
+                value: self.handle_scroll.kinetic_damping,
+            });
+        }
+        if !self.handle_scroll.drag_deadzone_px.is_finite()
+            || self.handle_scroll.drag_deadzone_px < 0.0
+        {
+            return Err(ChartError::InvalidOption {
+                field: "handle_scroll.drag_deadzone_px",
+                value: self.handle_scroll.drag_deadzone_px,
             });
         }
         Ok(())

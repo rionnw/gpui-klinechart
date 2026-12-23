@@ -293,7 +293,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -304,7 +304,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1239,6 +1239,30 @@ dependencies = [
 
 [[package]]
 name = "criterion"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2b12d017a929603d80db1831cd3a24082f8137ce19c69e6447f54f5fc8d692f"
+dependencies = [
+ "anes",
+ "cast",
+ "ciborium",
+ "clap",
+ "criterion-plot 0.5.0",
+ "is-terminal",
+ "itertools 0.10.5",
+ "num-traits",
+ "once_cell",
+ "oorandom",
+ "regex",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "tinytemplate",
+ "walkdir",
+]
+
+[[package]]
+name = "criterion"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "950046b2aa2492f9a536f5f4f9a3de7b9e2476e575e05bd6c333371add4d98f3"
@@ -1248,7 +1272,7 @@ dependencies = [
  "cast",
  "ciborium",
  "clap",
- "criterion-plot",
+ "criterion-plot 0.8.2",
  "itertools 0.13.0",
  "num-traits",
  "oorandom",
@@ -1260,6 +1284,16 @@ dependencies = [
  "serde_json",
  "tinytemplate",
  "walkdir",
+]
+
+[[package]]
+name = "criterion-plot"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b50826342786a51a89e2da3a28f1c32b06e387201bc2d19791f622c673706b1"
+dependencies = [
+ "cast",
+ "itertools 0.10.5",
 ]
 
 [[package]]
@@ -2751,8 +2785,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "criterion 0.5.1",
  "gpui-kit",
  "gpui-klinechart-core",
  "serde",
@@ -2762,8 +2797,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-charts"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "criterion 0.5.1",
  "gpui-kit",
  "gpui-klinechart",
  "serde",
@@ -2773,8 +2809,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "criterion 0.5.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2782,8 +2819,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-indicators"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "criterion 0.5.1",
  "gpui-kit",
  "gpui-klinechart",
  "gpui-klinechart-core",
@@ -2792,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-klinechart-overlays"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gpui-kit",
  "gpui-klinechart",
@@ -2834,7 +2872,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89df62468082126ca5285a4dfe8c4ede72be81cb344f64c78b2a8827d7273123"
 dependencies = [
  "anyhow",
- "criterion",
+ "criterion 0.8.2",
  "libc",
  "perf-event2",
 ]
@@ -3644,6 +3682,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "is-terminal"
+version = "0.4.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
+dependencies = [
+ "hermit-abi",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "is-wsl"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3658,6 +3707,15 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itertools"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itertools"

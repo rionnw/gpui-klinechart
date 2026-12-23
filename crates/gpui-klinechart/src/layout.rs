@@ -458,6 +458,51 @@ pub(crate) fn separator_index_at_y(
     best.map(|(index, _)| index)
 }
 
+/// Projects `timestamp` onto horizontal screen coordinates using a sorted
+/// view-timestamp slice and precomputed `(head_step, tail_step)` edge steps.
+///
+/// Exact match -> bar center, interior -> linear interpolation, exterior ->
+/// linear extrapolation from the nearest edge pair.
+pub(crate) fn timestamp_to_screen_x_in_slice(
+    timestamps: &[i64],
+    edge_steps: (Option<i64>, Option<i64>),
+    time_projection: &gpui_klinechart_core::TimeProjection,
+    timestamp: i64,
+) -> Option<f64> {
+    let len = timestamps.len();
+    if len == 0 {
+        return None;
+    }
+    let lb = timestamps.partition_point(|&ts| ts < timestamp);
+    if lb < len && timestamps[lb] == timestamp {
+        return time_projection.bar_center_x(lb);
+    }
+    if lb > 0 && lb < len {
+        let t0 = timestamps[lb - 1];
+        let t1 = timestamps[lb];
+        let dt = (t1 as i128 - t0 as i128) as f64;
+        if dt > 0.0 {
+            let frac = (timestamp as i128 - t0 as i128) as f64 / dt;
+            return time_projection.logical_to_x((lb - 1) as f64 + frac);
+        }
+        return time_projection.bar_center_x(lb);
+    }
+    if len < 2 {
+        return None;
+    }
+    if lb == 0 {
+        let t0 = timestamps[0];
+        let step = edge_steps.0?;
+        let offset = (timestamp as i128 - t0 as i128) as f64 / step as f64;
+        return time_projection.logical_to_x(offset);
+    }
+    let last = len - 1;
+    let t1 = timestamps[last];
+    let step = edge_steps.1?;
+    let offset = (timestamp as i128 - t1 as i128) as f64 / step as f64;
+    time_projection.logical_to_x(last as f64 + offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

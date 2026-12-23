@@ -253,6 +253,8 @@ pub(crate) struct SecondaryScaleAxis {
     pub(crate) id: ValueScaleId,
     pub(crate) scale: ValueScale,
     pub(crate) value_format: Option<ValueFormat>,
+    pub(crate) pinned: bool,
+    pub(crate) mirrored_to_right: bool,
     pub(crate) auto_scale: bool,
     pub(crate) padding_fraction: Option<f64>,
     pub(crate) base_explicit: bool,
@@ -269,6 +271,8 @@ impl SecondaryScaleAxis {
             id,
             scale,
             value_format: None,
+            pinned: false,
+            mirrored_to_right: false,
             auto_scale: true,
             padding_fraction: None,
             base_explicit: false,
@@ -331,6 +335,7 @@ pub struct PaneAxis {
     pub(crate) baseline: f64,
     pub(crate) baseline_low: f64,
     pub(crate) baseline_high: f64,
+    pub(crate) had_primitive_autoscale: bool,
     pub(crate) extra_scales: Vec<SecondaryScaleAxis>,
 }
 
@@ -354,6 +359,7 @@ impl PaneAxis {
             baseline: 0.0,
             baseline_low: f64::INFINITY,
             baseline_high: f64::NEG_INFINITY,
+            had_primitive_autoscale: false,
             extra_scales: Vec::new(),
         }
     }
@@ -386,15 +392,28 @@ impl PaneAxis {
         }
     }
 
-    /// Attaches or replaces this pane's [`ValueScaleId::Left`] scale and
+    /// Attaches or replaces this pane's pinned [`ValueScaleId::Left`] scale and
     /// returns `self`.
     #[must_use]
     pub fn with_left_scale(mut self, scale: ValueScale) -> Self {
         if let Some(sec) = self.extra_scales.iter_mut().find(|sec| sec.id.is_left()) {
             sec.scale = scale;
+            sec.pinned = true;
         } else {
-            self.extra_scales
-                .push(SecondaryScaleAxis::new(ValueScaleId::Left, scale));
+            let mut sec = SecondaryScaleAxis::new(ValueScaleId::Left, scale);
+            sec.pinned = true;
+            self.extra_scales.push(sec);
+        }
+        self
+    }
+
+    /// Sets or clears the explicit [`ValueFormat`] on this pane's attached
+    /// [`ValueScaleId::Left`] scale (no-op when no left scale is attached) and
+    /// returns `self`.
+    #[must_use]
+    pub fn with_left_value_format(mut self, value_format: Option<ValueFormat>) -> Self {
+        if let Some(sec) = self.extra_scales.iter_mut().find(|sec| sec.id.is_left()) {
+            sec.value_format = value_format;
         }
         self
     }
@@ -434,6 +453,12 @@ impl PaneAxis {
         self.extra_scales.iter().any(|sec| sec.id.is_left())
     }
 
+    pub(crate) fn is_left_scale_mirrored(&self) -> bool {
+        self.extra_scales
+            .iter()
+            .any(|sec| sec.id.is_left() && sec.mirrored_to_right)
+    }
+
     pub(crate) fn secondary_scale(&self, id: &ValueScaleId) -> Option<&SecondaryScaleAxis> {
         self.extra_scales.iter().find(|sec| sec.id == *id)
     }
@@ -443,6 +468,55 @@ impl PaneAxis {
         id: &ValueScaleId,
     ) -> Option<&mut SecondaryScaleAxis> {
         self.extra_scales.iter_mut().find(|sec| sec.id == *id)
+    }
+
+    pub(crate) fn scale_mut_for(&mut self, id: &ValueScaleId) -> Option<&mut ValueScale> {
+        if id.is_right() {
+            Some(&mut self.scale)
+        } else {
+            self.secondary_scale_mut(id).map(|sec| &mut sec.scale)
+        }
+    }
+
+    pub(crate) fn scale_auto_for(&self, id: &ValueScaleId) -> Option<bool> {
+        if id.is_right() {
+            Some(self.auto_scale)
+        } else {
+            self.secondary_scale(id).map(|sec| sec.auto_scale)
+        }
+    }
+
+    pub(crate) fn scale_policy_for(
+        &self,
+        id: &ValueScaleId,
+    ) -> Option<(ValueScaleMode, bool, bool, f64)> {
+        if id.is_right() {
+            Some((
+                self.scale.mode(),
+                self.all_non_negative,
+                self.has_histogram,
+                self.baseline,
+            ))
+        } else {
+            self.secondary_scale(id).map(|sec| {
+                (
+                    sec.scale.mode(),
+                    sec.all_non_negative,
+                    sec.has_histogram,
+                    sec.baseline,
+                )
+            })
+        }
+    }
+
+    pub(crate) fn scale_padding_for(&self, id: &ValueScaleId, fallback: f64) -> f64 {
+        if id.is_right() {
+            self.padding_fraction.unwrap_or(fallback)
+        } else {
+            self.secondary_scale(id)
+                .and_then(|sec| sec.padding_fraction)
+                .unwrap_or(fallback)
+        }
     }
 
     pub(crate) fn default_main() -> Self {
@@ -486,6 +560,63 @@ impl PaneAxis {
             || (self.id.is_main()
                 && main_series_visible
                 && main_pane_is_non_negative(model, main_series_style))
+    }
+
+    /// Returns `(effective_projection_height, bottom_inset)` for `scale` on
+    /// this pane.
+    ///
+    /// When [`ValueScaleId::Left`] is mirrored to `Right`:
+    /// - Matching inversion reuses `Right`'s `(proj_h, bottom_inset)` so both
+    ///   axes stay vertically locked 1:1.
+    /// - Differing inversion uses `(rect_height.max(0.0), 0.0)` so a bottom
+    ///   zero-tick inset never lands on the wrong edge.
+    pub(crate) fn scale_effective_height_and_inset(
+        &self,
+        scale: &ValueScaleId,
+        model: &ChartModel,
+        main_series_style: MainSeriesStyle,
+        main_series_visible: bool,
+        rect_height: f64,
+        label_font_size: f32,
+    ) -> (f64, f64) {
+        if scale.is_right() {
+            let non_negative = self.is_non_negative(model, main_series_style, main_series_visible);
+            return crate::layout::pane_effective_height(
+                rect_height,
+                non_negative,
+                self.scale.is_inverted(),
+                self.scale.mode(),
+                self.scale.min(),
+                label_font_size,
+            );
+        }
+        let Some(sec) = self.secondary_scale(scale) else {
+            return (rect_height.max(0.0), 0.0);
+        };
+        if sec.mirrored_to_right {
+            return if sec.scale.is_inverted() == self.scale.is_inverted() {
+                let non_negative =
+                    self.is_non_negative(model, main_series_style, main_series_visible);
+                crate::layout::pane_effective_height(
+                    rect_height,
+                    non_negative,
+                    self.scale.is_inverted(),
+                    self.scale.mode(),
+                    self.scale.min(),
+                    label_font_size,
+                )
+            } else {
+                (rect_height.max(0.0), 0.0)
+            };
+        }
+        crate::layout::pane_effective_height(
+            rect_height,
+            sec.all_non_negative,
+            sec.scale.is_inverted(),
+            sec.scale.mode(),
+            sec.scale.min(),
+            label_font_size,
+        )
     }
 }
 
@@ -733,10 +864,13 @@ mod tests {
         let ovr_scale = ValueScale::new(ValueScaleMode::Linear, -10.0, 10.0).unwrap();
         let axis = PaneAxis::new(PaneId::Main, right_scale.clone(), 1.0)
             .with_left_scale(left_scale.clone())
+            .with_left_value_format(Some(crate::style::ValueFormat::volume()))
             .try_with_overlay_scale("vol", ovr_scale.clone())
             .unwrap();
         assert_eq!(axis.scale_for(&right), Some(&right_scale));
         assert_eq!(axis.left_scale(), Some(&left_scale));
+        assert!(axis.secondary_scale(&left).unwrap().pinned);
+        assert!(axis.secondary_scale(&left).unwrap().value_format.is_some());
         assert_eq!(axis.scale_for(&left), Some(&left_scale));
         assert_eq!(axis.scale_for(&ovr), Some(&ovr_scale));
         assert_eq!(axis.scale_for(&ValueScaleId::overlay("missing")), None);

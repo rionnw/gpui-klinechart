@@ -14,7 +14,8 @@ use crate::runtime::overlay::PrimitiveEntry;
 use crate::runtime::series::ExternalSeriesEntry;
 use crate::style::{BarColorOverride, ChartStyle, Color, MainSeriesStyle, SeriesStyle};
 
-use super::cache::{ResolvedSeriesColors, TextShapeCache, shape_line_uncached};
+use super::cache::ResolvedSeriesColors;
+use super::text::{TextShapeCache, shape_line_uncached};
 
 pub(super) use crate::primitive::color_to_hsla as to_hsla;
 

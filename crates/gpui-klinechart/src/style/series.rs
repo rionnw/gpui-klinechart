@@ -701,22 +701,37 @@ impl ValueFormat {
     /// Formats one finite scalar value using this format and active tick `step`.
     #[must_use]
     pub fn format_value(&self, value: f64, step: f64) -> String {
+        let mut out = String::new();
+        self.format_value_into(&mut out, value, step);
+        out
+    }
+
+    /// Formats one finite scalar value into `out` after clearing it, avoiding
+    /// heap allocation once `out` has capacity (except for `Custom` callbacks).
+    pub(crate) fn format_value_into(&self, out: &mut String, value: f64, step: f64) {
+        use std::fmt::Write as _;
+        out.clear();
         if !value.is_finite() {
-            return "—".to_owned();
+            out.push('—');
+            return;
         }
         match self {
             Self::Decimal { precision, .. } => {
                 let decimals = (*precision).max(decimals_for_step(step)).min(10);
                 let normalized = normalize_zero(value, decimals);
-                format!("{normalized:.decimals$}")
+                let _ = write!(out, "{normalized:.decimals$}");
             }
-            Self::Compact { precision, .. } => format_compact_volume(value, *precision, step),
+            Self::Compact { precision, .. } => {
+                format_compact_volume_into(out, value, *precision, step);
+            }
             Self::Percent { precision, .. } => {
                 let decimals = (*precision).max(decimals_for_step(step)).min(10);
                 let normalized = normalize_zero(value, decimals);
-                format!("{normalized:.decimals$}%")
+                let _ = write!(out, "{normalized:.decimals$}%");
             }
-            Self::Custom { formatter, .. } => formatter(value),
+            Self::Custom { formatter, .. } => {
+                out.push_str(&formatter(value));
+            }
         }
     }
 }
@@ -745,7 +760,14 @@ fn normalize_zero(value: f64, decimals: usize) -> f64 {
     }
 }
 
-pub(crate) fn format_compact_volume(value: f64, precision: usize, step: f64) -> String {
+pub(crate) fn format_compact_volume_into(
+    out: &mut String,
+    value: f64,
+    precision: usize,
+    step: f64,
+) {
+    use std::fmt::Write as _;
+    out.clear();
     let abs = value.abs();
     let unit = if abs >= 1e12 {
         Some(("T", 1e12))
@@ -763,13 +785,12 @@ pub(crate) fn format_compact_volume(value: f64, precision: usize, step: f64) -> 
         let step_decimals = decimals_for_step(step / divisor);
         let decimals = precision.max(step_decimals).min(4);
         let normalized = normalize_zero(scaled, decimals);
-        let mut s = format!("{normalized:.decimals$}");
-        if s.contains('.') {
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.').len();
-            s.truncate(trimmed);
+        let _ = write!(out, "{normalized:.decimals$}");
+        if out.contains('.') {
+            let trimmed = out.trim_end_matches('0').trim_end_matches('.').len();
+            out.truncate(trimmed);
         }
-        s.push_str(suffix);
-        s
+        out.push_str(suffix);
     } else {
         let decimals = if precision == 0 || (abs - abs.round()).abs() < 1e-9 && step >= 1.0 {
             0
@@ -777,11 +798,10 @@ pub(crate) fn format_compact_volume(value: f64, precision: usize, step: f64) -> 
             precision.max(decimals_for_step(step)).min(10)
         };
         let normalized = normalize_zero(value, decimals);
-        let mut s = format!("{normalized:.decimals$}");
-        if decimals > 0 && step >= 1.0 && s.contains('.') {
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.').len();
-            s.truncate(trimmed);
+        let _ = write!(out, "{normalized:.decimals$}");
+        if decimals > 0 && step >= 1.0 && out.contains('.') {
+            let trimmed = out.trim_end_matches('0').trim_end_matches('.').len();
+            out.truncate(trimmed);
         }
-        s
     }
 }

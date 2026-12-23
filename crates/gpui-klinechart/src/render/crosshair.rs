@@ -3,11 +3,13 @@
 //! `runtime::crosshair`.
 
 use gpui_kit::{App, Bounds, Corners, FontWeight, TextAlign, Window, fill, point, px, size};
+use gpui_klinechart_core::ValueProjection;
 
+use crate::pane::SecondaryScaleAxis;
 use crate::runtime::crosshair::ResolvedCrosshair;
-use crate::style::{format_pane_label, format_time_label};
+use crate::style::{ChartStyle, format_pane_label_into, format_time_label_into};
 
-use super::axis::{centered_text_y, paint_value_tag};
+use super::axis::{centered_text_y, paint_left_value_tag, paint_value_tag};
 use super::context::RenderContext;
 use super::draw::paint_styled_line;
 
@@ -15,6 +17,7 @@ pub(super) fn paint_crosshair(
     window: &mut Window,
     cx: &mut App,
     resolved: Option<ResolvedCrosshair>,
+    label_buf: &mut String,
     ctx: &RenderContext<'_>,
 ) {
     let Some(resolved) = resolved else {
@@ -57,34 +60,66 @@ pub(super) fn paint_crosshair(
         );
 
         if ctx.style.show_value_axis
-            && layout.axis_w > 0.0
-            && let Some(value) = resolved.value
             && let Some(pane) = ctx.panes.get(resolved.pane_index)
+            && let Some(axis) = ctx.pane_axes.get(resolved.pane_index)
         {
-            let value_format = ctx
-                .pane_axes
-                .get(resolved.pane_index)
-                .and_then(|axis| axis.value_format.as_ref());
-            let label = format_pane_label(
-                value,
-                pane.value_step,
-                pane.scale_mode,
-                pane.scale_base,
-                ctx.style.value_min_move,
-                value_format,
-                ctx.style.value_formatter.as_ref(),
-            );
-            paint_value_tag(
-                window,
-                cx,
-                &label,
-                sy,
-                pane.axis_bounds,
-                badge_bg,
-                badge_fg,
-                badge_radius,
-                ctx,
-            );
+            if layout.axis_w > 0.0
+                && let Some(value) = resolved.value
+            {
+                format_pane_label_into(
+                    label_buf,
+                    value,
+                    pane.value_step,
+                    pane.scale_mode,
+                    pane.scale_base,
+                    ctx.style.value_min_move,
+                    axis.value_format.as_ref(),
+                    ctx.style.value_formatter.as_ref(),
+                );
+                paint_value_tag(
+                    window,
+                    cx,
+                    label_buf,
+                    sy,
+                    pane.axis_bounds,
+                    badge_bg,
+                    badge_fg,
+                    badge_radius,
+                    ctx,
+                );
+            }
+            if layout.left_axis_w > 0.0
+                && let Some(left_bounds) = pane.left_axis_bounds
+                && let Some((sec_idx, sec)) = axis
+                    .extra_scales
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sec)| sec.id.is_left())
+                && let Some(extra) = ctx.extra_scales.get(pane.extra_scale_start + sec_idx)
+                && let Some(ref left_proj) = extra.projection
+                && left_crosshair_value_label_into(
+                    label_buf,
+                    sec,
+                    left_proj,
+                    extra.value_step,
+                    axis.scale.is_inverted(),
+                    resolved.value,
+                    sy,
+                    ctx.style,
+                )
+            {
+                paint_left_value_tag(
+                    window,
+                    cx,
+                    label_buf,
+                    sy,
+                    left_bounds,
+                    badge_bg,
+                    badge_fg,
+                    badge_radius,
+                    ctx,
+                );
+            }
         }
     }
 
@@ -93,11 +128,11 @@ pub(super) fn paint_crosshair(
         return;
     }
     if let Some(timestamp) = resolved.timestamp {
-        let label = format_time_label(timestamp, ctx.style);
+        format_time_label_into(label_buf, timestamp, ctx.style);
         let small_font = ctx.style.small_font_size;
         let shaped = ctx.shape_label(
             window,
-            &label,
+            label_buf,
             small_font,
             badge_fg,
             FontWeight::NORMAL,
@@ -136,6 +171,66 @@ pub(super) fn paint_crosshair(
     }
 }
 
+/// Formats the left-axis crosshair badge label using `sec`'s own scale mode,
+/// base, inversion, and `value_format`.
+///
+/// When `sec` is mirrored to the right axis with matching inversion, reuses
+/// `right_value` directly to avoid snapping roundtrip drift (e.g. `-0.00%`).
+#[allow(clippy::too_many_arguments)]
+fn left_crosshair_value_label_into(
+    out: &mut String,
+    sec: &SecondaryScaleAxis,
+    left_proj: &ValueProjection,
+    value_step: f64,
+    right_inverted: bool,
+    right_value: Option<f64>,
+    y: f64,
+    style: &ChartStyle,
+) -> bool {
+    let Some(left_value) = (if sec.mirrored_to_right && sec.scale.is_inverted() == right_inverted {
+        right_value.or_else(|| left_proj.y_to_value(y))
+    } else {
+        left_proj.y_to_value(y)
+    }) else {
+        return false;
+    };
+    format_pane_label_into(
+        out,
+        left_value,
+        value_step,
+        sec.scale.mode(),
+        sec.scale.base(),
+        style.value_min_move,
+        sec.value_format.as_ref(),
+        style.value_formatter.as_ref(),
+    );
+    true
+}
+
+#[cfg(test)]
+fn left_crosshair_value_label(
+    sec: &SecondaryScaleAxis,
+    left_proj: &ValueProjection,
+    value_step: f64,
+    right_inverted: bool,
+    right_value: Option<f64>,
+    y: f64,
+    style: &ChartStyle,
+) -> Option<String> {
+    let mut out = String::new();
+    left_crosshair_value_label_into(
+        &mut out,
+        sec,
+        left_proj,
+        value_step,
+        right_inverted,
+        right_value,
+        y,
+        style,
+    )
+    .then_some(out)
+}
+
 /// Computes the clamped left edge of the crosshair time badge, returning `None`
 /// when the plot area is narrower than the badge so `f64::clamp` can never
 /// panic on inverted bounds.
@@ -154,7 +249,10 @@ fn crosshair_time_badge_x(
 
 #[cfg(test)]
 mod tests {
-    use super::crosshair_time_badge_x;
+    use super::{crosshair_time_badge_x, left_crosshair_value_label};
+    use crate::pane::{SecondaryScaleAxis, ValueScaleId};
+    use crate::style::{ChartStyle, ValueFormat};
+    use gpui_klinechart_core::{ValueScale, ValueScaleMode};
 
     #[test]
     fn time_badge_x_skips_narrow_plot_instead_of_panicking() {
@@ -167,5 +265,41 @@ mod tests {
         );
         assert_eq!(crosshair_time_badge_x(110.0, 60.0, 10.0, 210.0), Some(80.0));
         assert_eq!(crosshair_time_badge_x(f64::NAN, 60.0, 0.0, 200.0), None);
+    }
+
+    #[test]
+    fn left_crosshair_value_label_formats_mode_base_inverted_and_value_format() {
+        let style = ChartStyle::dark();
+
+        // Mirrored Percentage anchored at 100.0 uses right_value directly.
+        let mut pct_scale = ValueScale::new(ValueScaleMode::Percentage, 90.0, 110.0).unwrap();
+        pct_scale.try_set_base(100.0).unwrap();
+        let mut mirrored = SecondaryScaleAxis::new(ValueScaleId::Left, pct_scale);
+        mirrored.mirrored_to_right = true;
+        let proj = mirrored.scale.projection(0.0, 200.0).unwrap();
+        assert_eq!(
+            left_crosshair_value_label(&mirrored, &proj, 2.0, false, Some(105.0), 100.0, &style),
+            Some("5.00%".to_owned())
+        );
+
+        // Inverted mirrored Left resolves from y through Left's inverted projection.
+        mirrored.scale.set_inverted(true);
+        let inv_proj = mirrored.scale.projection(0.0, 200.0).unwrap();
+        // At top (y = 0) of an inverted [90, 110] scale, raw value is 90 -> -10.00%.
+        assert_eq!(
+            left_crosshair_value_label(&mirrored, &inv_proj, 2.0, false, Some(110.0), 0.0, &style),
+            Some("-10.00%".to_owned())
+        );
+
+        // Independent Left scale ignores right_value and applies its own ValueFormat.
+        let ind_scale = ValueScale::new(ValueScaleMode::Linear, 0.0, 1000.0).unwrap();
+        let mut ind = SecondaryScaleAxis::new(ValueScaleId::Left, ind_scale);
+        ind.value_format = Some(ValueFormat::volume());
+        let ind_proj = ind.scale.projection(0.0, 200.0).unwrap();
+        // At y = 100 (midpoint), value is 500.
+        assert_eq!(
+            left_crosshair_value_label(&ind, &ind_proj, 100.0, false, Some(105.0), 100.0, &style),
+            Some("500".to_owned())
+        );
     }
 }

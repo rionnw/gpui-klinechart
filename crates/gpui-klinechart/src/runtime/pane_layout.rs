@@ -195,9 +195,12 @@ impl ChartRuntime {
         }
         for axis in &mut next {
             axis.extra_scales.retain(|sec| {
-                self.external_series
-                    .iter()
-                    .any(|e| e.pane == axis.id && e.value_scale == sec.id)
+                sec.pinned
+                    || sec.mirrored_to_right
+                    || self
+                        .external_series
+                        .iter()
+                        .any(|e| e.pane == axis.id && e.value_scale == sec.id)
             });
             for entry in &self.external_series {
                 if entry.pane == axis.id
@@ -383,6 +386,152 @@ impl ChartRuntime {
         Ok(())
     }
 
+    pub(crate) fn is_pane_left_scale_mirrored(&self, pane: &PaneId) -> bool {
+        self.pane_by_id(pane)
+            .is_some_and(PaneAxis::is_left_scale_mirrored)
+    }
+
+    pub(crate) fn try_ensure_pane_scale(
+        &mut self,
+        pane: &PaneId,
+        scale: ValueScaleId,
+    ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
+        PaneAxis::validate_scale_id(&scale)?;
+        let Some(slot) = self.pane_slot(pane) else {
+            return Err(ChartError::PaneNotFound { pane: pane.clone() });
+        };
+        if scale.is_right() {
+            return Ok(());
+        }
+        let is_left = scale.is_left();
+        if let Some(sec) = self.panes[slot].secondary_scale_mut(&scale) {
+            sec.pinned = true;
+            return Ok(());
+        }
+        let mut sec = crate::pane::SecondaryScaleAxis::default_auto(scale.clone());
+        sec.pinned = true;
+        self.panes[slot].extra_scales.push(sec);
+        if is_left {
+            self.invalidate_axis_width_sigs();
+        }
+        let range = self.autoscale_bar_range();
+        if !range.is_empty() {
+            let padding = self.pane_scale_padding(slot, &scale);
+            let _ = self.fit_pane_scale(slot, &scale, padding);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_remove_pane_scale(
+        &mut self,
+        pane: &PaneId,
+        scale: &ValueScaleId,
+    ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
+        PaneAxis::validate_scale_id(scale)?;
+        if scale.is_right() {
+            return Err(ChartError::CannotRemoveRightScale);
+        }
+        let Some(slot) = self.pane_slot(pane) else {
+            return Err(ChartError::PaneNotFound { pane: pane.clone() });
+        };
+        let Some(sec_idx) = self.panes[slot]
+            .extra_scales
+            .iter()
+            .position(|sec| sec.id == *scale)
+        else {
+            return Err(ChartError::ValueScaleNotFound {
+                pane: pane.clone(),
+                scale: scale.clone(),
+            });
+        };
+        let series_count = self
+            .external_series
+            .iter()
+            .filter(|e| e.pane_slot == slot && e.value_scale == *scale)
+            .count();
+        if series_count > 0 {
+            return Err(ChartError::ValueScaleInUse {
+                pane: pane.clone(),
+                scale: scale.clone(),
+                series_count,
+            });
+        }
+        let old_plot_w = self.plot_area().map(|(_, _, plot_w, _)| plot_w);
+        self.panes[slot].extra_scales.remove(sec_idx);
+        if scale.is_left() {
+            self.invalidate_axis_width_sigs();
+            if self.bounds.is_some()
+                && !self.fit_content_pending
+                && let Some((_, _, new_plot_w, _)) = self.plot_area()
+                && old_plot_w.is_none_or(|old_w| (new_plot_w - old_w).abs() > 1e-6)
+            {
+                let total = self.model.view_len();
+                self.model.time_scale_mut().handle_resize(
+                    old_plot_w.unwrap_or(0.0),
+                    new_plot_w,
+                    total,
+                    self.options.lock_visible_time_range_on_resize,
+                );
+            }
+            let _ = self.refit_auto_panes();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_set_pane_left_scale_mirrored(
+        &mut self,
+        pane: &PaneId,
+        mirrored: bool,
+    ) -> Result<(), ChartError> {
+        Self::validate_pane(pane)?;
+        let Some(slot) = self.pane_slot(pane) else {
+            return Err(ChartError::PaneNotFound { pane: pane.clone() });
+        };
+        if !mirrored {
+            if let Some(sec) = self.panes[slot].secondary_scale_mut(&ValueScaleId::Left) {
+                sec.mirrored_to_right = false;
+                sec.pinned = true;
+            }
+            return Ok(());
+        }
+        let right_min = self.panes[slot].scale.min();
+        let right_max = self.panes[slot].scale.max();
+        let right_auto = self.panes[slot].auto_scale;
+        let inserted = if self.panes[slot]
+            .secondary_scale(&ValueScaleId::Left)
+            .is_none()
+        {
+            let mut sec = crate::pane::SecondaryScaleAxis::default_auto(ValueScaleId::Left);
+            sec.pinned = true;
+            self.panes[slot].extra_scales.push(sec);
+            true
+        } else {
+            false
+        };
+        let result = self.panes[slot]
+            .secondary_scale_mut(&ValueScaleId::Left)
+            .expect("left scale ensured")
+            .scale
+            .try_set_range(right_min, right_max);
+        if let Err(err) = result {
+            if inserted {
+                self.panes[slot].extra_scales.pop();
+            }
+            return Err(err.into());
+        }
+        let sec = self.panes[slot]
+            .secondary_scale_mut(&ValueScaleId::Left)
+            .expect("left scale ensured");
+        sec.pinned = true;
+        sec.mirrored_to_right = true;
+        sec.auto_scale = right_auto;
+        self.invalidate_axis_width_sigs();
+        let _ = self.sync_auto_scale_bases();
+        Ok(())
+    }
+
     pub(crate) fn try_set_pane_range(
         &mut self,
         pane: &PaneId,
@@ -401,15 +550,26 @@ impl ChartRuntime {
     ) -> Result<(), ChartError> {
         Self::validate_pane(pane)?;
         PaneAxis::validate_scale_id(scale)?;
-        let Some(axis) = self.pane_by_id_mut(pane) else {
+        let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        if scale.is_right() {
-            axis.scale.try_set_range(min, max)?;
-            axis.auto_scale = false;
+        let is_mirrored_left = scale.is_left() && self.panes[slot].is_left_scale_mirrored();
+        if scale.is_right() || is_mirrored_left {
+            if self.panes[slot].is_left_scale_mirrored() {
+                // Validate Left accepts (min, max) before mutating Right so failures stay atomic.
+                let mut probe = self.panes[slot]
+                    .secondary_scale(&ValueScaleId::Left)
+                    .expect("mirrored left scale exists")
+                    .scale
+                    .clone();
+                probe.try_set_range(min, max)?;
+            }
+            self.panes[slot].scale.try_set_range(min, max)?;
+            self.panes[slot].auto_scale = false;
             self.axis_width_sig = None;
+            let _ = self.sync_mirrored_left_from_right(slot);
         } else {
-            let Some(sec) = axis.secondary_scale_mut(scale) else {
+            let Some(sec) = self.panes[slot].secondary_scale_mut(scale) else {
                 return Err(ChartError::ValueScaleNotFound {
                     pane: pane.clone(),
                     scale: scale.clone(),
@@ -443,8 +603,11 @@ impl ChartRuntime {
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        if scale.is_right() {
+        let target_is_right =
+            scale.is_right() || (scale.is_left() && self.panes[slot].is_left_scale_mirrored());
+        if target_is_right {
             self.panes[slot].auto_scale = enabled;
+            let _ = self.sync_mirrored_left_from_right(slot);
         } else {
             let Some(sec) = self.panes[slot].secondary_scale_mut(scale) else {
                 return Err(ChartError::ValueScaleNotFound {
@@ -456,12 +619,18 @@ impl ChartRuntime {
         }
         if enabled {
             let range = self.autoscale_bar_range();
+            let fit_scale = if target_is_right {
+                &ValueScaleId::Right
+            } else {
+                scale
+            };
             if !range.is_empty() {
-                let padding = self.pane_scale_padding(slot, scale);
-                let _ = self.fit_pane_scale(slot, scale, padding);
+                let padding = self.pane_scale_padding(slot, fit_scale);
+                let _ = self.fit_pane_scale(slot, fit_scale, padding);
             }
-            if scale.is_right() {
+            if target_is_right {
                 self.axis_width_sig = None;
+                let _ = self.sync_mirrored_left_from_right(slot);
             } else if scale.is_left() {
                 self.left_axis_width_sig = None;
             }
@@ -491,7 +660,9 @@ impl ChartRuntime {
         let Some(slot) = self.pane_slot(pane) else {
             return Err(ChartError::PaneNotFound { pane: pane.clone() });
         };
-        let auto_scale = if scale.is_right() {
+        let target_is_right =
+            scale.is_right() || (scale.is_left() && self.panes[slot].is_left_scale_mirrored());
+        let auto_scale = if target_is_right {
             self.panes[slot].padding_fraction = padding_fraction;
             self.panes[slot].auto_scale
         } else {
@@ -506,9 +677,14 @@ impl ChartRuntime {
         };
         if auto_scale {
             let range = self.autoscale_bar_range();
+            let fit_scale = if target_is_right {
+                &ValueScaleId::Right
+            } else {
+                scale
+            };
             if !range.is_empty() {
-                let padding = self.pane_scale_padding(slot, scale);
-                let _ = self.fit_pane_scale(slot, scale, padding);
+                let padding = self.pane_scale_padding(slot, fit_scale);
+                let _ = self.fit_pane_scale(slot, fit_scale, padding);
             }
         }
         Ok(())
@@ -527,6 +703,7 @@ impl ChartRuntime {
         self.fit_pane_slot(slot, padding_fraction)?;
         self.panes[slot].auto_scale = true;
         self.panes[slot].padding_fraction = Some(padding_fraction);
+        let _ = self.sync_mirrored_left_from_right(slot);
         Ok(())
     }
 
@@ -546,11 +723,19 @@ impl ChartRuntime {
                 scale: scale.clone(),
             });
         }
-        let padding = self.pane_scale_padding(slot, scale);
-        self.fit_pane_scale(slot, scale, padding)?;
-        if scale.is_right() {
+        let target_is_right =
+            scale.is_right() || (scale.is_left() && self.panes[slot].is_left_scale_mirrored());
+        let fit_scale = if target_is_right {
+            &ValueScaleId::Right
+        } else {
+            scale
+        };
+        let padding = self.pane_scale_padding(slot, fit_scale);
+        self.fit_pane_scale(slot, fit_scale, padding)?;
+        if target_is_right {
             self.panes[slot].auto_scale = true;
             self.axis_width_sig = None;
+            let _ = self.sync_mirrored_left_from_right(slot);
         } else if let Some(sec) = self.panes[slot].secondary_scale_mut(scale) {
             sec.auto_scale = true;
             if scale.is_left() {
@@ -565,7 +750,17 @@ impl ChartRuntime {
         if range.is_empty() {
             return None;
         }
-        if slot == self.main_pane_slot && scale.is_right() && self.main_series_visible {
+        let effective_scale = if scale.is_left()
+            && self
+                .panes
+                .get(slot)
+                .is_some_and(PaneAxis::is_left_scale_mirrored)
+        {
+            &ValueScaleId::Right
+        } else {
+            scale
+        };
+        if slot == self.main_pane_slot && effective_scale.is_right() && self.main_series_visible {
             let primary = if let Some(series) = self.model.main_series() {
                 let values = series.values();
                 let mut found = None;
@@ -598,7 +793,7 @@ impl ChartRuntime {
             }
         }
         for entry in &self.external_series {
-            if !entry.visible || entry.pane_slot != slot || entry.value_scale != *scale {
+            if !entry.visible || entry.pane_slot != slot || entry.value_scale != *effective_scale {
                 continue;
             }
             let values = entry.series.values();
@@ -695,11 +890,13 @@ impl ChartRuntime {
             *be = prev_base_explicit;
         };
 
+        let is_mirrored_left = scale.is_left() && self.panes[slot].is_left_scale_mirrored();
         if mode == ValueScaleMode::Logarithmic {
             if all_nn && has_hist {
                 return Err(ChartError::UnsupportedPaneScaleMode { mode });
             }
-            let will_refit = auto_scale
+            let will_refit = !is_mirrored_left
+                && auto_scale
                 && self.model.view_len() > 0
                 && ((slot == self.main_pane_slot && scale.is_right()) || {
                     let range = self.current_view_range();
@@ -755,7 +952,8 @@ impl ChartRuntime {
                 rollback(&mut self.panes[slot]);
                 return Err(err.into());
             }
-            if auto_scale
+            if !is_mirrored_left
+                && auto_scale
                 && self.model.view_len() > 0
                 && let Err(err) = self.fit_pane_scale(slot, scale, padding)
             {
@@ -765,7 +963,11 @@ impl ChartRuntime {
         }
         if scale.is_right() {
             self.axis_width_sig = None;
+            let _ = self.sync_mirrored_left_from_right(slot);
         } else if scale.is_left() {
+            if is_mirrored_left {
+                let _ = self.sync_mirrored_left_from_right(slot);
+            }
             self.left_axis_width_sig = None;
         }
         Ok(())

@@ -4,25 +4,19 @@
 //! All custom and official overlays (background bands, watermarks, price lines,
 //! bar/timescale marks, drawing tools, and trading cards) build on [`Primitive`].
 
-use std::borrow::{Borrow, Cow};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
-    App, Bounds, ContentMask, CursorStyle, FontFeatures, FontWeight, Hsla, Pixels, Point,
-    ShapedLine, SharedString, TextRun, Window, fill, font, point, px, rgba, size,
+    App, Bounds, CursorStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, Window, point, px, rgba,
+    size,
 };
 use gpui_klinechart_core::{
     ChartModel, TimeProjection, ValueConstraint, ValueProjection, ValueScaleMode, ValueSeries,
 };
 
-use crate::layout::pane_effective_height;
-use crate::pane::{PaneId, SecondaryScaleAxis, SeriesId, ValueScaleId};
+use crate::pane::{PaneAxis, PaneId, SeriesId, ValueScaleId};
 use crate::style::{
     ChartStyle, Color, MainSeriesStyle, SeriesStyle, ValueFormat, format_pane_label,
     format_time_label,
@@ -51,141 +45,13 @@ impl fmt::Display for PrimitiveId {
     }
 }
 
-static TABULAR_NUMS_FEATURES: LazyLock<FontFeatures> =
-    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
-
-type TextShapeTuple<'a> = (&'a str, u32, [u32; 4], u32, &'a str, bool);
-
-trait TextShapeLookup {
-    fn as_tuple(&self) -> TextShapeTuple<'_>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TextShapeKey {
-    text: String,
-    font_size_bits: u32,
-    color_bits: [u32; 4],
-    weight_bits: u32,
-    font_family: String,
-    tabular_nums: bool,
-}
-
-impl TextShapeLookup for TextShapeKey {
-    fn as_tuple(&self) -> TextShapeTuple<'_> {
-        (
-            self.text.as_str(),
-            self.font_size_bits,
-            self.color_bits,
-            self.weight_bits,
-            self.font_family.as_str(),
-            self.tabular_nums,
-        )
-    }
-}
-
-struct TextShapeQuery<'a> {
-    text: &'a str,
-    font_size_bits: u32,
-    color_bits: [u32; 4],
-    weight_bits: u32,
-    font_family: &'a str,
-    tabular_nums: bool,
-}
-
-impl TextShapeLookup for TextShapeQuery<'_> {
-    fn as_tuple(&self) -> TextShapeTuple<'_> {
-        (
-            self.text,
-            self.font_size_bits,
-            self.color_bits,
-            self.weight_bits,
-            self.font_family,
-            self.tabular_nums,
-        )
-    }
-}
-
-impl<'a> Borrow<dyn TextShapeLookup + 'a> for TextShapeKey {
-    fn borrow(&self) -> &(dyn TextShapeLookup + 'a) {
-        self
-    }
-}
-
-impl PartialEq for dyn TextShapeLookup + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_tuple() == other.as_tuple()
-    }
-}
-
-impl Eq for dyn TextShapeLookup + '_ {}
-
-impl Hash for dyn TextShapeLookup + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_tuple().hash(state);
-    }
-}
-
-const TEXT_CACHE_GENERATION_CAP: usize = 512;
-
-/// Bounded two-generation shaped-text cache keyed by label text, font
-/// attributes, and color.
-///
-/// Uses a borrowed trait-object lookup key so cache hits perform zero `String`
-/// heap allocations, and promotes hits from `previous` into `current` so hot
-/// entries stay resident instead of suffering periodic full-cache clears.
-#[derive(Default)]
-pub(crate) struct TextShapeCache {
-    current: HashMap<TextShapeKey, ShapedLine>,
-    previous: HashMap<TextShapeKey, ShapedLine>,
-}
-
-impl TextShapeCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.current.len() + self.previous.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains_in_current(
-        &self,
-        text: &str,
-        font_size: f32,
-        color: Hsla,
-        weight: FontWeight,
-        font_family: &str,
-        tabular_nums: bool,
-    ) -> bool {
-        let query = TextShapeQuery {
-            text,
-            font_size_bits: font_size.to_bits(),
-            color_bits: [
-                color.h.to_bits(),
-                color.s.to_bits(),
-                color.l.to_bits(),
-                color.a.to_bits(),
-            ],
-            weight_bits: weight.0.to_bits(),
-            font_family,
-            tabular_nums,
-        };
-        self.current.contains_key(&query as &dyn TextShapeLookup)
-    }
-
-    fn insert_current(&mut self, key: TextShapeKey, line: ShapedLine) {
-        if self.current.len() >= TEXT_CACHE_GENERATION_CAP {
-            self.previous.clear();
-            std::mem::swap(&mut self.current, &mut self.previous);
-        }
-        self.current.insert(key, line);
-    }
-
+/// Internal Layer-1 hook decoupling [`PrimitivePaintContext`] from the
+/// Layer-3 shaped-text cache so `primitive.rs` remains free of mutable caches
+/// and GPUI text-system calls.
+pub(crate) trait TextShaper {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn shape(
-        &mut self,
+    fn shape_text(
+        &self,
         window: &mut Window,
         text: &str,
         font_size: f32,
@@ -193,80 +59,7 @@ impl TextShapeCache {
         weight: FontWeight,
         font_family: &str,
         tabular_nums: bool,
-    ) -> ShapedLine {
-        let font_size_bits = font_size.to_bits();
-        let color_bits = [
-            color.h.to_bits(),
-            color.s.to_bits(),
-            color.l.to_bits(),
-            color.a.to_bits(),
-        ];
-        let weight_bits = weight.0.to_bits();
-        let query = TextShapeQuery {
-            text,
-            font_size_bits,
-            color_bits,
-            weight_bits,
-            font_family,
-            tabular_nums,
-        };
-        if let Some(line) = self.current.get(&query as &dyn TextShapeLookup) {
-            return line.clone();
-        }
-        if let Some((key, line)) = self.previous.remove_entry(&query as &dyn TextShapeLookup) {
-            self.insert_current(key, line.clone());
-            return line;
-        }
-        let line = shape_line_uncached(
-            window,
-            text,
-            font_size,
-            color,
-            weight,
-            font_family,
-            tabular_nums,
-        );
-        self.insert_current(
-            TextShapeKey {
-                text: text.to_owned(),
-                font_size_bits,
-                color_bits,
-                weight_bits,
-                font_family: font_family.to_owned(),
-                tabular_nums,
-            },
-            line.clone(),
-        );
-        line
-    }
-}
-
-pub(crate) fn shape_line_uncached(
-    window: &mut Window,
-    text: &str,
-    font_size: f32,
-    color: Hsla,
-    weight: FontWeight,
-    font_family: &str,
-    tabular_nums: bool,
-) -> ShapedLine {
-    let label: SharedString = text.to_owned().into();
-    let mut font = font(font_family);
-    font.weight = weight;
-    if tabular_nums {
-        font.features = TABULAR_NUMS_FEATURES.clone();
-    }
-    let run = TextRun {
-        len: label.len(),
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(label, px(font_size), &[run], None)
+    ) -> ShapedLine;
 }
 
 /// Z-order layer of a [`Primitive`] relative to grid lines and series.
@@ -317,6 +110,9 @@ pub enum PrimitiveHitPass {
     Plot,
     /// Right value axis hit-testing (stage 7 in reverse; pane-scoped only).
     ValueAxis,
+    /// Left value axis hit-testing (stage 7 in reverse; pane-scoped only when
+    /// the pane owns a [`ValueScaleId::Left`] scale).
+    LeftValueAxis,
     /// Bottom time axis hit-testing (stage 10 in reverse).
     TimeAxis,
 }
@@ -534,189 +330,6 @@ pub(crate) fn last_price_tag_height(
     }
 }
 
-/// Reusable per-pane scratch buffer and exact isotonic (PAVA) overlap solver
-/// for right-axis value tags.
-#[derive(Default)]
-pub(crate) struct ValueAxisTagScratch {
-    pub(crate) raw_ys: Vec<f64>,
-    pub(crate) resolved_ys: Vec<f64>,
-    pub(crate) ranges: Vec<(usize, usize)>,
-    order: Vec<usize>,
-    blocks: Vec<(usize, usize, f64)>,
-}
-
-impl ValueAxisTagScratch {
-    /// Clears all working buffers while retaining heap capacity.
-    pub(crate) fn clear(&mut self) {
-        self.raw_ys.clear();
-        self.resolved_ys.clear();
-        self.ranges.clear();
-        self.order.clear();
-        self.blocks.clear();
-    }
-
-    /// Resolves vertical centers for all tags recorded in [`Self::raw_ys`]
-    /// inside `[pane_top, pane_bottom]`, keeping them clear of
-    /// `fixed_obstacle` (`(anchor_y, fixed_height)`, e.g. the built-in
-    /// last-price badge) when present.
-    pub(crate) fn resolve(
-        &mut self,
-        pane_top: f64,
-        pane_bottom: f64,
-        fixed_obstacle: Option<(f64, f64)>,
-        badge_h: f64,
-        gap: f64,
-    ) {
-        self.resolved_ys.clear();
-        self.resolved_ys.extend_from_slice(&self.raw_ys);
-        if self.raw_ys.is_empty()
-            || !pane_top.is_finite()
-            || !pane_bottom.is_finite()
-            || pane_bottom <= pane_top
-        {
-            return;
-        }
-        let min_center = pane_top + badge_h * 0.5;
-        let max_center = pane_bottom - badge_h * 0.5;
-        self.order.clear();
-        self.order.reserve(self.raw_ys.len());
-        for (idx, &y) in self.raw_ys.iter().enumerate() {
-            if y.is_finite() {
-                self.order.push(idx);
-            }
-        }
-        if self.order.is_empty() {
-            return;
-        }
-        if min_center >= max_center {
-            let mid = (pane_top + pane_bottom) * 0.5;
-            for &idx in &self.order {
-                self.resolved_ys[idx] = mid;
-            }
-            return;
-        }
-        let raw_ys = &self.raw_ys;
-        self.order
-            .sort_by(|a, b| raw_ys[*a].total_cmp(&raw_ys[*b]).then_with(|| a.cmp(b)));
-
-        let spacing = (badge_h + gap).max(1.0);
-        if let Some((anchor, fixed_h)) =
-            fixed_obstacle.filter(|(v, h)| v.is_finite() && h.is_finite())
-        {
-            let anchor_clearance = (fixed_h.max(0.0) * 0.5 + badge_h * 0.5 + gap).max(spacing);
-            let upper_max = (anchor - anchor_clearance).min(max_center);
-            let lower_min = (anchor + anchor_clearance).max(min_center);
-            let cap_above = if upper_max >= min_center {
-                ((upper_max - min_center) / spacing).floor() as usize + 1
-            } else {
-                0
-            };
-            let cap_below = if max_center >= lower_min {
-                ((max_center - lower_min) / spacing).floor() as usize + 1
-            } else {
-                0
-            };
-            if cap_above == 0 && cap_below == 0 {
-                solve_pava_band(
-                    &self.order,
-                    &self.raw_ys,
-                    min_center,
-                    max_center,
-                    spacing,
-                    &mut self.blocks,
-                    &mut self.resolved_ys,
-                );
-            } else {
-                let m = self.order.len();
-                let mut split = self.order.partition_point(|&idx| self.raw_ys[idx] < anchor);
-                if m <= cap_above.saturating_add(cap_below) {
-                    split = split.clamp(m.saturating_sub(cap_below), cap_above);
-                } else if cap_above == 0 {
-                    split = 0;
-                } else if cap_below == 0 {
-                    split = m;
-                }
-                if split > 0 {
-                    solve_pava_band(
-                        &self.order[..split],
-                        &self.raw_ys,
-                        min_center,
-                        upper_max,
-                        spacing,
-                        &mut self.blocks,
-                        &mut self.resolved_ys,
-                    );
-                }
-                if split < m {
-                    solve_pava_band(
-                        &self.order[split..],
-                        &self.raw_ys,
-                        lower_min,
-                        max_center,
-                        spacing,
-                        &mut self.blocks,
-                        &mut self.resolved_ys,
-                    );
-                }
-            }
-        } else {
-            solve_pava_band(
-                &self.order,
-                &self.raw_ys,
-                min_center,
-                max_center,
-                spacing,
-                &mut self.blocks,
-                &mut self.resolved_ys,
-            );
-        }
-    }
-}
-
-fn solve_pava_band(
-    indices: &[usize],
-    raw_ys: &[f64],
-    lo: f64,
-    hi: f64,
-    spacing: f64,
-    blocks: &mut Vec<(usize, usize, f64)>,
-    resolved_ys: &mut [f64],
-) {
-    if indices.is_empty() {
-        return;
-    }
-    if indices.len() == 1 {
-        resolved_ys[indices[0]] = raw_ys[indices[0]].clamp(lo, hi);
-        return;
-    }
-    let n = indices.len();
-    let eff_s = spacing.min(((hi - lo) / (n - 1) as f64).max(0.0));
-    let z_hi = (hi - (n - 1) as f64 * eff_s).max(lo);
-    blocks.clear();
-    for (i, &idx) in indices.iter().enumerate() {
-        let target = raw_ys[idx] - i as f64 * eff_s;
-        blocks.push((i, 1, target));
-        while blocks.len() >= 2 {
-            let b_len = blocks.len();
-            let prev = blocks[b_len - 2];
-            let curr = blocks[b_len - 1];
-            if prev.2 * curr.1 as f64 > curr.2 * prev.1 as f64 {
-                blocks.pop();
-                blocks[b_len - 2].1 += curr.1;
-                blocks[b_len - 2].2 += curr.2;
-            } else {
-                break;
-            }
-        }
-    }
-    for &(start, count, sum) in blocks.iter() {
-        let z = (sum / count as f64).clamp(lo, z_hi);
-        for (k, &idx) in indices[start..(start + count)].iter().enumerate() {
-            resolved_ys[idx] = (z + (start + k) as f64 * eff_s).clamp(lo, hi);
-        }
-    }
-}
-
 /// Read-only indexed view over frame or runtime series descriptors so
 /// `PrimitivePaintContext` never allocates a temporary `Vec<SeriesFrame>`.
 pub(crate) trait SeriesList {
@@ -752,7 +365,7 @@ pub struct PrimitivePaintContext<'a> {
     pane_bounds: &'a [Bounds<Pixels>],
     value_axis_bounds: Bounds<Pixels>,
     left_value_axis_bounds: Option<Bounds<Pixels>>,
-    extra_scales: &'a [SecondaryScaleAxis],
+    pane_axis: &'a PaneAxis,
     pane_rect_top: f64,
     pane_rect_height: f64,
     time_axis_bounds: Bounds<Pixels>,
@@ -763,7 +376,7 @@ pub struct PrimitivePaintContext<'a> {
     value_base: f64,
     value_step: f64,
     value_format: Option<&'a ValueFormat>,
-    text_cache: Option<&'a RefCell<TextShapeCache>>,
+    text_shaper: Option<&'a dyn TextShaper>,
     main_series_style: MainSeriesStyle,
     main_series_visible: bool,
     crosshair_index: Option<usize>,
@@ -788,7 +401,7 @@ pub(crate) struct PrimitiveContextSpec<'a> {
     pub(crate) pane_bounds: &'a [Bounds<Pixels>],
     pub(crate) value_axis_bounds: Bounds<Pixels>,
     pub(crate) left_value_axis_bounds: Option<Bounds<Pixels>>,
-    pub(crate) extra_scales: &'a [SecondaryScaleAxis],
+    pub(crate) pane_axis: &'a PaneAxis,
     pub(crate) pane_rect_top: f64,
     pub(crate) pane_rect_height: f64,
     pub(crate) time_axis_bounds: Bounds<Pixels>,
@@ -799,7 +412,7 @@ pub(crate) struct PrimitiveContextSpec<'a> {
     pub(crate) value_base: f64,
     pub(crate) value_step: f64,
     pub(crate) value_format: Option<&'a ValueFormat>,
-    pub(crate) text_cache: Option<&'a RefCell<TextShapeCache>>,
+    pub(crate) text_shaper: Option<&'a dyn TextShaper>,
     pub(crate) main_series_style: MainSeriesStyle,
     pub(crate) main_series_visible: bool,
     pub(crate) crosshair_index: Option<usize>,
@@ -826,7 +439,7 @@ impl<'a> PrimitivePaintContext<'a> {
             pane_bounds: spec.pane_bounds,
             value_axis_bounds: spec.value_axis_bounds,
             left_value_axis_bounds: spec.left_value_axis_bounds,
-            extra_scales: spec.extra_scales,
+            pane_axis: spec.pane_axis,
             pane_rect_top: spec.pane_rect_top,
             pane_rect_height: spec.pane_rect_height,
             time_axis_bounds: spec.time_axis_bounds,
@@ -837,7 +450,7 @@ impl<'a> PrimitivePaintContext<'a> {
             value_base: spec.value_base,
             value_step: spec.value_step,
             value_format: spec.value_format,
-            text_cache: spec.text_cache,
+            text_shaper: spec.text_shaper,
             main_series_style: spec.main_series_style,
             main_series_visible: spec.main_series_visible,
             crosshair_index: spec.crosshair_index,
@@ -854,6 +467,10 @@ impl<'a> PrimitivePaintContext<'a> {
     pub(crate) fn with_resolved_axis_tag_ys(mut self, resolved_axis_tag_ys: &'a [f64]) -> Self {
         self.resolved_axis_tag_ys = resolved_axis_tag_ys;
         self
+    }
+
+    pub(crate) fn text_shaper(&self) -> Option<&'a dyn TextShaper> {
+        self.text_shaper
     }
 
     /// Returns the overlap-resolved vertical center for this primitive's
@@ -1093,13 +710,13 @@ impl<'a> PrimitivePaintContext<'a> {
         if scale.is_right() {
             return Some(*self.value_projection);
         }
-        let sec = self.extra_scales.iter().find(|sec| sec.id == *scale)?;
-        let (proj_h, _) = pane_effective_height(
+        let sec = self.pane_axis.secondary_scale(scale)?;
+        let (proj_h, _) = self.pane_axis.scale_effective_height_and_inset(
+            scale,
+            self.model,
+            self.main_series_style,
+            self.main_series_visible,
             self.pane_rect_height,
-            sec.all_non_negative,
-            sec.scale.is_inverted(),
-            sec.scale.mode(),
-            sec.scale.min(),
             self.style.label_font_size,
         );
         sec.scale.projection(self.pane_rect_top, proj_h)
@@ -1151,6 +768,33 @@ impl<'a> PrimitivePaintContext<'a> {
         )
     }
 
+    /// Returns a deterministic hash fingerprint of the active value-formatting
+    /// inputs (`value_step`, `value_mode`, `value_base`, `style.value_min_move`,
+    /// `style.value_formatter` pointer identity, and per-pane `value_format`).
+    ///
+    /// Overlays that cache formatted axis or legend labels can key on this
+    /// fingerprint to invalidate cached strings when formatter, precision,
+    /// scale mode, base, or tick step changes.
+    #[must_use]
+    pub fn value_format_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::sync::Arc;
+
+        let mut hasher = DefaultHasher::new();
+        self.value_step.to_bits().hash(&mut hasher);
+        std::mem::discriminant(&self.value_mode).hash(&mut hasher);
+        self.value_base.to_bits().hash(&mut hasher);
+        self.style.value_min_move.to_bits().hash(&mut hasher);
+        self.style
+            .value_formatter
+            .as_ref()
+            .map(|f| Arc::as_ptr(f) as *const () as usize)
+            .hash(&mut hasher);
+        crate::style::hash_value_format(self.value_format, &mut hasher);
+        hasher.finish()
+    }
+
     /// Formats a timestamp using [`ChartStyle::time_formatter`],
     /// [`ChartStyle::time_zone_offset_resolver`], and
     /// [`ChartStyle::time_zone_offset_seconds`].
@@ -1199,38 +843,6 @@ impl<'a> PrimitivePaintContext<'a> {
         )
     }
 
-    /// Paints a right-axis value pill using the exact geometry returned by
-    /// [`Self::value_axis_tag_bounds`] and matching the built-in last-price
-    /// badge style.
-    pub fn paint_value_axis_tag(
-        &self,
-        y: f64,
-        label: &str,
-        background: Hsla,
-        text_color: Hsla,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Bounds<Pixels> {
-        let bounds = self.value_axis_tag_bounds(y);
-        window.paint_quad(fill(bounds, background));
-        let font_size = self.style.label_font_size;
-        let badge_y = f32::from(bounds.origin.y) as f64;
-        let badge_h = f32::from(bounds.size.height) as f64;
-        let line_height = f64::from(font_size * 1.25);
-        let text_y = badge_y + (badge_h - line_height) * 0.5;
-        let text_x = f32::from(bounds.origin.x) + 6.0;
-        let shaped = self.shape_text(window, label, font_size, text_color, FontWeight::BOLD);
-        let _ = shaped.paint(
-            point(px(text_x), px(text_y as f32)),
-            px(font_size * 1.25),
-            gpui_kit::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        bounds
-    }
-
     /// Deterministic bottom time-axis pill bounds centered horizontally at `x`.
     ///
     /// Shared by [`Self::paint_time_axis_tag`] and time-axis hit-testing so
@@ -1252,76 +864,6 @@ impl<'a> PrimitivePaintContext<'a> {
             point(px(badge_x as f32), px(badge_y as f32)),
             size(px(badge_w as f32), px(badge_h as f32)),
         )
-    }
-
-    /// Paints a bottom time-axis timestamp pill using the exact geometry
-    /// returned by [`Self::time_axis_tag_bounds`] so painted pills and
-    /// hit-testing zones stay identical.
-    pub fn paint_time_axis_tag(
-        &self,
-        x: f64,
-        label: &str,
-        background: Hsla,
-        text_color: Hsla,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Bounds<Pixels> {
-        let bounds = self.time_axis_tag_bounds(x, label);
-        window.paint_quad(fill(bounds, background));
-        let small_font = self.style.small_font_size;
-        let shaped = self.shape_text(window, label, small_font, text_color, FontWeight::BOLD);
-        let badge_x = f32::from(bounds.origin.x) as f64;
-        let badge_y = f32::from(bounds.origin.y) as f64;
-        let badge_w = f32::from(bounds.size.width) as f64;
-        let badge_h = f32::from(bounds.size.height) as f64;
-        let line_height = f64::from(small_font * 1.25);
-        let text_x = badge_x + (badge_w - f32::from(shaped.width) as f64) * 0.5;
-        let text_y = badge_y + (badge_h - line_height) * 0.5;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            let _ = shaped.paint(
-                point(px(text_x as f32), px(text_y as f32)),
-                px(small_font * 1.25),
-                gpui_kit::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        });
-        bounds
-    }
-
-    /// Shapes `text` using the chart's bounded text-shape cache when present.
-    pub fn shape_text(
-        &self,
-        window: &mut Window,
-        text: &str,
-        font_size: f32,
-        color: Hsla,
-        weight: FontWeight,
-    ) -> ShapedLine {
-        let font_family = &self.style.font_family;
-        let tabular_nums = self.style.tabular_nums;
-        if let Some(cache) = self.text_cache {
-            cache.borrow_mut().shape(
-                window,
-                text,
-                font_size,
-                color,
-                weight,
-                font_family,
-                tabular_nums,
-            )
-        } else {
-            shape_line_uncached(
-                window,
-                text,
-                font_size,
-                color,
-                weight,
-                font_family,
-                tabular_nums,
-            )
-        }
     }
 }
 
@@ -1463,149 +1005,6 @@ pub(crate) fn timestamp_to_screen_x(
     time_projection.logical_to_x(last as f64 + offset)
 }
 
-impl<T: Primitive> Primitive for Rc<RefCell<T>> {
-    fn scope(&self) -> PrimitiveScope {
-        match self.try_borrow() {
-            Ok(inner) => inner.scope(),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during scope()"
-                );
-                PrimitiveScope::Pane(PaneId::Main)
-            }
-        }
-    }
-
-    fn layer(&self) -> PrimitiveLayer {
-        match self.try_borrow() {
-            Ok(inner) => inner.layer(),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during layer()"
-                );
-                PrimitiveLayer::AboveSeries
-            }
-        }
-    }
-
-    fn is_hit_testable(&self) -> bool {
-        match self.try_borrow() {
-            Ok(inner) => inner.is_hit_testable(),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during is_hit_testable()"
-                );
-                false
-            }
-        }
-    }
-
-    fn autoscale_info(
-        &self,
-        model: &ChartModel,
-        visible_range: Range<usize>,
-    ) -> Option<(f64, f64)> {
-        match self.try_borrow() {
-            Ok(inner) => inner.autoscale_info(model, visible_range),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during autoscale_info()"
-                );
-                None
-            }
-        }
-    }
-
-    fn autoscale_margins(
-        &self,
-        model: &ChartModel,
-        visible_range: Range<usize>,
-        style: &ChartStyle,
-        inverted: bool,
-    ) -> (f64, f64) {
-        match self.try_borrow() {
-            Ok(inner) => inner.autoscale_margins(model, visible_range, style, inverted),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during autoscale_margins()"
-                );
-                (0.0, 0.0)
-            }
-        }
-    }
-
-    fn paint_plot(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        match self.try_borrow() {
-            Ok(inner) => inner.paint_plot(ctx, window, cx),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_plot()"
-                );
-            }
-        }
-    }
-
-    fn collect_value_axis_tags(&self, ctx: &PrimitivePaintContext<'_>, out: &mut Vec<f64>) {
-        match self.try_borrow() {
-            Ok(inner) => inner.collect_value_axis_tags(ctx, out),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during collect_value_axis_tags()"
-                );
-            }
-        }
-    }
-
-    fn paint_value_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        match self.try_borrow() {
-            Ok(inner) => inner.paint_value_axis(ctx, window, cx),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_value_axis()"
-                );
-            }
-        }
-    }
-
-    fn paint_time_axis(&self, ctx: &PrimitivePaintContext<'_>, window: &mut Window, cx: &mut App) {
-        match self.try_borrow() {
-            Ok(inner) => inner.paint_time_axis(ctx, window, cx),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during paint_time_axis()"
-                );
-            }
-        }
-    }
-
-    fn hit_test(
-        &self,
-        point: Point<Pixels>,
-        pass: PrimitiveHitPass,
-        ctx: &PrimitivePaintContext<'_>,
-    ) -> Option<PrimitiveHit> {
-        match self.try_borrow() {
-            Ok(inner) => inner.hit_test(point, pass, ctx),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "Primitive Rc<RefCell<T>> was mutably borrowed during hit_test()"
-                );
-                None
-            }
-        }
-    }
-}
-
 fn add_f64_offset_i64(base: i64, offset: f64) -> i64 {
     if !offset.is_finite() {
         return if offset.is_sign_positive() {
@@ -1665,157 +1064,6 @@ pub(crate) fn logical_to_timestamp(model: &ChartModel, logical_index: f64) -> Op
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Borrow;
-    use std::collections::HashMap;
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    use super::{TextShapeKey, TextShapeLookup, TextShapeQuery};
-
-    fn hash_lookup(k: &dyn TextShapeLookup) -> u64 {
-        let mut h = DefaultHasher::new();
-        k.hash(&mut h);
-        h.finish()
-    }
-
-    #[test]
-    fn text_shape_borrowed_lookup_matches_owned_key() {
-        let owned = TextShapeKey {
-            text: "100.50".to_owned(),
-            font_size_bits: 12.0_f32.to_bits(),
-            color_bits: [1, 2, 3, 4],
-            weight_bits: 400.0_f32.to_bits(),
-            font_family: ".SystemUIFont".to_owned(),
-            tabular_nums: true,
-        };
-        let query = TextShapeQuery {
-            text: "100.50",
-            font_size_bits: 12.0_f32.to_bits(),
-            color_bits: [1, 2, 3, 4],
-            weight_bits: 400.0_f32.to_bits(),
-            font_family: ".SystemUIFont",
-            tabular_nums: true,
-        };
-        let owned_ref: &dyn TextShapeLookup = owned.borrow();
-        let query_ref: &dyn TextShapeLookup = &query;
-        assert!(owned_ref == query_ref);
-        assert_eq!(hash_lookup(owned_ref), hash_lookup(query_ref));
-
-        let non_tabular_query = TextShapeQuery {
-            tabular_nums: false,
-            ..query
-        };
-        let non_tabular_ref: &dyn TextShapeLookup = &non_tabular_query;
-        assert!(owned_ref != non_tabular_ref);
-
-        let mut map = HashMap::new();
-        map.insert(owned, 42usize);
-        assert_eq!(map.get(query_ref), Some(&42));
-        assert_eq!(map.get(non_tabular_ref), None);
-    }
-
-    #[test]
-    fn value_axis_tag_solver_preserves_spaced_tags_and_clamps_pane_edges() {
-        let mut scratch = super::ValueAxisTagScratch::default();
-        scratch.raw_ys.extend_from_slice(&[2.0, 100.0, 198.0]);
-        scratch.resolve(0.0, 200.0, None, 20.0, 1.0);
-        assert_eq!(scratch.resolved_ys, vec![10.0, 100.0, 190.0]);
-    }
-
-    #[test]
-    fn value_axis_tag_solver_separates_clustered_and_identical_tags_monotonically() {
-        let mut scratch = super::ValueAxisTagScratch::default();
-        scratch.raw_ys.extend_from_slice(&[100.0, 100.0, 100.0]);
-        scratch.resolve(0.0, 300.0, None, 19.0, 1.0);
-        assert_eq!(scratch.resolved_ys.len(), 3);
-        // Spacing is 20.0 centered symmetrically around 100.0.
-        assert!((scratch.resolved_ys[0] - 80.0).abs() < 1e-9);
-        assert!((scratch.resolved_ys[1] - 100.0).abs() < 1e-9);
-        assert!((scratch.resolved_ys[2] - 120.0).abs() < 1e-9);
-
-        // Out-of-order inputs preserve monotone vertical order by raw_y.
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[106.0, 96.0, 100.0]);
-        scratch.resolve(0.0, 300.0, None, 19.0, 1.0);
-        assert!(scratch.resolved_ys[1] + 20.0 - 1e-9 <= scratch.resolved_ys[2]);
-        assert!(scratch.resolved_ys[2] + 20.0 - 1e-9 <= scratch.resolved_ys[0]);
-    }
-
-    #[test]
-    fn value_axis_tag_solver_avoids_fixed_last_price_spills_at_edges_and_handles_degenerate_inputs()
-    {
-        let mut scratch = super::ValueAxisTagScratch::default();
-
-        // 1. Tags equal to / near fixed last-price anchor stay clear of anchor by >= 20px.
-        scratch
-            .raw_ys
-            .extend_from_slice(&[95.0, 100.0, 100.0, 104.0]);
-        scratch.resolve(0.0, 300.0, Some((100.0, 19.0)), 19.0, 1.0);
-        for &y in &scratch.resolved_ys {
-            assert!(
-                (y - 100.0).abs() >= 20.0 - 1e-9,
-                "expected tag {y} clear of anchor 100.0"
-            );
-        }
-        let mut sorted = scratch.resolved_ys.clone();
-        sorted.sort_by(f64::total_cmp);
-        for pair in sorted.windows(2) {
-            assert!(pair[1] - pair[0] >= 20.0 - 1e-9, "overlap in {sorted:?}");
-        }
-
-        // 2. Anchor near top edge spills tags below when cap_above == 0.
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[10.0, 12.0]);
-        scratch.resolve(0.0, 200.0, Some((10.0, 19.0)), 19.0, 1.0);
-        assert!(scratch.resolved_ys.iter().all(|&y| y >= 30.0 - 1e-9));
-        assert!(scratch.resolved_ys[1] - scratch.resolved_ys[0] >= 20.0 - 1e-9);
-
-        // 3. Anchor near bottom edge spills tags above when cap_below == 0.
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[190.0, 188.0]);
-        scratch.resolve(0.0, 200.0, Some((190.0, 19.0)), 19.0, 1.0);
-        assert!(scratch.resolved_ys.iter().all(|&y| y <= 170.0 + 1e-9));
-        assert!(scratch.resolved_ys[0] - scratch.resolved_ys[1] >= 20.0 - 1e-9);
-
-        // 4. Overcrowded pane compresses gracefully inside [min_center, max_center].
-        scratch.clear();
-        scratch
-            .raw_ys
-            .extend_from_slice(&[20.0, 25.0, 30.0, 35.0, 40.0]);
-        scratch.resolve(0.0, 60.0, None, 19.0, 1.0);
-        for &y in &scratch.resolved_ys {
-            assert!((9.5 - 1e-9..=50.5 + 1e-9).contains(&y));
-        }
-        assert!(scratch.resolved_ys.windows(2).all(|w| w[0] < w[1]));
-
-        // 5. Collapsed pane shorter than one badge centers finite tags without NaN.
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[2.0, 6.0]);
-        scratch.resolve(0.0, 8.0, Some((4.0, 19.0)), 19.0, 1.0);
-        assert_eq!(scratch.resolved_ys, vec![4.0, 4.0]);
-
-        // 6. Non-finite entries pass through untouched without poisoning finite tags.
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[f64::NAN, 100.0, 100.0]);
-        scratch.resolve(0.0, 300.0, None, 19.0, 1.0);
-        assert!(scratch.resolved_ys[0].is_nan());
-        assert!((scratch.resolved_ys[1] - 90.0).abs() < 1e-9);
-        assert!((scratch.resolved_ys[2] - 110.0).abs() < 1e-9);
-
-        // 7. Taller fixed last-price obstacle (2-line subtitle pill) enforces full half-height clearance.
-        let fixed_h = super::last_price_tag_height(12.0, 11.5, true);
-        assert!(fixed_h > super::value_axis_tag_height(12.0));
-        scratch.clear();
-        scratch.raw_ys.extend_from_slice(&[98.0, 102.0]);
-        scratch.resolve(0.0, 300.0, Some((100.0, fixed_h)), 19.0, 1.0);
-        let min_clearance = fixed_h * 0.5 + 19.0 * 0.5 + 1.0;
-        for &y in &scratch.resolved_ys {
-            assert!(
-                (y - 100.0).abs() >= min_clearance - 1e-9,
-                "expected tag {y} clear of 2-line anchor by {min_clearance}"
-            );
-        }
-    }
-
     #[test]
     fn logical_to_timestamp_handles_full_i64_span_without_saturation_bias() {
         use gpui_klinechart_core::{Bar, ChartModel, TimeScale};

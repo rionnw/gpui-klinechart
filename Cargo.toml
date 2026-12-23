@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,9 +17,10 @@ repository = "https://github.com/rionnw/gpui-klinechart"
 readme = "README.md"
 
 [workspace.dependencies]
-gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.3.0" }
-gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.3.0" }
-gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.3.0" }
+criterion = { version = "0.5", default-features = false }
+gpui-klinechart-core = { path = "crates/gpui-klinechart-core", version = "0.4.0" }
+gpui-klinechart = { path = "crates/gpui-klinechart", version = "0.4.0" }
+gpui-klinechart-indicators = { path = "crates/gpui-klinechart-indicators", version = "0.4.0" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
