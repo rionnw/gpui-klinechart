@@ -25,7 +25,7 @@ use crate::render::{ChartRenderCache, paint_runtime};
 use crate::runtime::ChartRuntime;
 
 /// GPUI chart component backed by [`crate::core::ChartModel`] and explicit
-/// [`ChartStyle`] injection.
+/// [`crate::ChartStyle`] injection.
 ///
 /// Mutating methods update the internal runtime and call `cx.notify()` so the
 /// next frame repaints through `canvas` and [`crate::render::paint_chart`].

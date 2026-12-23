@@ -54,6 +54,7 @@ mod m3b_entity_tests {
                 end: ShapeAnchor::new(bars[25].timestamp, bars[25].high),
                 extend_left: false,
                 extend_right: true,
+                show_stats: false,
             }))
             .unwrap();
             ray_id = s
@@ -78,6 +79,9 @@ mod m3b_entity_tests {
                 end: ShapeAnchor::new(bars[30].timestamp, bars[30].low),
                 offset_price: 4.0,
                 fill_color: None,
+                show_midline: true,
+                extend_left: false,
+                extend_right: false,
             }))
             .unwrap();
             s.try_add(ShapeEntity::new(ShapeKind::FibRetracement {
@@ -91,6 +95,7 @@ mod m3b_entity_tests {
                 anchor: ShapeAnchor::new(bars[22].timestamp, bars[22].high + 1.0),
                 text: "Breakout".to_owned(),
                 fill_color: None,
+                leader: None,
             }))
             .unwrap();
             s.set_selected(Some(ray_id));

@@ -74,10 +74,12 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
   left-edge `try_prepend_bars` pagination and `try_set_view_time_ranges`
   session filtering with `Vwap`, `Ema`, `Macd`, and `Kdj`.
 - `crates/gpui-klinechart-overlays/examples/drawing_tools.rs`: interactive
-  `ShapesPrimitive` + `ShapesInteractionHelper` workbench covering all 13
-  `ShapeKind` variants, `DrawingTool` toolbar (including `ExtendedLine`),
-  Undo/Redo, `Magnet`, `Stay Drawing`, axis tags/highlights, `Esc`, and
-  `Delete`.
+  `ShapesPrimitive` + `ShapesInteractionHelper` workbench covering all 20
+  `ShapeKind` variants, 26 `DrawingTool` modes (including `ExtendedLine`,
+  `CrossLine`, `PriceRange`, `DateRange`, `AnchoredVwap`, `Brush`,
+  `Highlighter`, `Ellipse`, `Triangle`), `Shift+Click` quick measure,
+  multi-select, Z-order controls, Undo/Redo, `Magnet`, `Stay Drawing`, axis
+  tags/highlights, `set_cursor_override`, `Esc`, and `Delete`.
 - `crates/gpui-klinechart-overlays/examples/trading_orders.rs`: interactive
   `TradingPrimitive` (position Close/Reverse, draggable Limit/Stop orders,
   Cancel, `Esc` drag restore, executions, category toggles) and
@@ -99,10 +101,12 @@ Standalone, cross-platform GPUI K-line chart library in Rust (2024 edition).
 - `crates/gpui-klinechart-overlays/examples/bar_replay.rs`: pure host-side bar
   replay workbench (`Play`/`Pause`, `Step +1`/`+5`, `1x`/`2x`/`4x`, `Reset`,
   `TrendPalette`, `fit_content`, indicators, and `LegendPrimitive`).
-- `crates/gpui-klinechart-overlays/examples/intraday_timesharing.rs`: zero-
-  kernel-change 1m intraday area time-sharing composition (`Vwap`, `Volume`,
-  `PriceLinePrimitive` `"Prev Close"`, `LegendPrimitive`, `Price / Chg %`
-  scale toggle, and deterministic `step-live`).
+- `crates/gpui-klinechart-overlays/examples/intraday_timesharing.rs`: native
+  mirrored dual-axis 1m intraday area time-sharing composition (`Right` = Price
+  `Linear`, `Left` = `Chg %` `Percentage` anchored at `prev_close`, synced on
+  zoom/pan/reset, with Dual/Single axis toggle, `Vwap`, `Volume`,
+  `PriceLinePrimitive` `"Prev Close"`, `LegendPrimitive`, and deterministic
+  `step-live`).
 - `crates/gpui-klinechart-charts/examples/watchlist_sparklines.rs`: broker-style
   watchlist table using stateless `sparkline(...)` with alpha-0 transparent
   gradient blending across zebra and highlighted rows, `TrendPalette` Red-Up/
@@ -203,24 +207,30 @@ allowlists and the 4 internal downward layers inside `gpui-klinechart/src/`):
     `KLineChart` (`sparkline`, `treemap`, `equity`, `depth`, `heatmap`,
     `term-structure`).
 - **4 strictly downward internal layers inside `gpui-klinechart/src/`** (upper
-  layers depend on lower layers only):
+  layers depend on lower layers only; `scripts/check-boundaries.py` also forbids
+  `paint_quad`, `paint_path`, `text_system(`, and `with_content_mask` in Layer 1
+  outside `#[cfg(test)]`):
   1. **Layer 1 — Public contracts & pure geometry**: `lib.rs`, `style/`
-     (including `format.rs`), `options.rs`, `callbacks.rs`, `primitive.rs`,
-     `pane.rs`, `layout.rs`, `error.rs` (zero mutable state, zero canvas
-     painting).
+     (including `format.rs`), `options.rs`, `callbacks.rs`, `primitive.rs`
+     (including `TextShaper` trait), `pane.rs`, `layout.rs`, `error.rs` (zero
+     mutable caches, zero canvas painting).
   2. **Layer 2 — Stateful runtime / brain**: `runtime/` (`mod.rs`,
-     `viewport.rs`, `crosshair.rs`, `series.rs`, `overlay.rs`, `pane_layout.rs`,
-     `pane_policy.rs`, plus pure drag/kinetic helpers in `interaction.rs`) —
-     single source of truth for mutable state, hit-testing, and crosshair/magnet
-     resolution.
+     `viewport.rs`, `crosshair.rs`, `series.rs`, `overlay.rs`, `axis_tags.rs`,
+     `pane_layout.rs`, `pane_policy.rs`, plus pure drag/kinetic helpers in
+     `interaction.rs`) — single source of truth for mutable state, hit-testing,
+     PAVA tag collision solving, `impl Primitive for Rc<RefCell<T>>`, and
+     crosshair/magnet resolution.
   3. **Layer 3 — Read-only canvas renderer**: `render/` (`mod.rs`, `frame.rs`,
-     `context.rs`, `cache.rs`, `conflation.rs`, `series.rs`,
+     `context.rs`, `cache.rs` incl. public `ChartRenderCache`, `text.rs`,
+     `primitive_paint.rs`, `conflation.rs`, `series.rs`,
      `candles/line/area/baseline/histogram.rs`, `axis.rs`, `crosshair.rs`,
-     `time_axis.rs`, `overlay.rs`, `draw.rs`) — strictly read-only, paints
-     already-resolved state without re-implementing interaction/magnet math.
-  4. **Layer 4 — GPUI component shell**: `chart.rs` and `prelude.rs` — thin
-     `Entity<KLineChart>` wrapper bridging GPUI events, focus/modifiers,
-     `prepaint`/`paint`, and `cx.notify()`, plus convenience re-exports.
+     `time_axis/{mod,extrapolate,ticks,paint,tests}.rs`, `overlay.rs`, `draw.rs`)
+     — strictly read-only, paints already-resolved state without re-implementing
+     interaction/magnet math.
+  4. **Layer 4 — GPUI component shell**: `chart/{mod,api_data,api_viewport,api_panes,events}.rs`,
+     `chart_entity_tests/`, and `prelude.rs` — thin `Entity<KLineChart>` wrapper
+     bridging GPUI events, focus/modifiers, `prepaint`/`paint`, and `cx.notify()`,
+     plus convenience re-exports.
 
 ## Data and update model
 

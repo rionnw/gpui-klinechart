@@ -454,6 +454,7 @@ mod batch2_entity_tests {
                                                 end: start,
                                                 extend_left: false,
                                                 extend_right: false,
+                                                show_stats: false,
                                             }
                                         };
                                         let added = shapes_ptr
@@ -491,6 +492,7 @@ mod batch2_entity_tests {
                                             end,
                                             extend_left: false,
                                             extend_right: false,
+                                            show_stats: false,
                                         }
                                     };
                                     let _ = shapes_ptr
@@ -829,6 +831,7 @@ mod batch2_entity_tests {
                 end: ShapeAnchor::new(bars[168].timestamp, bars[168].close),
                 extend_left: false,
                 extend_right: true,
+                show_stats: false,
             }))
             .unwrap();
         }

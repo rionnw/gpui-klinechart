@@ -135,6 +135,7 @@ impl FullShowcaseView {
                 end: ShapeAnchor::new(bars[160].timestamp, bars[160].high),
                 extend_left: false,
                 extend_right: true,
+                show_stats: false,
             }))
             .expect("valid trendline");
             s.try_add(ShapeEntity::new(ShapeKind::Rect {

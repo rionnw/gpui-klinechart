@@ -242,7 +242,7 @@ impl KLineChart {
     /// previously registered listener. Returning `true` stops propagation,
     /// refreshes auto-scaled panes, and repaints in the same frame. When unset
     /// or returning `false`, built-in keyboard navigation runs if
-    /// [`ChartOptions::enable_keyboard_navigation`] is `true` and no
+    /// [`crate::ChartOptions::enable_keyboard_navigation`] is `true` and no
     /// Ctrl/Cmd/Alt modifier is held.
     pub fn set_on_key_down(&mut self, callback: Option<KeyCallback>) {
         self.on_key_down = callback;

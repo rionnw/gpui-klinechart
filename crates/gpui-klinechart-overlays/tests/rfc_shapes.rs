@@ -56,6 +56,7 @@ mod shapes_rfc_tests {
                 end: b,
                 extend_left: false,
                 extend_right: false,
+                show_stats: false,
             },
             ShapeKind::HorizontalRay { anchor: a },
             ShapeKind::HorizontalLine { price: 10.0 },
@@ -72,6 +73,9 @@ mod shapes_rfc_tests {
                 end: b,
                 offset_price: 5.0,
                 fill_color: Some(fill),
+                show_midline: false,
+                extend_left: false,
+                extend_right: false,
             },
             ShapeKind::FibRetracement {
                 start: a,
@@ -90,6 +94,7 @@ mod shapes_rfc_tests {
                 anchor: a,
                 text: "Initial".to_owned(),
                 fill_color: Some(fill),
+                leader: None,
             },
             ShapeKind::PriceDateRange {
                 start: a,
@@ -667,6 +672,7 @@ mod shapes_rfc_tests {
                     anchor: ShapeAnchor::new(bars[10].timestamp, bars[10].close),
                     text: "Hello".to_owned(),
                     fill_color: None,
+                    leader: None,
                 }))
                 .unwrap();
             assert_eq!(sid.get(), 0);
@@ -1292,6 +1298,7 @@ mod shapes_rfc_tests {
                     end: b_up,
                     extend_left: false,
                     extend_right: false,
+                    show_stats: false,
                 },
                 false,
                 false,
@@ -1358,6 +1365,7 @@ mod shapes_rfc_tests {
                     anchor: a,
                     text: "Note".to_owned(),
                     fill_color: None,
+                    leader: None,
                 },
                 true,
                 false,
@@ -1504,6 +1512,7 @@ mod shapes_rfc_tests {
                 anchor: a,
                 text: "Hi".to_owned(),
                 fill_color: None,
+                leader: None,
             })
             .with_style(ShapeStyle::default().with_fill_alpha(12));
             assert_eq!(
