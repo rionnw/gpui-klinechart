@@ -852,7 +852,8 @@ impl Render for ReturnsHeatmapChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, px, size};
     use gpui_klinechart::core::civil_time_parts;
 
     fn utc_ms(year: i64, month: u32, day: u32, hour: u32) -> i64 {
@@ -1209,27 +1210,9 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hit_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hit_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hit_pt, None, cx);
+            window.pointer_down(hit_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("monthly hover and click");
 
@@ -1274,16 +1257,8 @@ mod tests {
             point(px(hit.x + hit.width * 0.5), px(hit.y + hit.height * 0.5))
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: daily_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(daily_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("daily hover draw");
         assert_eq!(
@@ -1293,16 +1268,8 @@ mod tests {
 
         // Moving to an empty region clears hover.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: point(px(2.0), px(2.0)),
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(point(px(2.0), px(2.0)), None, cx);
+            window.render_frame(cx);
         })
         .expect("clear hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_cell().is_none()));
@@ -1403,33 +1370,15 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hit_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hit_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_cell().is_some()));
 
         let before_click = notify_count.get();
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hit_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
+            window.pointer_down(hit_pt, MouseButton::Left, cx);
         })
         .expect("click event");
         assert_eq!(click_count.get(), 1);

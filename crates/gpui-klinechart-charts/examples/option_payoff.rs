@@ -311,7 +311,7 @@ fn toolbar_button(
     label: impl Into<SharedString>,
     active: bool,
     ui: UiPalette,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -325,7 +325,7 @@ fn toolbar_button(
         .text_size(px(11.5))
         .text_color(if active { ui.active_text } else { ui.text })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label.into())
 }
 
@@ -382,7 +382,7 @@ impl Render for PayoffDemoView {
                 p.label(),
                 self.preset == p,
                 ui,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if this.preset != p {
                         this.preset = p;
                         this.sync_chart(true, cx);
@@ -401,7 +401,7 @@ impl Render for PayoffDemoView {
                 label,
                 self.metric == metric,
                 ui,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if this.metric != metric {
                         this.metric = metric;
                         this.chart.update(cx, |c, cx| c.set_plot_metric(metric, cx));
@@ -520,7 +520,7 @@ impl Render for PayoffDemoView {
                                         "Custom Curve",
                                         self.show_custom_curve,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.show_custom_curve = !this.show_custom_curve;
                                             this.sync_chart(false, cx);
                                         }),
@@ -530,7 +530,7 @@ impl Render for PayoffDemoView {
                                         trend_label,
                                         false,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.red_up = !this.red_up;
                                             this.sync_chart(false, cx);
                                         }),
@@ -540,7 +540,7 @@ impl Render for PayoffDemoView {
                                         theme_label,
                                         false,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.dark = !this.dark;
                                             this.sync_chart(false, cx);
                                         }),
@@ -567,7 +567,7 @@ impl Render for PayoffDemoView {
                                         DteStage::T0.label(),
                                         self.dte == DteStage::T0,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.dte = DteStage::T0;
                                             this.sync_chart(false, cx);
                                         }),
@@ -577,7 +577,7 @@ impl Render for PayoffDemoView {
                                         DteStage::Mid.label(),
                                         self.dte == DteStage::Mid,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.dte = DteStage::Mid;
                                             this.sync_chart(false, cx);
                                         }),
@@ -587,7 +587,7 @@ impl Render for PayoffDemoView {
                                         DteStage::Expiry.label(),
                                         self.dte == DteStage::Expiry,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.dte = DteStage::Expiry;
                                             this.sync_chart(false, cx);
                                         }),
@@ -598,7 +598,7 @@ impl Render for PayoffDemoView {
                                         IvShift::Down10.label(),
                                         self.iv == IvShift::Down10,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.iv = IvShift::Down10;
                                             this.sync_chart(false, cx);
                                         }),
@@ -608,7 +608,7 @@ impl Render for PayoffDemoView {
                                         IvShift::Base.label(),
                                         self.iv == IvShift::Base,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.iv = IvShift::Base;
                                             this.sync_chart(false, cx);
                                         }),
@@ -618,7 +618,7 @@ impl Render for PayoffDemoView {
                                         IvShift::Up10.label(),
                                         self.iv == IvShift::Up10,
                                         ui,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.iv = IvShift::Up10;
                                             this.sync_chart(false, cx);
                                         }),

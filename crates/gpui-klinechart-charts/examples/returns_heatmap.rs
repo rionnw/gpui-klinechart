@@ -77,7 +77,7 @@ impl ReturnsHeatmapView {
             .update(cx, |chart, cx| chart.try_set_style(style, cx));
     }
 
-    fn toggle_mode(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_mode(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.daily_mode = !self.daily_mode;
         let data = if self.daily_mode {
             ReturnsHeatmapData::DailyCalendar {
@@ -97,7 +97,7 @@ impl ReturnsHeatmapView {
         cx.notify();
     }
 
-    fn toggle_ytd(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_ytd(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.daily_mode {
             return;
         }
@@ -106,13 +106,13 @@ impl ReturnsHeatmapView {
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         self.apply_style(cx);
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         self.apply_style(cx);
         cx.notify();
@@ -150,7 +150,7 @@ fn toolbar_button(
     bg: Hsla,
     text: Hsla,
     disabled: bool,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let btn = div()
         .id(id)
@@ -167,8 +167,7 @@ fn toolbar_button(
     if disabled {
         btn.opacity(0.45).cursor_default()
     } else {
-        btn.cursor_pointer()
-            .on_mouse_down(MouseButton::Left, handler)
+        btn.cursor_pointer().on_click(handler)
     }
 }
 

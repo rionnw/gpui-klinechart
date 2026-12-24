@@ -84,27 +84,27 @@ impl WatchlistView {
         }
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         cx.notify();
     }
 
-    fn toggle_ref(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_ref(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_ref_line = !self.show_ref_line;
         cx.notify();
     }
 
-    fn toggle_intraday(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_intraday(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_intraday_slots = !self.show_intraday_slots;
         cx.notify();
     }
 
-    fn toggle_sample(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sample(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.sample_mode = self.sample_mode.next();
         cx.notify();
     }
@@ -129,7 +129,7 @@ fn toolbar_button(
     border: Hsla,
     bg: Hsla,
     text: Hsla,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -143,7 +143,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(text)
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label)
 }
 

@@ -1031,7 +1031,8 @@ impl Render for DepthChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, px, size};
     use std::cell::RefCell;
 
     fn sample_book() -> (Vec<DepthLevel>, Vec<DepthLevel>) {
@@ -1412,46 +1413,12 @@ mod tests {
         let bid_pt = point(px(180.0), px(200.0));
         let bid_pt_2 = point(px(210.0), px(200.0));
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt_2,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: bid_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(bid_pt, None, cx);
+            window.render_frame(cx);
+            window.pointer_move(bid_pt_2, None, cx);
+            window.pointer_move(bid_pt, None, cx);
+            window.pointer_down(bid_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("hover bid side");
         assert_eq!(
@@ -1541,34 +1508,18 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            let _ = window.draw(cx);
+            window.render_frame(cx);
             // Move into unoccluded left half (bid side).
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: point(px(140.0), px(180.0)),
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(point(px(140.0), px(180.0)), None, cx);
+            window.render_frame(cx);
         })
         .expect("hover unoccluded left");
         assert!(chart.read_with(cx, |c, _| c.hovered().is_some()));
 
         // Move onto occluded right sibling -> on_hover(&false) clears hover.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: point(px(480.0), px(180.0)),
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(point(px(480.0), px(180.0)), None, cx);
+            window.render_frame(cx);
         })
         .expect("hover occluded right");
         assert!(

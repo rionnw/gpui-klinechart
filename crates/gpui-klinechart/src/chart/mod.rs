@@ -1,5 +1,6 @@
 //! GPUI chart component holding model, mounted series, primitives, styles, and repaint lifecycle.
 
+pub mod actions;
 mod api_data;
 mod api_panes;
 mod api_viewport;
@@ -10,8 +11,8 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, HitboxBehavior,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, canvas, div,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, OngoingScroll, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 
 use crate::callbacks::{
@@ -42,6 +43,7 @@ pub struct KLineChart {
     last_crosshair: Option<Option<(PaneId, i64, f64)>>,
     pending_viewport_source: Rc<Cell<Option<ViewportChangeSource>>>,
     focus_handle: OnceCell<FocusHandle>,
+    ongoing_scroll: OngoingScroll,
     render_cache: Rc<ChartRenderCache>,
     batch_depth: u32,
     batch_dirty: bool,
@@ -75,6 +77,7 @@ impl KLineChart {
             last_crosshair: Some(None),
             pending_viewport_source: Rc::new(Cell::new(None)),
             focus_handle: OnceCell::new(),
+            ongoing_scroll: OngoingScroll::default(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -104,6 +107,7 @@ impl KLineChart {
             last_crosshair: Some(None),
             pending_viewport_source: Rc::new(Cell::new(None)),
             focus_handle: OnceCell::new(),
+            ongoing_scroll: OngoingScroll::default(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -264,9 +268,21 @@ impl Render for KLineChart {
         let focus_handle = self.focus_handle(cx);
         div()
             .id(("kline-chart", cx.entity_id()))
+            .key_context(actions::KLINE_CHART_KEY_CONTEXT)
             .track_focus(&focus_handle)
             .cursor(cursor)
             .size_full()
+            .on_action(cx.listener(Self::on_action_pan_left))
+            .on_action(cx.listener(Self::on_action_pan_right))
+            .on_action(cx.listener(Self::on_action_pan_left_step))
+            .on_action(cx.listener(Self::on_action_pan_right_step))
+            .on_action(cx.listener(Self::on_action_page_left))
+            .on_action(cx.listener(Self::on_action_page_right))
+            .on_action(cx.listener(Self::on_action_zoom_in))
+            .on_action(cx.listener(Self::on_action_zoom_out))
+            .on_action(cx.listener(Self::on_action_reset_view))
+            .on_action(cx.listener(Self::on_action_scroll_to_oldest))
+            .on_action(cx.listener(Self::on_action_scroll_to_realtime))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_hover(cx.listener(Self::on_hover))

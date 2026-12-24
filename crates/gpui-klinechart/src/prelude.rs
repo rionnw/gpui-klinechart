@@ -5,7 +5,7 @@
 //! ```
 
 pub use crate::callbacks::{ChartEvent, PointerAction, PointerEventKind, ViewportChangeSource};
-pub use crate::chart::KLineChart;
+pub use crate::chart::{KLineChart, actions};
 pub use crate::core::{Bar, BarStore, ChartModel, ValueConstraint, ValueScaleMode, ValueSeries};
 pub use crate::error::ChartError;
 pub use crate::layout::ChartLayoutMetrics;

@@ -58,7 +58,7 @@ pub use callbacks::{
     PointerCallback, PointerEventKind, PointerInterceptCallback, ViewportCallback,
     ViewportChangeSource,
 };
-pub use chart::KLineChart;
+pub use chart::{KLineChart, actions};
 pub use error::ChartError;
 pub use layout::ChartLayoutMetrics;
 pub use options::{

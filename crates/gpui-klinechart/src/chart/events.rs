@@ -1,8 +1,10 @@
 //! Styling, crosshair, callback setters, and GPUI pointer/key/scroll handlers for [`KLineChart`].
 
+use gpui_kit::base::OngoingScrollExt as _;
 use gpui_kit::{
     App, Context, CursorStyle, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, OngoingScroll, Pixels, ScrollDelta, ScrollEvent,
+    Window, point, px,
 };
 
 use crate::callbacks::{
@@ -16,6 +18,10 @@ use crate::runtime::crosshair::mouse_up_out_temporary_magnet;
 use crate::style::{ChartStyle, ChartStyleOverrides};
 
 use super::KLineChart;
+use super::actions::{
+    PageLeft, PageRight, PanLeft, PanLeftStep, PanRight, PanRightStep, ResetView, ScrollToOldest,
+    ScrollToRealtime, ZoomIn, ZoomOut,
+};
 
 #[inline]
 fn is_magnet_modifier(modifiers: &Modifiers, cx: &App) -> bool {
@@ -299,6 +305,160 @@ impl KLineChart {
             cx.stop_propagation();
             self.notify_after_user_change(cx);
         }
+    }
+
+    fn run_nav_action(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut crate::runtime::ChartRuntime),
+    ) {
+        let enabled = {
+            let mut state = self.state.borrow_mut();
+            if !state.options.enable_keyboard_navigation {
+                false
+            } else {
+                action(&mut state);
+                true
+            }
+        };
+        if enabled {
+            self.notify_after_user_change(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn on_action_pan_left(
+        &mut self,
+        _: &PanLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let bars = state.options.keyboard_pan_bars;
+            let _ = state.pan_by_bars(-bars);
+        });
+    }
+
+    pub(super) fn on_action_pan_right(
+        &mut self,
+        _: &PanRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let bars = state.options.keyboard_pan_bars;
+            let _ = state.pan_by_bars(bars);
+        });
+    }
+
+    pub(super) fn on_action_pan_left_step(
+        &mut self,
+        _: &PanLeftStep,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let _ = state.pan_by_bars(-1.0);
+        });
+    }
+
+    pub(super) fn on_action_pan_right_step(
+        &mut self,
+        _: &PanRightStep,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let _ = state.pan_by_bars(1.0);
+        });
+    }
+
+    pub(super) fn on_action_page_left(
+        &mut self,
+        _: &PageLeft,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let page = state
+                .visible_logical_range()
+                .map(|(from, to)| ((to - from).abs() * 0.8).max(1.0))
+                .unwrap_or(state.options.keyboard_pan_bars);
+            let _ = state.pan_by_bars(-page);
+        });
+    }
+
+    pub(super) fn on_action_page_right(
+        &mut self,
+        _: &PageRight,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let page = state
+                .visible_logical_range()
+                .map(|(from, to)| ((to - from).abs() * 0.8).max(1.0))
+                .unwrap_or(state.options.keyboard_pan_bars);
+            let _ = state.pan_by_bars(page);
+        });
+    }
+
+    pub(super) fn on_action_zoom_in(
+        &mut self,
+        _: &ZoomIn,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let factor = state.options.keyboard_zoom_factor;
+            let _ = state.try_zoom_by(factor, None);
+        });
+    }
+
+    pub(super) fn on_action_zoom_out(
+        &mut self,
+        _: &ZoomOut,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let factor = 1.0 / state.options.keyboard_zoom_factor;
+            let _ = state.try_zoom_by(factor, None);
+        });
+    }
+
+    pub(super) fn on_action_reset_view(
+        &mut self,
+        _: &ResetView,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            state.fit_content();
+        });
+    }
+
+    pub(super) fn on_action_scroll_to_oldest(
+        &mut self,
+        _: &ScrollToOldest,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            let _ = state.scroll_to_oldest();
+        });
+    }
+
+    pub(super) fn on_action_scroll_to_realtime(
+        &mut self,
+        _: &ScrollToRealtime,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_nav_action(cx, |state| {
+            state.scroll_to_realtime();
+        });
     }
 
     pub(super) fn on_mouse_down(
@@ -937,7 +1097,7 @@ impl KLineChart {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (dx, dy) = scroll_delta_pixels(event.delta, window.line_height());
+        let (mut dx, mut dy) = scroll_delta_pixels(event.delta, window.line_height());
         let zoom_modifier_held = is_magnet_modifier(&event.modifiers, cx);
         let mut force_notify = {
             let mut state = self.state.borrow_mut();
@@ -972,6 +1132,28 @@ impl KLineChart {
                 }
                 PointerAction::Propagate => {}
             }
+        }
+        let lock_plot_trackpad = matches!(event.delta, ScrollDelta::Pixels(_)) && {
+            let state = self.state.borrow();
+            state.options.handle_scroll.dominant_axis_lock
+                && state
+                    .local_from_window(event.position)
+                    .is_some_and(|local| {
+                        state.point_in_bounds(local)
+                            && !state.point_in_time_axis(local)
+                            && state.left_axis_pane_at(local).is_none()
+                            && !state.point_in_left_axis_strip(local)
+                            && state.axis_pane_at(local).is_none()
+                    })
+        };
+        if lock_plot_trackpad {
+            let mut locked = point(px(dx as f32), px(dy as f32));
+            self.ongoing_scroll
+                .lock_axis(&mut locked, event.touch_phase);
+            dx = f64::from(f32::from(locked.x));
+            dy = f64::from(f32::from(locked.y));
+        } else {
+            self.ongoing_scroll = OngoingScroll::default();
         }
         let changed = {
             let mut state = self.state.borrow_mut();

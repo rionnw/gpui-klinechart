@@ -99,7 +99,7 @@ impl TermStructureDemoView {
         }
     }
 
-    fn toggle_interp(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_interp(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.interpolation = match self.interpolation {
             CurveInterpolation::MonotoneCubic => CurveInterpolation::Linear,
             CurveInterpolation::Linear | _ => CurveInterpolation::MonotoneCubic,
@@ -107,7 +107,7 @@ impl TermStructureDemoView {
         self.sync_chart(false, cx);
     }
 
-    fn toggle_axis(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_axis(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.x_axis_mode = match self.x_axis_mode {
             TermXAxisMode::Categorical => TermXAxisMode::Proportional,
             TermXAxisMode::Proportional | _ => TermXAxisMode::Categorical,
@@ -115,7 +115,7 @@ impl TermStructureDemoView {
         self.sync_chart(false, cx);
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         let (mut series, style) =
             build_preset(self.preset, self.interpolation, self.x_axis_mode, self.dark);
@@ -336,7 +336,7 @@ fn toolbar_button(
     label: impl Into<SharedString>,
     active: bool,
     ui: UiPalette,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -350,7 +350,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(if active { ui.active_text } else { ui.text })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label.into())
 }
 
@@ -501,7 +501,7 @@ impl Render for TermStructureDemoView {
                                 "Yield Curve",
                                 self.preset == CurvePreset::YieldCurve,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(CurvePreset::YieldCurve, cx);
                                 }),
                             ))
@@ -510,7 +510,7 @@ impl Render for TermStructureDemoView {
                                 "Futures",
                                 self.preset == CurvePreset::Futures,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(CurvePreset::Futures, cx);
                                 }),
                             ))
@@ -519,7 +519,7 @@ impl Render for TermStructureDemoView {
                                 "IV Smile",
                                 self.preset == CurvePreset::IvSmile,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(CurvePreset::IvSmile, cx);
                                 }),
                             ))

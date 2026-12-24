@@ -158,7 +158,7 @@ fn toolbar_button(
     label: impl Into<SharedString>,
     active: bool,
     ui: UiPalette,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -172,7 +172,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(if active { ui.active_text } else { ui.text })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label.into())
 }
 
@@ -215,7 +215,7 @@ impl DistributionDemoView {
         }
     }
 
-    fn toggle_overlay(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_overlay(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.overlay = match self.overlay {
             DistributionOverlayMode::Both => DistributionOverlayMode::Kde,
             DistributionOverlayMode::Kde => DistributionOverlayMode::Normal,
@@ -229,7 +229,7 @@ impl DistributionDemoView {
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         let style = build_style(self.overlay, self.dark, self.red_up);
         self.chart.update(cx, |chart, cx| {
@@ -238,7 +238,7 @@ impl DistributionDemoView {
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         let style = build_style(self.overlay, self.dark, self.red_up);
         self.chart.update(cx, |chart, cx| {
@@ -362,7 +362,7 @@ impl Render for DistributionDemoView {
                                 "Fat-Tail",
                                 self.preset == DistributionPreset::FatTailEquity,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(DistributionPreset::FatTailEquity, cx);
                                 }),
                             ))
@@ -371,7 +371,7 @@ impl Render for DistributionDemoView {
                                 "Trend-Following",
                                 self.preset == DistributionPreset::TrendFollowing,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(DistributionPreset::TrendFollowing, cx);
                                 }),
                             ))
@@ -380,7 +380,7 @@ impl Render for DistributionDemoView {
                                 "Short-Vol",
                                 self.preset == DistributionPreset::ShortVol,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.select_preset(DistributionPreset::ShortVol, cx);
                                 }),
                             ))

@@ -1430,7 +1430,8 @@ impl Render for TreemapChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     fn sample_tree() -> Vec<TreemapNode> {
         vec![
@@ -1775,16 +1776,8 @@ mod tests {
 
         // Hover leaf first.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("draw with tooltip");
         assert_eq!(
@@ -1794,27 +1787,9 @@ mod tests {
 
         // Hover header and click to drill into Technology.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hdr_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hdr_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hdr_pt, None, cx);
+            window.pointer_down(hdr_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("draw drilled view");
 
@@ -1878,16 +1853,8 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_tile().is_some()));
@@ -1925,16 +1892,8 @@ mod tests {
             )
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt2,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt2, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover before resize");
         hover_events.borrow_mut().clear();
@@ -1977,16 +1936,8 @@ mod tests {
             point(px(hdr.x + 8.0), px(hdr.y + 8.0))
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hdr_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hdr_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover header");
         assert!(chart.read_with(cx, |c, _| c.hovered_tile().is_some()));

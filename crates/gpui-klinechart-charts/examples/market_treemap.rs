@@ -70,25 +70,25 @@ impl MarketTreemapView {
             .update(cx, |chart, cx| chart.try_set_style(style, cx));
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         self.apply_style(cx);
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         self.apply_style(cx);
         cx.notify();
     }
 
-    fn toggle_headers(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_headers(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_headers = !self.show_headers;
         self.apply_style(cx);
         cx.notify();
     }
 
-    fn reset_drill(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn reset_drill(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.chart.update(cx, |chart, cx| chart.reset_drill(cx));
         *self.last_selected.borrow_mut() =
             Some("Returned to full market view · Click a sector header to drill down".to_owned());
@@ -116,7 +116,7 @@ fn toolbar_button(
     border: Hsla,
     bg: Hsla,
     text: Hsla,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -130,7 +130,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(text)
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label)
 }
 
