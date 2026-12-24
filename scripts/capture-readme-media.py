@@ -94,13 +94,34 @@ class FrameSeq:
             self.index += 1
 
 
-def encode_gif(frame_dir: pathlib.Path, out_path: pathlib.Path, *, width: int, fps: int, max_colors: int = 96) -> None:
+def encode_gif(
+    frame_dir: pathlib.Path,
+    out_path: pathlib.Path,
+    *,
+    width: int,
+    fps: int,
+    max_colors: int = 256,
+) -> None:
     palette = frame_dir / "_palette.png"
     pattern = str(frame_dir / "%04d.png")
-    vf_pal = f"scale={width}:-1:flags=lanczos,palettegen=max_colors={max_colors}:stats_mode=diff"
-    vf_use = f"scale={width}:-1:flags=lanczos [x]; [x][1:v] paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+    scale_expr = f"scale='min(iw,{width})':-1:flags=lanczos"
+    vf_pal = f"{scale_expr},palettegen=max_colors={max_colors}:stats_mode=full"
+    vf_use = f"{scale_expr} [x]; [x][1:v] paletteuse=dither=sierra2_4a:diff_mode=rectangle"
     subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-framerate", str(fps), "-i", pattern, "-vf", vf_pal, str(palette)],
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-framerate",
+            str(fps),
+            "-i",
+            pattern,
+            "-vf",
+            vf_pal,
+            str(palette),
+        ],
         check=True,
     )
     subprocess.run(
@@ -127,7 +148,8 @@ def encode_gif(frame_dir: pathlib.Path, out_path: pathlib.Path, *, width: int, f
     palette.unlink(missing_ok=True)
 
 
-def encode_png(src_path: pathlib.Path, out_path: pathlib.Path, *, width: int) -> None:
+def encode_png(src_path: pathlib.Path, out_path: pathlib.Path, *, max_width: int = 2400) -> None:
+    """Keep native 2x Retina sharpness (downscale only if wider than `max_width`)."""
     subprocess.run(
         [
             "ffmpeg",
@@ -138,7 +160,9 @@ def encode_png(src_path: pathlib.Path, out_path: pathlib.Path, *, width: int) ->
             "-i",
             str(src_path),
             "-vf",
-            f"scale={width}:-1:flags=lanczos",
+            f"scale='min(iw,{max_width})':-1:flags=lanczos",
+            "-pred",
+            "mixed",
             "-compression_level",
             "9",
             str(out_path),
@@ -147,7 +171,14 @@ def encode_png(src_path: pathlib.Path, out_path: pathlib.Path, *, width: int) ->
     )
 
 
-def _capture_png(name: str, session: Any, out_name: str, *, width: int, prepare: Callable[[Any], None] | None = None) -> None:
+def _capture_png(
+    name: str,
+    session: Any,
+    out_name: str,
+    *,
+    max_width: int = 2400,
+    prepare: Callable[[Any], None] | None = None,
+) -> None:
     raw_dir = WORK_DIR / name
     if raw_dir.exists():
         shutil.rmtree(raw_dir)
@@ -157,7 +188,7 @@ def _capture_png(name: str, session: Any, out_name: str, *, width: int, prepare:
     session.frame(3)
     raw_png = raw_dir / "raw.png"
     session.send(f"screenshot {_quote(str(raw_png))}")
-    encode_png(raw_png, OUT_DIR / out_name, width=width)
+    encode_png(raw_png, OUT_DIR / out_name, max_width=max_width)
 
 
 def capture_hero(binary: pathlib.Path) -> None:
@@ -192,19 +223,19 @@ def capture_hero(binary: pathlib.Path) -> None:
         session.click_id("toggle-trend")
         seq.snap(frames=3, hold=4)
 
-    encode_gif(WORK_DIR / "hero", OUT_DIR / "hero-showcase.gif", width=960, fps=12, max_colors=80)
+    encode_gif(WORK_DIR / "hero", OUT_DIR / "hero-showcase.gif", width=1440, fps=12, max_colors=256)
 
 
 def capture_drawing_tools(binary: pathlib.Path) -> None:
-    with ve.DriverSession(binary, (1200, 760), timeout_s=30.0) as session:
+    with ve.DriverSession(binary, (1260, 760), timeout_s=30.0) as session:
         box = session.find_bounds("chart-host")
         seq = FrameSeq("drawing", session)
-        seq.snap(frames=3, hold=8)
+        seq.snap(frames=3, hold=10)
 
-        # Draw a TrendLine with live axis tinting + magnet snap
+        # Draw a clean TrendLine on the upper-left swing with live axis tinting + magnet snap
         session.click_id("t-trend")
-        p1 = _pt(box, 0.16, 0.50)
-        p2_end = _pt(box, 0.48, 0.22)
+        p1 = _pt(box, 0.19, 0.42)
+        p2_end = _pt(box, 0.35, 0.24)
         session.move_xy(*p1)
         seq.snap(frames=2, hold=2)
         session.click_xy(*p1, mods=ve.SECONDARY_MOD)
@@ -215,10 +246,10 @@ def capture_drawing_tools(binary: pathlib.Path) -> None:
         session.click_xy(*p2_end, mods=ve.SECONDARY_MOD)
         seq.snap(frames=2, hold=6)
 
-        # Draw a Rect with live axis tinting
+        # Draw a clean consolidation Rect in the open upper-right sky above the R:R & AVWAP
         session.click_id("t-rect")
-        r1 = _pt(box, 0.54, 0.24)
-        r2_end = _pt(box, 0.72, 0.44)
+        r1 = _pt(box, 0.62, 0.16)
+        r2_end = _pt(box, 0.78, 0.36)
         session.move_xy(*r1)
         session.click_xy(*r1)
         for i in range(1, 7):
@@ -228,7 +259,7 @@ def capture_drawing_tools(binary: pathlib.Path) -> None:
         session.click_xy(*r2_end)
         seq.snap(frames=2, hold=6)
 
-        # Undo, then switch Light theme
+        # Undo, Redo, then preview Light theme
         session.click_id("undo")
         seq.snap(frames=2, hold=5)
         session.click_id("redo")
@@ -236,7 +267,7 @@ def capture_drawing_tools(binary: pathlib.Path) -> None:
         session.click_id("theme")
         seq.snap(frames=3, hold=8)
 
-    encode_gif(WORK_DIR / "drawing", OUT_DIR / "drawing-tools.gif", width=920, fps=12, max_colors=72)
+    encode_gif(WORK_DIR / "drawing", OUT_DIR / "drawing-tools.gif", width=1280, fps=12, max_colors=256)
 
 
 def capture_trading_orders(binary: pathlib.Path) -> None:
@@ -277,7 +308,7 @@ def capture_trading_orders(binary: pathlib.Path) -> None:
         session.click_id("theme")
         seq.snap(frames=3, hold=8)
 
-    encode_gif(WORK_DIR / "trading", OUT_DIR / "trading-orders.gif", width=920, fps=12, max_colors=72)
+    encode_gif(WORK_DIR / "trading", OUT_DIR / "trading-orders.gif", width=1280, fps=12, max_colors=256)
 
 
 def capture_multi_chart_sync(binary: pathlib.Path) -> None:
@@ -288,7 +319,7 @@ def capture_multi_chart_sync(binary: pathlib.Path) -> None:
             s.click_id("toggle-live")
             s.move_xy(*_pt(box, 0.48, 0.28))
 
-        _capture_png("multi_chart_sync", session, "multi-chart-sync.png", width=1200, prepare=prep)
+        _capture_png("multi_chart_sync", session, "multi-chart-sync.png", prepare=prep)
 
 
 def capture_volume_profile(binary: pathlib.Path) -> None:
@@ -296,48 +327,48 @@ def capture_volume_profile(binary: pathlib.Path) -> None:
         def prep(s: Any) -> None:
             s.click_id("play")
 
-        _capture_png("volume_profile", session, "volume-profile.png", width=1200, prepare=prep)
+        _capture_png("volume_profile", session, "volume-profile.png", prepare=prep)
 
 
 def capture_watchlist_sparklines(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1040, 620), timeout_s=30.0) as session:
         session.find_bounds("watchlist-host")
-        _capture_png("watchlist_sparklines", session, "watchlist-sparklines.png", width=1040)
+        _capture_png("watchlist_sparklines", session, "watchlist-sparklines.png")
 
 
 def capture_annotations_and_bands(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 760), timeout_s=30.0) as session:
-        _capture_png("annotations_and_bands", session, "annotations-and-bands.png", width=1200)
+        _capture_png("annotations_and_bands", session, "annotations-and-bands.png")
 
 
 def capture_market_treemap(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 740), timeout_s=30.0) as session:
         session.find_bounds("treemap-chart-host")
-        _capture_png("market_treemap", session, "market-treemap.png", width=1200)
+        _capture_png("market_treemap", session, "market-treemap.png")
 
 
 def capture_equity_curve(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 740), timeout_s=30.0) as session:
         session.find_bounds("toggle-theme")
-        _capture_png("equity_curve", session, "equity-curve.png", width=1200)
+        _capture_png("equity_curve", session, "equity-curve.png")
 
 
 def capture_orderbook_depth(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 720), timeout_s=30.0) as session:
         session.find_bounds("toggle-theme")
-        _capture_png("orderbook_depth", session, "orderbook-depth.png", width=1200)
+        _capture_png("orderbook_depth", session, "orderbook-depth.png")
 
 
 def capture_returns_heatmap(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 620), timeout_s=30.0) as session:
         session.find_bounds("heatmap-chart-host")
-        _capture_png("returns_heatmap", session, "returns-heatmap.png", width=1200)
+        _capture_png("returns_heatmap", session, "returns-heatmap.png")
 
 
 def capture_term_structure(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1200, 720), timeout_s=30.0) as session:
         session.find_bounds("toggle-theme")
-        _capture_png("term_structure", session, "term-structure.png", width=1200)
+        _capture_png("term_structure", session, "term-structure.png")
 
 
 def capture_option_payoff(binary: pathlib.Path) -> None:
@@ -348,13 +379,13 @@ def capture_option_payoff(binary: pathlib.Path) -> None:
             s.click_id("preset-bull-call")
             s.move_xy(box[0] + box[2] * 0.42, box[1] + box[3] * 0.56)
 
-        _capture_png("option_payoff", session, "option-payoff.png", width=1200, prepare=prep)
+        _capture_png("option_payoff", session, "option-payoff.png", prepare=prep)
 
 
 def capture_portfolio_allocation(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1180, 700), timeout_s=30.0) as session:
         session.find_bounds("toggle-theme")
-        _capture_png("portfolio_allocation", session, "portfolio-allocation.png", width=1180)
+        _capture_png("portfolio_allocation", session, "portfolio-allocation.png")
 
 
 def capture_return_distribution(binary: pathlib.Path) -> None:
@@ -364,13 +395,13 @@ def capture_return_distribution(binary: pathlib.Path) -> None:
         def prep(s: Any) -> None:
             s.move_xy(box[0] + box[2] * 0.45, box[1] + box[3] * 0.62)
 
-        _capture_png("return_distribution", session, "return-distribution.png", width=1180, prepare=prep)
+        _capture_png("return_distribution", session, "return-distribution.png", prepare=prep)
 
 
 def capture_intraday_timesharing(binary: pathlib.Path) -> None:
     with ve.DriverSession(binary, (1180, 720), timeout_s=30.0) as session:
         session.find_bounds("chart-host")
-        _capture_png("intraday_timesharing", session, "intraday-timesharing.png", width=1180)
+        _capture_png("intraday_timesharing", session, "intraday-timesharing.png")
 
 
 TASKS: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
