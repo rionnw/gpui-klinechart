@@ -66,10 +66,10 @@ impl DrawingToolsView {
         let shapes = Rc::new(RefCell::new(
             ShapesPrimitive::try_new(PaneId::Main).expect("valid main pane"),
         ));
-        seed_all_shapes(&mut shapes.borrow_mut(), &bars);
+        seed_curated_shapes(&mut shapes.borrow_mut(), &bars);
 
         let status = Rc::new(RefCell::new(
-            "Shift+Click Quick Measure · Cmd/Ctrl+Click/Drag Multi-Select · Alt+Drag Clone · Arrows Nudge"
+            "Curated 5-shape analysis · Click 'All 16' to view every ShapeKind · Shift+Click Measure"
                 .to_owned(),
         ));
 
@@ -93,6 +93,7 @@ impl DrawingToolsView {
 
         chart.update(cx, |chart, cx| {
             chart.try_set_bars(&bars, 0.08, cx).expect("valid bars");
+            let _ = chart.try_set_right_offset(8.0, cx);
             chart
                 .try_add_primitive(Box::new(shapes.clone()), cx)
                 .expect("mount shapes primitive");
@@ -364,6 +365,20 @@ impl DrawingToolsView {
 
     fn reseed_demo(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut s = self.shapes.borrow_mut();
+        seed_curated_shapes(&mut s, &self.bars);
+        s.set_show_axis_labels(self.show_axis_tags);
+        s.set_show_axis_highlights(self.show_axis_tint);
+        let mut h = self.helper.borrow_mut();
+        h.clear_history();
+        h.set_tool(DrawingTool::Select, &mut s);
+        drop(h);
+        drop(s);
+        *self.status.borrow_mut() = "Restored clean 5-shape analysis layout".to_owned();
+        self.invalidate(cx);
+    }
+
+    fn seed_gallery(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mut s = self.shapes.borrow_mut();
         seed_all_shapes(&mut s, &self.bars);
         s.set_show_axis_labels(self.show_axis_tags);
         s.set_show_axis_highlights(self.show_axis_tint);
@@ -373,7 +388,7 @@ impl DrawingToolsView {
         drop(h);
         drop(s);
         *self.status.borrow_mut() =
-            "Restored pre-seeded shapes (incl. AVWAP, Ellipse, Callout leader)".to_owned();
+            "Loaded full 16-shape gallery (incl. Fib, AVWAP, Ellipse, Callout)".to_owned();
         self.invalidate(cx);
     }
 
@@ -395,10 +410,20 @@ impl Render for DrawingToolsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = self.chart.read(cx).style().clone();
         let bg = rgba(style.background.to_rgba_u32());
+        let header_bg = if self.dark {
+            rgba(Color::from_rgb_hex(0x131922).to_rgba_u32())
+        } else {
+            rgba(Color::from_rgb_hex(0xf8fafc).to_rgba_u32())
+        };
+        let btn_bg = if self.dark {
+            rgba(Color::from_rgb_hex(0x1b2330).to_rgba_u32())
+        } else {
+            rgba(Color::from_rgb_hex(0xffffff).to_rgba_u32())
+        };
         let border = rgba(style.border.to_rgba_u32());
         let text = rgba(style.text.to_rgba_u32());
         let muted = rgba(style.muted_text.to_rgba_u32());
-        let accent = rgba(style.line_style(0).color.with_alpha(52).to_rgba_u32());
+        let accent = rgba(style.line_style(0).color.with_alpha(44).to_rgba_u32());
         let accent_border = rgba(style.line_style(0).color.to_rgba_u32());
 
         let (active_tool, stay_drawing, magnet_on, can_undo, can_redo) = {
@@ -419,11 +444,11 @@ impl Render for DrawingToolsView {
                 .id(id)
                 .test_support()
                 .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
+                .py(px(3.5))
+                .rounded(px(5.0))
                 .border_1()
                 .border_color(if active { accent_border } else { border })
-                .bg(if active { accent } else { bg })
+                .bg(if active { accent } else { btn_bg })
                 .text_size(px(11.5))
                 .cursor_pointer()
                 .child(label)
@@ -477,8 +502,9 @@ impl Render for DrawingToolsView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(header_bg)
                     .border_b_1()
                     .border_color(border)
                     .child(
@@ -486,7 +512,12 @@ impl Render for DrawingToolsView {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child("drawing_tools")
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Drawing Workbench"),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -559,19 +590,21 @@ impl Render for DrawingToolsView {
                                     .on_mouse_down(MouseButton::Left, cx.listener(Self::clear_all)),
                             )
                             .child(
-                                btn("reseed", "Reset Demo", false).on_mouse_down(
+                                btn("reseed", "Clean Demo", false).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(Self::reseed_demo),
                                 ),
                             )
                             .child(
+                                btn("seed-all", "All 16", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::seed_gallery),
+                                ),
+                            )
+                            .child(
                                 btn(
                                     "theme",
-                                    if self.dark {
-                                        "Theme: Dark"
-                                    } else {
-                                        "Theme: Light"
-                                    },
+                                    if self.dark { "Light" } else { "Dark" },
                                     !self.dark,
                                 )
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme)),
@@ -589,6 +622,83 @@ impl Render for DrawingToolsView {
                     .child(self.chart.clone()),
             )
     }
+}
+
+/// Seeds a clean, non-overlapping 5-shape technical analysis scene so every
+/// drawing and axis tag reads clearly at a glance.
+fn seed_curated_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {
+    s.clear();
+    s.set_show_axis_labels(true);
+    s.set_show_axis_highlights(true);
+
+    // 1. Rising ParallelChannel framing the left-side leg.
+    let ch_start = (12..26)
+        .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+        .unwrap_or(16);
+    let ch_end = (38..52)
+        .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+        .unwrap_or(44);
+    let mut channel = ShapeEntity::new(ShapeKind::parallel_channel(
+        ShapeAnchor::new(bars[ch_start].timestamp, bars[ch_start].low),
+        ShapeAnchor::new(bars[ch_end].timestamp, bars[ch_end].low),
+        3.0,
+    ));
+    channel.style = ShapeStyle::default()
+        .with_color(Color::from_rgb_hex(0xa78bfa))
+        .with_fill_alpha(26);
+    s.try_add(channel).expect("parallel channel");
+
+    // 2. Selected TrendLine with live inline delta stats and axis tags/highlights.
+    let tr_start = (52..68)
+        .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+        .unwrap_or(58);
+    let tr_end = (74..92)
+        .max_by(|&a, &b| bars[a].high.total_cmp(&bars[b].high))
+        .unwrap_or(84);
+    let mut trend = ShapeEntity::new(ShapeKind::TrendLine {
+        start: ShapeAnchor::new(bars[tr_start].timestamp, bars[tr_start].low),
+        end: ShapeAnchor::new(bars[tr_end].timestamp, bars[tr_end].high),
+        extend_left: false,
+        extend_right: false,
+        show_stats: true,
+    });
+    trend.style = ShapeStyle::default()
+        .with_color(Color::from_rgb_hex(0x38bdf8))
+        .with_width(1.75);
+    let trend_id = s.try_add(trend).expect("trendline");
+
+    // 3. Clean HorizontalLine marking major swing support.
+    let min_low = bars.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+    let mut support = ShapeEntity::new(ShapeKind::HorizontalLine {
+        price: ((min_low + 0.6) * 100.0).round() / 100.0,
+    });
+    support.style = ShapeStyle::default()
+        .with_color(Color::from_rgb_hex(0xf59e0b))
+        .with_label("Key Support");
+    s.try_add(support).expect("support line");
+
+    // 4. Clean Long Position (Risk/Reward) box on the mid-right setup.
+    let rr_idx = 96;
+    let entry_p = bars[rr_idx].close;
+    s.try_add(ShapeEntity::new(ShapeKind::long_position(
+        ShapeAnchor::new(bars[rr_idx].timestamp, entry_p),
+        ShapeAnchor::new(bars[rr_idx].timestamp, entry_p - 1.6),
+        ShapeAnchor::new(bars[116].timestamp, entry_p + 3.2),
+    )))
+    .expect("long position");
+
+    // 5. Anchored VWAP with subtle ±1σ envelope on the right breakout leg.
+    let mut avwap = ShapeEntity::new(ShapeKind::AnchoredVwap {
+        anchor_timestamp: bars[118].timestamp,
+        source: VwapPriceSource::Hlc3,
+        std_dev_bands: vec![1.0],
+    });
+    avwap.style = ShapeStyle::default()
+        .with_color(Color::from_rgb_hex(0x2dd4bf))
+        .with_width(1.5);
+    s.try_add(avwap).expect("anchored vwap");
+
+    s.set_selected(Some(trend_id));
 }
 
 fn seed_all_shapes(s: &mut ShapesPrimitive, bars: &[Bar]) {

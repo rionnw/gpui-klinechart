@@ -20,13 +20,15 @@ use std::rc::Rc;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::*;
 use gpui_klinechart::core::Bar;
-use gpui_klinechart::{ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind};
+use gpui_klinechart::{
+    ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind, SeriesId,
+};
 use gpui_klinechart_indicators::{Boll, Ichimoku, IndicatorOverlayController};
 use gpui_klinechart_overlays::{
     BackgroundBand, BackgroundBandsPrimitive, BandFillId, BandFillPrimitive, BandFillSpec, BarMark,
-    ExtremesPrimitive, MarkHit, MarkPosition, MarkShape, MarksPrimitive, PriceLineId,
-    PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec, TimescaleMark, WatermarkAnchor,
-    WatermarkLine, WatermarkPrimitive,
+    ExtremesPrimitive, LegendPrimitive, MarkHit, MarkPosition, MarkShape, MarksPrimitive,
+    PriceLineId, PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec, TimescaleMark,
+    WatermarkAnchor, WatermarkLine, WatermarkPrimitive,
 };
 
 const START_TS_MS: i64 = 1_764_518_400_000; // 2025-11-30 16:00:00.000 UTC
@@ -62,6 +64,8 @@ struct AnnotationsAndBandsView {
     band_fill: Rc<RefCell<BandFillPrimitive>>,
     boll_band_id: BandFillId,
     cloud_band_id: BandFillId,
+    boll_series_ids: Vec<SeriesId>,
+    kumo_series_ids: Vec<SeriesId>,
     show_bg: bool,
     wm_anchor: WatermarkAnchor,
     show_bar_marks: bool,
@@ -88,12 +92,12 @@ impl AnnotationsAndBandsView {
             BackgroundBand::new(
                 bars[20].timestamp,
                 bars[58].timestamp,
-                Color::rgba(0x58, 0xa6, 0xff, 22),
+                Color::rgba(0x58, 0xa6, 0xff, 16),
             ),
             BackgroundBand::new(
                 bars[105].timestamp,
                 bars[145].timestamp,
-                Color::rgba(0x26, 0xa6, 0x9a, 20),
+                Color::rgba(0x26, 0xa6, 0x9a, 14),
             ),
         ];
         let bands = Rc::new(RefCell::new(BackgroundBandsPrimitive::new()));
@@ -106,10 +110,18 @@ impl AnnotationsAndBandsView {
         watermark
             .borrow_mut()
             .try_set_lines(vec![
-                WatermarkLine::new("BTCUSDT · 5m", 34.0),
-                WatermarkLine::new("Annotations & Bands", 14.0),
+                WatermarkLine::new("BTCUSDT · 5m", 32.0),
+                WatermarkLine::new("Annotations & Bands", 13.0),
             ])
             .expect("valid watermark");
+
+        // Pin BUY/TP marks to actual local swing low/high bars so annotations read clearly.
+        let buy_idx = (60..110)
+            .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+            .unwrap_or(95);
+        let tp_idx = (115..160)
+            .max_by(|&a, &b| bars[a].high.total_cmp(&bars[b].high))
+            .unwrap_or(148);
 
         let marks = Rc::new(RefCell::new(
             MarksPrimitive::try_new(PaneId::Main).expect("valid main pane"),
@@ -119,7 +131,7 @@ impl AnnotationsAndBandsView {
             .try_set_bar_marks(vec![
                 BarMark {
                     id: "sig:buy".to_owned(),
-                    timestamp: bars[95].timestamp,
+                    timestamp: bars[buy_idx].timestamp,
                     position: MarkPosition::BelowBar,
                     shape: MarkShape::ArrowUp,
                     color: None,
@@ -129,13 +141,13 @@ impl AnnotationsAndBandsView {
                 },
                 BarMark {
                     id: "sig:tp".to_owned(),
-                    timestamp: bars[148].timestamp,
+                    timestamp: bars[tp_idx].timestamp,
                     position: MarkPosition::AboveBar,
                     shape: MarkShape::ArrowDown,
                     color: None,
                     size: 11.0,
                     text: Some("TP".to_owned()),
-                    tooltip: Some("Take Profit\nNear upper Bollinger band".to_owned()),
+                    tooltip: Some("Take Profit\nNear upper cloud edge".to_owned()),
                 },
             ])
             .expect("valid bar marks");
@@ -162,7 +174,13 @@ impl AnnotationsAndBandsView {
             .expect("valid timescale marks");
 
         let extremes = Rc::new(RefCell::new(ExtremesPrimitive::new()));
-        let ref_line_price = bars[120].close + 2.0;
+        // Place the Reference price line near mid-range so it stays clear of the high extreme & last-price tag.
+        let min_low = bars.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+        let max_high = bars
+            .iter()
+            .map(|b| b.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ref_line_price = ((min_low + max_high) * 0.52 * 100.0).round() / 100.0;
         let price_lines = Rc::new(RefCell::new(
             PriceLinePrimitive::try_new(PaneId::Main).expect("valid main pane"),
         ));
@@ -178,87 +196,116 @@ impl AnnotationsAndBandsView {
         let band_fill = Rc::new(RefCell::new(
             BandFillPrimitive::try_new(PaneId::Main).expect("valid main pane"),
         ));
+        let legend = Rc::new(RefCell::new(LegendPrimitive::new()));
+        legend
+            .borrow_mut()
+            .set_title(Some("BTCUSDT · 5m".to_owned()));
 
         let mut indicators = IndicatorOverlayController::new();
         let chart = cx.new(|_| KLineChart::new());
         cx.observe(&chart, |_, _, cx| cx.notify()).detach();
 
-        let (boll_band_id, cloud_band_id) = chart.update(cx, |chart, cx| {
-            chart.try_set_bars(&bars, 0.08, cx).expect("valid bars");
-            let boll_id = indicators
-                .try_add_indicator(
-                    chart,
-                    Box::new(Boll::new(20, 2.0).expect("valid boll")),
-                    PaneId::Main,
-                    cx,
-                )
-                .expect("add boll");
-            let ich_id = indicators
-                .try_add_indicator(chart, Box::new(Ichimoku::standard()), PaneId::Main, cx)
-                .expect("add ichimoku");
+        let (boll_band_id, cloud_band_id, boll_series_ids, kumo_series_ids) =
+            chart.update(cx, |chart, cx| {
+                chart.try_set_bars(&bars, 0.08, cx).expect("valid bars");
+                let _ = chart.try_set_right_offset(6.0, cx);
+                let boll_id = indicators
+                    .try_add_indicator(
+                        chart,
+                        Box::new(Boll::new(20, 2.0).expect("valid boll")),
+                        PaneId::Main,
+                        cx,
+                    )
+                    .expect("add boll");
+                let ich_id = indicators
+                    .try_add_indicator(chart, Box::new(Ichimoku::standard()), PaneId::Main, cx)
+                    .expect("add ichimoku");
 
-            let boll_up = indicators.series_id(boll_id, "upper").expect("boll upper");
-            let boll_lo = indicators.series_id(boll_id, "lower").expect("boll lower");
-            let senkou_a = indicators.series_id(ich_id, "senkou_a").expect("senkou_a");
-            let senkou_b = indicators.series_id(ich_id, "senkou_b").expect("senkou_b");
+                let boll_basis = indicators.series_id(boll_id, "basis").expect("boll basis");
+                let boll_up = indicators.series_id(boll_id, "upper").expect("boll upper");
+                let boll_lo = indicators.series_id(boll_id, "lower").expect("boll lower");
+                let senkou_a = indicators.series_id(ich_id, "senkou_a").expect("senkou_a");
+                let senkou_b = indicators.series_id(ich_id, "senkou_b").expect("senkou_b");
 
-            let mut fills = band_fill.borrow_mut();
-            let boll_band_id = fills.add(BandFillSpec::uniform(
-                boll_up,
-                boll_lo,
-                Color::rgba(0x38, 0xbd, 0xf8, 28),
-            ));
-            let cloud_band_id = fills.add(BandFillSpec::new(senkou_a, senkou_b));
-            drop(fills);
-
-            chart
-                .try_add_primitive(Box::new(bands.clone()), cx)
-                .expect("mount background bands");
-            chart
-                .try_add_primitive(Box::new(watermark.clone()), cx)
-                .expect("mount watermark");
-            chart
-                .try_add_primitive(Box::new(band_fill.clone()), cx)
-                .expect("mount band fill");
-            chart
-                .try_add_primitive(Box::new(extremes.clone()), cx)
-                .expect("mount extremes");
-            chart
-                .try_add_primitive(Box::new(price_lines.clone()), cx)
-                .expect("mount price lines");
-            chart
-                .try_add_primitive(Box::new(marks.clone()), cx)
-                .expect("mount marks");
-
-            let marks_ptr = marks.clone();
-            chart.set_on_pointer_event(Some(Rc::new(move |ev| {
-                if !matches!(ev.kind, PointerEventKind::Move | PointerEventKind::Leave) {
-                    return PointerAction::Propagate;
+                // Hide Bollinger and Ichimoku signal lines (tenkan/kijun/chikou) on startup
+                // so the crossing-aware Kumo cloud + annotations showcase cleanly without line clutter.
+                let boll_series_ids = vec![boll_basis, boll_up, boll_lo];
+                for &sid in &boll_series_ids {
+                    let _ = chart.try_set_series_visible(sid, false, cx);
                 }
-                let (new_bar, new_ts) = if ev.kind == PointerEventKind::Leave {
-                    (None, None)
-                } else if let Some((_, ref hit)) = ev.hit {
-                    match MarkHit::parse(hit) {
-                        Some(MarkHit::Bar(id)) => (Some(id.to_owned()), None),
-                        Some(MarkHit::Timescale(id)) => (None, Some(id.to_owned())),
-                        None => (None, None),
+                for plot_key in ["tenkan", "kijun", "chikou"] {
+                    if let Some(sid) = indicators.series_id(ich_id, plot_key) {
+                        let _ = chart.try_set_series_visible(sid, false, cx);
                     }
-                } else {
-                    (None, None)
-                };
-                let mut m = marks_ptr.borrow_mut();
-                if m.hovered_bar_mark() != new_bar.as_deref()
-                    || m.hovered_timescale_mark() != new_ts.as_deref()
-                {
-                    m.set_hovered_bar_mark(new_bar);
-                    m.set_hovered_timescale_mark(new_ts);
-                    return PointerAction::PropagateAndRepaint;
                 }
-                PointerAction::Propagate
-            })));
+                let kumo_series_ids = vec![senkou_a, senkou_b];
 
-            (boll_band_id, cloud_band_id)
-        });
+                let mut fills = band_fill.borrow_mut();
+                let boll_band_id = fills.add(BandFillSpec::uniform(
+                    boll_up,
+                    boll_lo,
+                    Color::rgba(0x38, 0xbd, 0xf8, 28),
+                ));
+                let _ = fills.try_set_band_visible(boll_band_id, false);
+                let cloud_band_id = fills.add(BandFillSpec::new(senkou_a, senkou_b));
+                drop(fills);
+
+                chart
+                    .try_add_primitive(Box::new(bands.clone()), cx)
+                    .expect("mount background bands");
+                chart
+                    .try_add_primitive(Box::new(watermark.clone()), cx)
+                    .expect("mount watermark");
+                chart
+                    .try_add_primitive(Box::new(band_fill.clone()), cx)
+                    .expect("mount band fill");
+                chart
+                    .try_add_primitive(Box::new(extremes.clone()), cx)
+                    .expect("mount extremes");
+                chart
+                    .try_add_primitive(Box::new(price_lines.clone()), cx)
+                    .expect("mount price lines");
+                chart
+                    .try_add_primitive(Box::new(marks.clone()), cx)
+                    .expect("mount marks");
+                chart
+                    .try_add_primitive(Box::new(legend), cx)
+                    .expect("mount legend");
+
+                let marks_ptr = marks.clone();
+                chart.set_on_pointer_event(Some(Rc::new(move |ev| {
+                    if !matches!(ev.kind, PointerEventKind::Move | PointerEventKind::Leave) {
+                        return PointerAction::Propagate;
+                    }
+                    let (new_bar, new_ts) = if ev.kind == PointerEventKind::Leave {
+                        (None, None)
+                    } else if let Some((_, ref hit)) = ev.hit {
+                        match MarkHit::parse(hit) {
+                            Some(MarkHit::Bar(id)) => (Some(id.to_owned()), None),
+                            Some(MarkHit::Timescale(id)) => (None, Some(id.to_owned())),
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let mut m = marks_ptr.borrow_mut();
+                    if m.hovered_bar_mark() != new_bar.as_deref()
+                        || m.hovered_timescale_mark() != new_ts.as_deref()
+                    {
+                        m.set_hovered_bar_mark(new_bar);
+                        m.set_hovered_timescale_mark(new_ts);
+                        return PointerAction::PropagateAndRepaint;
+                    }
+                    PointerAction::Propagate
+                })));
+
+                (
+                    boll_band_id,
+                    cloud_band_id,
+                    boll_series_ids,
+                    kumo_series_ids,
+                )
+            });
 
         Self {
             chart,
@@ -274,6 +321,8 @@ impl AnnotationsAndBandsView {
             band_fill,
             boll_band_id,
             cloud_band_id,
+            boll_series_ids,
+            kumo_series_ids,
             show_bg: true,
             wm_anchor: WatermarkAnchor::Center,
             show_bar_marks: true,
@@ -286,7 +335,7 @@ impl AnnotationsAndBandsView {
             show_high: true,
             show_low: true,
             show_fills: true,
-            show_boll_fill: true,
+            show_boll_fill: false,
             show_kumo_fill: true,
             dark: true,
         }
@@ -317,10 +366,20 @@ impl Render for AnnotationsAndBandsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = self.chart.read(cx).style().clone();
         let bg = rgba(style.background.to_rgba_u32());
+        let header_bg = if self.dark {
+            rgba(Color::from_rgb_hex(0x131922).to_rgba_u32())
+        } else {
+            rgba(Color::from_rgb_hex(0xf8fafc).to_rgba_u32())
+        };
+        let btn_bg = if self.dark {
+            rgba(Color::from_rgb_hex(0x1b2330).to_rgba_u32())
+        } else {
+            rgba(Color::from_rgb_hex(0xffffff).to_rgba_u32())
+        };
         let border = rgba(style.border.to_rgba_u32());
         let text = rgba(style.text.to_rgba_u32());
         let muted = rgba(style.muted_text.to_rgba_u32());
-        let accent = rgba(style.line_style(0).color.with_alpha(52).to_rgba_u32());
+        let accent = rgba(style.line_style(0).color.with_alpha(44).to_rgba_u32());
         let accent_border = rgba(style.line_style(0).color.to_rgba_u32());
 
         let btn = |id: &'static str, label: String, active: bool| {
@@ -328,11 +387,11 @@ impl Render for AnnotationsAndBandsView {
                 .id(id)
                 .test_support()
                 .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
+                .py(px(3.5))
+                .rounded(px(5.0))
                 .border_1()
                 .border_color(if active { accent_border } else { border })
-                .bg(if active { accent } else { bg })
+                .bg(if active { accent } else { btn_bg })
                 .text_size(px(11.5))
                 .cursor_pointer()
                 .child(label)
@@ -347,25 +406,40 @@ impl Render for AnnotationsAndBandsView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(6.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(header_bg)
                     .border_b_1()
                     .border_color(border)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child("annotations_and_bands")
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(muted)
-                                    .child("Hover marks/events for tooltips"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Bands, Clouds & Annotations"),
+                                    )
+                                    .child(div().text_size(px(11.5)).text_color(muted).child(
+                                        "Kumo cloud · Extremes · Marks · Hover events for tooltips",
+                                    )),
+                            )
+                            .child(
+                                btn(
+                                    "theme",
+                                    if self.dark { "Light" } else { "Dark" }.to_owned(),
+                                    !self.dark,
+                                )
+                                .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme)),
                             ),
                     )
                     .child(
@@ -566,47 +640,46 @@ impl Render for AnnotationsAndBandsView {
                                     ),
                             )
                             .child(
-                                btn("boll", "BOLL Fill".to_owned(), self.show_boll_fill)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.show_boll_fill = !this.show_boll_fill;
-                                            let _ =
-                                                this.band_fill.borrow_mut().try_set_band_visible(
-                                                    this.boll_band_id,
-                                                    this.show_boll_fill,
-                                                );
-                                            this.invalidate(cx);
-                                        }),
-                                    ),
+                                btn("boll", "BOLL".to_owned(), self.show_boll_fill).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_boll_fill = !this.show_boll_fill;
+                                        let vis = this.show_boll_fill;
+                                        let _ = this
+                                            .band_fill
+                                            .borrow_mut()
+                                            .try_set_band_visible(this.boll_band_id, vis);
+                                        let sids = this.boll_series_ids.clone();
+                                        this.chart.update(cx, |chart, cx| {
+                                            for sid in sids {
+                                                let _ = chart.try_set_series_visible(sid, vis, cx);
+                                            }
+                                        });
+                                        this.invalidate(cx);
+                                    }),
+                                ),
                             )
                             .child(
-                                btn("kumo", "Kumo Fill".to_owned(), self.show_kumo_fill)
+                                btn("kumo", "Kumo Cloud".to_owned(), self.show_kumo_fill)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.show_kumo_fill = !this.show_kumo_fill;
-                                            let _ =
-                                                this.band_fill.borrow_mut().try_set_band_visible(
-                                                    this.cloud_band_id,
-                                                    this.show_kumo_fill,
-                                                );
+                                            let vis = this.show_kumo_fill;
+                                            let _ = this
+                                                .band_fill
+                                                .borrow_mut()
+                                                .try_set_band_visible(this.cloud_band_id, vis);
+                                            let sids = this.kumo_series_ids.clone();
+                                            this.chart.update(cx, |chart, cx| {
+                                                for sid in sids {
+                                                    let _ =
+                                                        chart.try_set_series_visible(sid, vis, cx);
+                                                }
+                                            });
                                             this.invalidate(cx);
                                         }),
                                     ),
-                            )
-                            .child(
-                                btn(
-                                    "theme",
-                                    if self.dark {
-                                        "Theme: Dark"
-                                    } else {
-                                        "Theme: Light"
-                                    }
-                                    .to_owned(),
-                                    !self.dark,
-                                )
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_theme)),
                             ),
                     ),
             )

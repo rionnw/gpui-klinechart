@@ -15,18 +15,20 @@ use gpui_klinechart::core::Bar;
 use gpui_klinechart::{
     ChartStyle, Color, KLineChart, PaneId, PointerAction, PointerEventKind, TrendPalette,
 };
-use gpui_klinechart_indicators::{Boll, IndicatorOverlayController, Rsi, Sma, Volume};
+use gpui_klinechart_indicators::{Boll, IndicatorOverlayController, Rsi, Volume};
 use gpui_klinechart_overlays::{
-    BackgroundBand, BackgroundBandsPrimitive, BarMark, ExecutionMark, LegendPrimitive,
-    MarkPosition, MarkShape, MarksPrimitive, OrderLine, PositionLine, PriceLinePrimitive,
-    PriceLineSpec, ShapeAnchor, ShapeEntity, ShapeKind, ShapesInteractionHelper, ShapesPrimitive,
-    TimescaleMark, TradeSide, TradingHit, TradingPrimitive, WatermarkLine, WatermarkPrimitive,
+    BackgroundBand, BackgroundBandsPrimitive, BandFillPrimitive, BandFillSpec, BarMark,
+    ExecutionMark, LegendPrimitive, MarkPosition, MarkShape, MarksPrimitive, OrderLine,
+    PositionLine, ShapeAnchor, ShapeEntity, ShapeKind, ShapeStyle, ShapesInteractionHelper,
+    ShapesPrimitive, TimescaleMark, TradeSide, TradingHit, TradingPrimitive, WatermarkLine,
+    WatermarkPrimitive,
 };
 
 struct FullShowcaseView {
     chart: Entity<KLineChart>,
     indicators: IndicatorOverlayController,
     trading: Rc<RefCell<TradingPrimitive>>,
+    open_ref: f64,
     dark: bool,
     red_up: bool,
     rng: u64,
@@ -38,42 +40,35 @@ impl FullShowcaseView {
     fn new(cx: &mut Context<Self>) -> Self {
         let mut rng = 0x1234_5678_9abc_def0_u64;
         let bars = build_bars(&mut rng, 180);
+        let open_ref = bars.first().map_or(104.0, |b| b.open);
 
+        // Subtle single session window shading so candlesticks remain the clear focal point.
         let bands = Rc::new(RefCell::new(BackgroundBandsPrimitive::new()));
         bands
             .borrow_mut()
-            .try_set_bands(&[
-                BackgroundBand::new(
-                    bars[20].timestamp,
-                    bars[50].timestamp,
-                    Color::rgba(0x58, 0xa6, 0xff, 24),
-                ),
-                BackgroundBand::new(
-                    bars[100].timestamp,
-                    bars[135].timestamp,
-                    Color::rgba(0x26, 0xa6, 0x9a, 20),
-                ),
-            ])
+            .try_set_bands(&[BackgroundBand::new(
+                bars[56].timestamp,
+                bars[104].timestamp,
+                Color::rgba(0x58, 0xa6, 0xff, 16),
+            )])
             .expect("valid background bands");
 
         let watermark = Rc::new(RefCell::new(WatermarkPrimitive::new()));
         watermark
             .borrow_mut()
             .try_set_lines(vec![
-                WatermarkLine::new("BTCUSDT · 5m", 34.0),
-                WatermarkLine::new("gpui-klinechart 4-crate showcase", 14.0),
+                WatermarkLine::new("BTCUSDT · 5m", 32.0),
+                WatermarkLine::new("gpui-klinechart", 13.0),
             ])
             .expect("valid watermark lines");
 
-        let price_lines = Rc::new(RefCell::new(
-            PriceLinePrimitive::try_new(PaneId::Main).expect("valid pane"),
-        ));
-        let mut alert = PriceLineSpec::new(bars[140].close + 2.5);
-        alert.label = Some("Alert".to_owned());
-        price_lines
-            .borrow_mut()
-            .try_add(alert)
-            .expect("valid price line");
+        // Locate true swing points so bar marks point accurately at a dip and rally.
+        let buy_idx = (70..118)
+            .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+            .unwrap_or(95);
+        let tp_idx = (122..156)
+            .max_by(|&a, &b| bars[a].high.total_cmp(&bars[b].high))
+            .unwrap_or(142);
 
         let marks = Rc::new(RefCell::new(
             MarksPrimitive::try_new(PaneId::Main).expect("valid pane"),
@@ -83,7 +78,7 @@ impl FullShowcaseView {
             .try_set_bar_marks(vec![
                 BarMark {
                     id: "sig:1".to_owned(),
-                    timestamp: bars[110].timestamp,
+                    timestamp: bars[buy_idx].timestamp,
                     position: MarkPosition::BelowBar,
                     shape: MarkShape::ArrowUp,
                     color: None,
@@ -93,7 +88,7 @@ impl FullShowcaseView {
                 },
                 BarMark {
                     id: "sig:2".to_owned(),
-                    timestamp: bars[150].timestamp,
+                    timestamp: bars[tp_idx].timestamp,
                     position: MarkPosition::AboveBar,
                     shape: MarkShape::ArrowDown,
                     color: None,
@@ -108,7 +103,7 @@ impl FullShowcaseView {
             .try_set_timescale_marks(vec![
                 TimescaleMark {
                     id: "evt:fomc".to_owned(),
-                    timestamp: bars[90].timestamp,
+                    timestamp: bars[84].timestamp,
                     label: "F".to_owned(),
                     color: None,
                     tooltip: Some("FOMC".to_owned()),
@@ -116,7 +111,7 @@ impl FullShowcaseView {
                 },
                 TimescaleMark {
                     id: "evt:cpi".to_owned(),
-                    timestamp: bars[145].timestamp,
+                    timestamp: bars[144].timestamp,
                     label: "C".to_owned(),
                     color: None,
                     tooltip: Some("CPI".to_owned()),
@@ -125,35 +120,40 @@ impl FullShowcaseView {
             ])
             .expect("valid timescale marks");
 
+        // Single clean trendline on the left/mid rally — zero overlap with right-side orders.
+        let trend_start = (12..44)
+            .min_by(|&a, &b| bars[a].low.total_cmp(&bars[b].low))
+            .unwrap_or(24);
+        let trend_end = (50..88)
+            .max_by(|&a, &b| bars[a].high.total_cmp(&bars[b].high))
+            .unwrap_or(68);
         let shapes = Rc::new(RefCell::new(
             ShapesPrimitive::try_new(PaneId::Main).expect("valid pane"),
         ));
         {
             let mut s = shapes.borrow_mut();
-            s.try_add(ShapeEntity::new(ShapeKind::TrendLine {
-                start: ShapeAnchor::new(bars[95].timestamp, bars[95].low),
-                end: ShapeAnchor::new(bars[160].timestamp, bars[160].high),
+            let mut trend = ShapeEntity::new(ShapeKind::TrendLine {
+                start: ShapeAnchor::new(bars[trend_start].timestamp, bars[trend_start].low),
+                end: ShapeAnchor::new(bars[trend_end].timestamp, bars[trend_end].high),
                 extend_left: false,
-                extend_right: true,
+                extend_right: false,
                 show_stats: false,
-            }))
-            .expect("valid trendline");
-            s.try_add(ShapeEntity::new(ShapeKind::Rect {
-                start: ShapeAnchor::new(bars[125].timestamp, bars[125].low - 0.5),
-                end: ShapeAnchor::new(bars[145].timestamp, bars[145].high + 0.5),
-                fill_color: None,
-                border_color: None,
-                border_width: 1.0,
-            }))
-            .expect("valid rect");
+            });
+            trend.style = ShapeStyle::default()
+                .with_color(Color::from_rgb_hex(0x38bdf8))
+                .with_width(1.75);
+            s.try_add(trend).expect("valid trendline");
         }
 
+        // Well-spaced position and take-profit order so right-axis tags never crowd the last price.
         let trading = Rc::new(RefCell::new(TradingPrimitive::new()));
         let last_close = bars.last().expect("non-empty bars").close;
+        let entry_price = last_close - 2.6;
+        let tp_price = last_close + 2.8;
         {
             let mut t = trading.borrow_mut();
             t.try_upsert_position(
-                PositionLine::new("POS:BTC:1", TradeSide::Buy, last_close - 1.2)
+                PositionLine::new("POS:BTC:1", TradeSide::Buy, entry_price)
                     .with_quantity_text("0.50 BTC")
                     .with_pnl_text("+612.40")
                     .with_closable(true)
@@ -161,7 +161,7 @@ impl FullShowcaseView {
             )
             .expect("valid position");
             t.try_upsert_order(
-                OrderLine::new("ORD:BTC:TP", TradeSide::Sell, last_close + 2.0)
+                OrderLine::new("ORD:BTC:TP", TradeSide::Sell, tp_price)
                     .with_quantity_text("0.50")
                     .with_label("TP LMT")
                     .with_draggable(true)
@@ -169,16 +169,15 @@ impl FullShowcaseView {
             )
             .expect("valid order");
             t.try_set_executions(vec![
-                ExecutionMark::new(
-                    "EXEC:1",
-                    bars[165].timestamp,
-                    TradeSide::Buy,
-                    last_close - 1.2,
-                )
-                .with_quantity_text("0.50"),
+                ExecutionMark::new("EXEC:1", bars[162].timestamp, TradeSide::Buy, entry_price)
+                    .with_quantity_text("0.50"),
             ])
             .expect("valid execution");
         }
+
+        let band_fill = Rc::new(RefCell::new(
+            BandFillPrimitive::try_new(PaneId::Main).expect("valid pane"),
+        ));
 
         let main_legend = Rc::new(RefCell::new(LegendPrimitive::new()));
         main_legend
@@ -203,15 +202,7 @@ impl FullShowcaseView {
                 .try_set_bars(&bars, 0.08, cx)
                 .expect("demo bars are valid");
 
-            indicators
-                .try_add_indicator(
-                    chart,
-                    Box::new(Sma::new(10).expect("valid sma")),
-                    PaneId::Main,
-                    cx,
-                )
-                .expect("add sma");
-            indicators
+            let boll_id = indicators
                 .try_add_indicator(
                     chart,
                     Box::new(Boll::new(20, 2.0).expect("valid boll")),
@@ -219,6 +210,14 @@ impl FullShowcaseView {
                     cx,
                 )
                 .expect("add boll");
+            let boll_up = indicators.series_id(boll_id, "upper").expect("boll upper");
+            let boll_lo = indicators.series_id(boll_id, "lower").expect("boll lower");
+            band_fill.borrow_mut().add(BandFillSpec::uniform(
+                boll_up,
+                boll_lo,
+                Color::rgba(0x38, 0xbd, 0xf8, 18),
+            ));
+
             indicators
                 .try_add_indicator(chart, Box::new(Volume::new()), PaneId::named("volume"), cx)
                 .expect("add volume");
@@ -233,10 +232,22 @@ impl FullShowcaseView {
             chart
                 .try_set_pane_range(&PaneId::named("rsi"), 0.0, 100.0, cx)
                 .expect("fix rsi 0..100");
+            chart
+                .try_set_pane_weight(&PaneId::Main, 0.62, cx)
+                .expect("main pane weight");
+            chart
+                .try_set_pane_weight(&PaneId::named("volume"), 0.19, cx)
+                .expect("volume pane weight");
+            chart
+                .try_set_pane_weight(&PaneId::named("rsi"), 0.19, cx)
+                .expect("rsi pane weight");
+
+            // Give the right edge breathing room so order/position cards sit cleanly beside candles.
+            let _ = chart.try_set_right_offset(12.0, cx);
 
             chart.try_add_primitive(Box::new(bands), cx).unwrap();
             chart.try_add_primitive(Box::new(watermark), cx).unwrap();
-            chart.try_add_primitive(Box::new(price_lines), cx).unwrap();
+            chart.try_add_primitive(Box::new(band_fill), cx).unwrap();
             chart.try_add_primitive(Box::new(marks), cx).unwrap();
             chart.try_add_primitive(Box::new(shapes), cx).unwrap();
             chart
@@ -283,6 +294,7 @@ impl FullShowcaseView {
             chart,
             indicators,
             trading,
+            open_ref,
             dark: true,
             red_up: false,
             rng,
@@ -291,7 +303,7 @@ impl FullShowcaseView {
         }
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         let style = build_chart_style(self.dark, self.red_up);
         self.chart.update(cx, |chart, cx| {
@@ -300,7 +312,7 @@ impl FullShowcaseView {
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         let style = build_chart_style(self.dark, self.red_up);
         self.chart.update(cx, |chart, cx| {
@@ -349,25 +361,47 @@ impl FullShowcaseView {
                     .expect("two-phase indicator sync");
             });
         });
+        cx.notify();
     }
 }
 
 impl Render for FullShowcaseView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = self.chart.read(cx).style().clone();
+        let last_close = self
+            .chart
+            .read(cx)
+            .last_bar()
+            .map_or(self.open_ref, |b| b.close);
+        let pct = (last_close - self.open_ref) / self.open_ref.max(1e-9) * 100.0;
+        let palette = current_palette(self.dark, self.red_up);
+        let change_color = rgba(palette.for_change(pct).to_rgba_u32());
+
+        let (header_bg, btn_bg, badge_bg) = if self.dark {
+            (
+                rgba(Color::from_rgb_hex(0x131922).to_rgba_u32()),
+                rgba(Color::from_rgb_hex(0x1b2330).to_rgba_u32()),
+                rgba(Color::from_rgb_hex(0x232d3b).to_rgba_u32()),
+            )
+        } else {
+            (
+                rgba(Color::from_rgb_hex(0xf8fafc).to_rgba_u32()),
+                rgba(Color::from_rgb_hex(0xffffff).to_rgba_u32()),
+                rgba(Color::from_rgb_hex(0xe2e8f0).to_rgba_u32()),
+            )
+        };
         let bg = rgba(style.background.to_rgba_u32());
         let border = rgba(style.border.to_rgba_u32());
         let text = rgba(style.text.to_rgba_u32());
-        let theme_label = if self.dark {
-            "Switch to Light Theme"
-        } else {
-            "Switch to Dark Theme"
-        };
+        let muted = rgba(style.muted_text.to_rgba_u32());
+
+        let theme_label = if self.dark { "Light" } else { "Dark" };
         let trend_label = if self.red_up {
             "Trend: Red↑"
         } else {
             "Trend: Green↑"
         };
+
         div()
             .flex()
             .flex_col()
@@ -379,11 +413,53 @@ impl Render for FullShowcaseView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(header_bg)
                     .border_b_1()
                     .border_color(border)
-                    .child("gpui-klinechart · Full 4-Crate Showcase (Drag shapes, click X on order/pos)")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("BTC / USDT"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(badge_bg)
+                                    .text_size(px(11.0))
+                                    .text_color(muted)
+                                    .child("5m"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(change_color)
+                                    .child(format!("{last_close:.2}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(change_color)
+                                    .child(format!("{pct:+.2}%")),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(muted)
+                                    .child("BOLL + Cloud · Volume · RSI(14) · Drawings · Trading"),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -395,14 +471,13 @@ impl Render for FullShowcaseView {
                                     .test_support()
                                     .px(px(10.0))
                                     .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .rounded(px(5.0))
                                     .border_1()
                                     .border_color(border)
+                                    .bg(btn_bg)
+                                    .text_size(px(12.0))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_trend),
-                                    )
+                                    .on_click(cx.listener(Self::toggle_trend))
                                     .child(trend_label),
                             )
                             .child(
@@ -411,14 +486,13 @@ impl Render for FullShowcaseView {
                                     .test_support()
                                     .px(px(10.0))
                                     .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .rounded(px(5.0))
                                     .border_1()
                                     .border_color(border)
+                                    .bg(btn_bg)
+                                    .text_size(px(12.0))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_theme),
-                                    )
+                                    .on_click(cx.listener(Self::toggle_theme))
                                     .child(theme_label),
                             ),
                     ),
@@ -434,19 +508,22 @@ impl Render for FullShowcaseView {
     }
 }
 
+fn current_palette(dark: bool, red_up: bool) -> TrendPalette {
+    match (dark, red_up) {
+        (true, false) => TrendPalette::green_up_dark(),
+        (true, true) => TrendPalette::red_up_dark(),
+        (false, false) => TrendPalette::green_up_light(),
+        (false, true) => TrendPalette::red_up_light(),
+    }
+}
+
 fn build_chart_style(dark: bool, red_up: bool) -> ChartStyle {
     let base = if dark {
         ChartStyle::dark()
     } else {
         ChartStyle::light()
     };
-    let palette = match (dark, red_up) {
-        (true, false) => TrendPalette::green_up_dark(),
-        (true, true) => TrendPalette::red_up_dark(),
-        (false, false) => TrendPalette::green_up_light(),
-        (false, true) => TrendPalette::red_up_light(),
-    };
-    base.with_trend_palette(palette)
+    base.with_trend_palette(current_palette(dark, red_up))
 }
 
 fn build_bars(rng: &mut u64, count: usize) -> Vec<Bar> {
