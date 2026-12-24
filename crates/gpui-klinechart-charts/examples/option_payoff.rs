@@ -11,8 +11,9 @@ use gpui_kit::*;
 use gpui_klinechart::{Color, LinePattern, LineStyle, TrendPalette};
 use gpui_klinechart_charts::payoff::{
     OptionPayoffChart, OptionPayoffStyle, PayoffCurve, PayoffEvalParams, PayoffLeg,
-    PayoffReferenceLine, bsm_price_and_greeks, bull_call_spread, compute_payoff_summary,
-    covered_call, default_price_range, iron_condor, long_straddle,
+    PayoffPlotMetric, PayoffReferenceLine, bsm_price_and_greeks, bull_call_spread,
+    compute_payoff_summary, covered_call, default_price_range, evaluate_payoff_scenarios,
+    iron_condor, long_straddle,
 };
 
 const SPOT: f64 = 100.0;
@@ -99,11 +100,11 @@ enum IvShift {
 }
 
 impl IvShift {
-    fn value(self) -> f64 {
+    fn shock(self) -> f64 {
         match self {
-            Self::Down10 => (BASE_IV - 0.10).max(0.05),
-            Self::Base => BASE_IV,
-            Self::Up10 => BASE_IV + 0.10,
+            Self::Down10 => -0.10,
+            Self::Base => 0.0,
+            Self::Up10 => 0.10,
         }
     }
 
@@ -116,9 +117,21 @@ impl IvShift {
     }
 }
 
+const METRIC_TABS: [(PayoffPlotMetric, &str, &str); 6] = [
+    (PayoffPlotMetric::Pnl, "metric-pnl", "P&L"),
+    (PayoffPlotMetric::Delta, "metric-delta", "Δ Delta"),
+    (PayoffPlotMetric::Gamma, "metric-gamma", "Γ Gamma"),
+    (PayoffPlotMetric::Vega, "metric-vega", "ν Vega"),
+    (PayoffPlotMetric::Theta, "metric-theta", "Θ Theta"),
+    (PayoffPlotMetric::Rho, "metric-rho", "ρ Rho"),
+];
+
+const SCENARIO_SHOCKS: [f64; 5] = [-0.10, -0.05, 0.0, 0.05, 0.10];
+
 struct PayoffDemoView {
     chart: Entity<OptionPayoffChart>,
     preset: StrategyPreset,
+    metric: PayoffPlotMetric,
     dte: DteStage,
     iv: IvShift,
     show_custom_curve: bool,
@@ -129,11 +142,12 @@ struct PayoffDemoView {
 impl PayoffDemoView {
     fn new(cx: &mut Context<Self>) -> Self {
         let preset = StrategyPreset::IronCondor;
+        let metric = PayoffPlotMetric::Pnl;
         let dte = DteStage::T0;
         let iv = IvShift::Base;
         let legs = preset.legs();
         let params = build_params(dte, iv);
-        let style = build_style(true, false);
+        let style = build_style(true, false, metric);
         let refs = build_reference_lines(true);
         let chart = cx.new(|cx| {
             let mut chart = OptionPayoffChart::new(legs, params, style, cx);
@@ -144,6 +158,7 @@ impl PayoffDemoView {
         Self {
             chart,
             preset,
+            metric,
             dte,
             iv,
             show_custom_curve: false,
@@ -155,7 +170,7 @@ impl PayoffDemoView {
     fn sync_chart(&mut self, rebuild_legs: bool, cx: &mut Context<Self>) {
         let legs = self.preset.legs();
         let params = build_params(self.dte, self.iv);
-        let style = build_style(self.dark, self.red_up);
+        let style = build_style(self.dark, self.red_up, self.metric);
         let refs = build_reference_lines(self.dark);
         let custom = if self.show_custom_curve {
             vec![build_vol_smile_curve(&legs, &params, self.dark)]
@@ -179,14 +194,15 @@ fn build_params(dte: DteStage, iv: IvShift) -> PayoffEvalParams {
     PayoffEvalParams::new(SPOT)
         .with_risk_free_rate(0.045)
         .with_dividend_yield(0.012)
-        .with_default_iv(iv.value())
+        .with_default_iv(BASE_IV)
+        .with_iv_shock(iv.shock())
         .with_default_days_to_expiry(BASE_DTE)
         .with_eval_days_elapsed(dte.elapsed_days())
         .with_fee_offset(-5.20)
         .with_sample_count(180)
 }
 
-fn build_style(dark: bool, red_up: bool) -> OptionPayoffStyle {
+fn build_style(dark: bool, red_up: bool, metric: PayoffPlotMetric) -> OptionPayoffStyle {
     let palette = match (dark, red_up) {
         (true, false) => TrendPalette::green_up_dark(),
         (true, true) => TrendPalette::red_up_dark(),
@@ -198,7 +214,7 @@ fn build_style(dark: bool, red_up: bool) -> OptionPayoffStyle {
     } else {
         OptionPayoffStyle::light()
     };
-    base.with_trend_palette(palette)
+    base.with_trend_palette(palette).with_plot_metric(metric)
 }
 
 fn build_reference_lines(dark: bool) -> Vec<PayoffReferenceLine> {
@@ -240,7 +256,8 @@ fn build_vol_smile_curve(legs: &[PayoffLeg], params: &PayoffEvalParams, dark: bo
                 } => {
                     let moneyness = (strike / x.max(1.0)).ln();
                     let skew = (moneyness * 0.42).clamp(-0.08, 0.16);
-                    let leg_iv = (iv.unwrap_or(params.default_iv) + skew).max(0.05);
+                    let leg_iv =
+                        (iv.unwrap_or(params.default_iv) + params.iv_shock + skew).max(0.05);
                     let (theo, _) = bsm_price_and_greeks(
                         right,
                         x,
@@ -376,6 +393,81 @@ impl Render for PayoffDemoView {
 
         let trend_label = if self.red_up { "Red Up" } else { "Green Up" };
         let theme_label = if self.dark { "Light" } else { "Dark" };
+
+        let mut metric_row = div().flex().flex_row().items_center().gap(px(4.0));
+        for (metric, id, label) in METRIC_TABS {
+            metric_row = metric_row.child(toolbar_button(
+                id,
+                label,
+                self.metric == metric,
+                ui,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    if this.metric != metric {
+                        this.metric = metric;
+                        this.chart.update(cx, |c, cx| c.set_plot_metric(metric, cx));
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+
+        let scenario_legs = self.preset.legs();
+        let scenario_params = build_params(self.dte, self.iv);
+        let scenarios =
+            evaluate_payoff_scenarios(&scenario_legs, &scenario_params, &SCENARIO_SHOCKS)
+                .unwrap_or_default();
+        let palette = match (self.dark, self.red_up) {
+            (true, false) => TrendPalette::green_up_dark(),
+            (true, true) => TrendPalette::red_up_dark(),
+            (false, false) => TrendPalette::green_up_light(),
+            (false, true) => TrendPalette::red_up_light(),
+        };
+        let mut scenario_strip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(6.0))
+            .bg(header_bg)
+            .border_t_1()
+            .border_color(border)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(muted)
+                    .child("Scenario Stress (Spot Shock → Theo P&L / Δ / ρ):"),
+            );
+        let mut cells = div().flex().flex_row().items_center().gap(px(12.0));
+        for pt in scenarios {
+            let pnl_col = c(palette.for_values(pt.theoretical_pnl, 0.0));
+            cells = cells.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .child(format!("{:+.0}%:", pt.spot_shock_pct * 100.0)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pnl_col)
+                            .child(format!("{:+.0}", pt.theoretical_pnl)),
+                    )
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .child(format!("(Δ{:+.1} ρ{:+.1})", pt.greeks.delta, pt.greeks.rho)),
+                    ),
+            );
+        }
+        scenario_strip = scenario_strip.child(cells);
 
         div()
             .flex()
@@ -532,7 +624,8 @@ impl Render for PayoffDemoView {
                                         }),
                                     )),
                             ),
-                    ),
+                    )
+                    .child(metric_row),
             )
             .child(
                 div()
@@ -541,13 +634,14 @@ impl Render for PayoffDemoView {
                     .flex_1()
                     .min_h(px(0.0))
                     .mx(px(16.0))
-                    .my(px(12.0))
+                    .my(px(10.0))
                     .rounded(px(6.0))
                     .overflow_hidden()
                     .border_1()
                     .border_color(border)
                     .child(self.chart.clone()),
             )
+            .child(scenario_strip)
     }
 }
 

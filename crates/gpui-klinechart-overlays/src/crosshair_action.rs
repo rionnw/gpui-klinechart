@@ -3,8 +3,8 @@
 //! active horizontal crosshair line.
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Corners, CursorStyle, Edges, FontWeight, Pixels, Point, TextAlign,
-    Window, fill, point, px, size,
+    App, Bounds, ContentMask, Corners, CursorStyle, Edges, FontWeight, Hsla, Pixels, Point,
+    TextAlign, Window, fill, point, px, size,
 };
 use gpui_klinechart::{
     Color, PaneId, Primitive, PrimitiveHit, PrimitiveHitPass, PrimitiveLayer,
@@ -40,6 +40,10 @@ pub struct CrosshairActionStyle {
     /// `ChartStyle::crosshair_label_corner_radius`; `Some` must be finite and `>= 0.0`).
     pub corner_radius: Option<f32>,
     /// Label rendered centered inside the action button (must not be empty or whitespace-only).
+    ///
+    /// The default `"+"` (and fullwidth `"＋"`) renders as a font-independent,
+    /// geometrically centered vector `+` icon; any other custom label renders
+    /// as centered text.
     pub label: String,
     /// Optional label font size in logical pixels (`None` derives from
     /// `(size * 0.72).clamp(9.0, 20.0)`; `Some` must be finite and `0.0 < font_size <= 48.0`).
@@ -312,8 +316,8 @@ impl CrosshairActionPrimitive {
         {
             return None;
         }
-        let x = left + width - margin - sz;
-        let y = (cy - sz * 0.5).clamp(top, top + height - sz);
+        let x = ctx.snap(left + width - margin - sz);
+        let y = ctx.snap((cy - sz * 0.5).clamp(top, top + height - sz));
         Some(Bounds::new(
             point(px(x as f32), px(y as f32)),
             size(px(sz as f32), px(sz as f32)),
@@ -408,25 +412,36 @@ impl Primitive for CrosshairActionPrimitive {
                 .border_widths(Edges::all(px(1.0))),
         );
 
-        let font_size = self
-            .style
-            .font_size
-            .unwrap_or_else(|| (self.style.size * 0.72).clamp(9.0, 20.0));
-        let line_h = f64::from(font_size * 1.15);
-        let shaped = ctx.shape_text(window, &self.style.label, font_size, fg, FontWeight::MEDIUM);
-        let tx = f32::from(rect.origin.x) as f64
-            + (f32::from(rect.size.width) as f64 - f32::from(shaped.width) as f64) * 0.5;
-        let ty =
-            f32::from(rect.origin.y) as f64 + (f32::from(rect.size.height) as f64 - line_h) * 0.5;
         window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
-            let _ = shaped.paint(
-                point(px(tx as f32), px(ty as f32)),
-                px(line_h as f32),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            if matches!(self.style.label.trim(), "+" | "＋") {
+                paint_plus_icon(
+                    window,
+                    rect,
+                    fg,
+                    self.style.font_size,
+                    ctx.scale_factor() as f32,
+                );
+            } else {
+                let font_size = self
+                    .style
+                    .font_size
+                    .unwrap_or_else(|| (self.style.size * 0.72).clamp(9.0, 20.0));
+                let line_h = f64::from(font_size * 1.15);
+                let shaped =
+                    ctx.shape_text(window, &self.style.label, font_size, fg, FontWeight::MEDIUM);
+                let tx = f32::from(rect.origin.x) as f64
+                    + (f32::from(rect.size.width) as f64 - f32::from(shaped.width) as f64) * 0.5;
+                let ty = f32::from(rect.origin.y) as f64
+                    + (f32::from(rect.size.height) as f64 - line_h) * 0.5;
+                let _ = shaped.paint(
+                    point(px(tx as f32), px(ty as f32)),
+                    px(line_h as f32),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         });
     }
 
@@ -445,4 +460,95 @@ impl Primitive for CrosshairActionPrimitive {
             PrimitiveHit::new(CROSSHAIR_ACTION_BUTTON_HIT, Some(CursorStyle::PointingHand))
         })
     }
+}
+
+/// Snaps a physical pixel dimension `target_px` to an integer within
+/// `[min_px, max_px]` matching the parity of `container_px` so the centered
+/// margin `(container_px - result) / 2` is an exact whole physical pixel.
+fn snap_parity_px(target_px: f32, container_px: i32, min_px: i32, max_px: i32) -> i32 {
+    let lo = min_px.min(max_px);
+    let hi = max_px.max(lo);
+    let mut v = (target_px.round() as i32).clamp(lo, hi);
+    if (v & 1) != (container_px & 1) {
+        let down = v - 1;
+        let up = v + 1;
+        let can_down = down >= lo;
+        let can_up = up <= hi;
+        v = match (can_down, can_up) {
+            (true, true) => {
+                if (target_px - down as f32).abs() <= (up as f32 - target_px).abs() {
+                    down
+                } else {
+                    up
+                }
+            }
+            (true, false) => down,
+            (false, true) => up,
+            (false, false) => v,
+        };
+    }
+    v
+}
+
+/// Paints a font-independent, physical-pixel-centered `+` icon inside `rect`.
+fn paint_plus_icon(
+    window: &mut Window,
+    rect: Bounds<Pixels>,
+    color: Hsla,
+    icon_scale_px: Option<f32>,
+    scale_factor: f32,
+) {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let rx_px = (f32::from(rect.origin.x) * sf).round() as i32;
+    let ry_px = (f32::from(rect.origin.y) * sf).round() as i32;
+    let rw_px = (f32::from(rect.size.width) * sf).round().max(4.0) as i32;
+    let rh_px = (f32::from(rect.size.height) * sf).round().max(4.0) as i32;
+
+    let inner_logical =
+        (f32::from(rect.size.width).min(f32::from(rect.size.height)) - 2.0).max(4.0);
+    let max_arm_logical = (inner_logical - 2.0).max(4.0);
+    let arm_logical = icon_scale_px
+        .map_or_else(
+            || (inner_logical * 0.56).clamp(5.0, 22.0),
+            |fs| (fs * 0.72).clamp(4.0, max_arm_logical),
+        )
+        .min(max_arm_logical)
+        .max(4.0);
+    let thick_logical = (arm_logical * 0.16).clamp(1.25, 2.2);
+
+    let min_side_px = rw_px.min(rh_px);
+    let max_arm_px = (min_side_px - (2.0 * sf).round() as i32).max(2);
+    let arm_px = snap_parity_px(arm_logical * sf, min_side_px, 2, max_arm_px);
+    let max_thick_px = arm_px.min((3.0 * sf).round() as i32).max(1);
+    let thick_px = snap_parity_px(thick_logical * sf, min_side_px, 1, max_thick_px);
+
+    let h_x = (rx_px + (rw_px - arm_px) / 2) as f32 / sf;
+    let h_y = (ry_px + (rh_px - thick_px) / 2) as f32 / sf;
+    let v_x = (rx_px + (rw_px - thick_px) / 2) as f32 / sf;
+    let v_y = (ry_px + (rh_px - arm_px) / 2) as f32 / sf;
+
+    let arm = arm_px as f32 / sf;
+    let thickness = thick_px as f32 / sf;
+    let radius = Corners::all(px(thickness * 0.5));
+
+    // Horizontal arm.
+    window.paint_quad(
+        fill(
+            Bounds::new(point(px(h_x), px(h_y)), size(px(arm), px(thickness))),
+            color,
+        )
+        .corner_radii(radius),
+    );
+    // Vertical arm.
+    window.paint_quad(
+        fill(
+            Bounds::new(point(px(v_x), px(v_y)), size(px(thickness), px(arm))),
+            color,
+        )
+        .corner_radii(radius),
+    );
 }

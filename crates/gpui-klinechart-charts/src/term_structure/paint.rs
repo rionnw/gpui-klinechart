@@ -837,6 +837,84 @@ fn paint_spread_fill(
     }
 }
 
+/// Paints a single-color translucent envelope band between `lower_runs` and
+/// `upper_runs` (used for 30D / 52W historical min-max ranges).
+#[allow(clippy::too_many_arguments)]
+fn paint_band_fill(
+    window: &mut Window,
+    lower_runs: &[Vec<(f64, f64)>],
+    upper_runs: &[Vec<(f64, f64)>],
+    map_u: impl Fn(f64) -> f64,
+    map_y: impl Fn(f64) -> f64,
+    fill_color: Color,
+) {
+    if fill_color.a() == 0 || lower_runs.is_empty() || upper_runs.is_empty() {
+        return;
+    }
+    let mut builder = PathBuilder::fill();
+    let mut has_poly = false;
+
+    for l_run in lower_runs {
+        if l_run.len() < 2 {
+            continue;
+        }
+        let l_lo = l_run[0].0;
+        let l_hi = l_run[l_run.len() - 1].0;
+        for u_run in upper_runs {
+            if u_run.len() < 2 {
+                continue;
+            }
+            let lo = l_lo.max(u_run[0].0);
+            let hi = l_hi.min(u_run[u_run.len() - 1].0);
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                continue;
+            }
+
+            let mut us: Vec<f64> = Vec::with_capacity(l_run.len() + u_run.len() + 2);
+            us.push(lo);
+            for &(u, _) in l_run {
+                if u > lo && u < hi {
+                    us.push(u);
+                }
+            }
+            for &(u, _) in u_run {
+                if u > lo && u < hi {
+                    us.push(u);
+                }
+            }
+            us.push(hi);
+            us.sort_by(f64::total_cmp);
+            us.dedup_by(|a, b| same_x(*a, *b));
+            if us.len() < 2 {
+                continue;
+            }
+
+            let mut l_cur = 0usize;
+            let mut u_cur = 0usize;
+            let mut upper: Vec<(f64, f64)> = Vec::with_capacity(us.len());
+            let mut lower: Vec<(f64, f64)> = Vec::with_capacity(us.len());
+            for u in us {
+                let ly = eval_polyline_sorted(l_run, u, &mut l_cur);
+                let uy = eval_polyline_sorted(u_run, u, &mut u_cur);
+                let x = map_u(u);
+                let y_hi = map_y(ly.max(uy));
+                let y_lo = map_y(ly.min(uy));
+                if x.is_finite() && y_hi.is_finite() && y_lo.is_finite() {
+                    upper.push((x, y_hi));
+                    lower.push((x, y_lo));
+                } else {
+                    flush_lobe(&mut builder, &mut upper, &mut lower, &mut has_poly);
+                }
+            }
+            flush_lobe(&mut builder, &mut upper, &mut lower, &mut has_poly);
+        }
+    }
+
+    if has_poly && let Ok(path) = builder.build() {
+        window.paint_path(path, color_to_hsla(fill_color));
+    }
+}
+
 fn paint_series_stroke(
     window: &mut Window,
     runs: &[Vec<(f64, f64)>],
@@ -1203,6 +1281,25 @@ fn paint_term_structure_prepared(
                     }
                 }
 
+                // Historical range envelope bands painted behind spread fills and series strokes.
+                for band in &style.band_fills {
+                    if band.lower_idx != band.upper_idx
+                        && let (Some(Some(l_runs)), Some(Some(u_runs))) = (
+                            sampled_runs.get(band.lower_idx),
+                            sampled_runs.get(band.upper_idx),
+                        )
+                    {
+                        paint_band_fill(
+                            window,
+                            l_runs,
+                            u_runs,
+                            |u| layout.map_u(u),
+                            map_y,
+                            band.fill_color,
+                        );
+                    }
+                }
+
                 // Crossing-split spread fill between two visible series.
                 if let Some((p_idx, c_idx)) = style.spread_fill
                     && p_idx != c_idx
@@ -1470,6 +1567,41 @@ fn paint_term_structure_prepared(
                     owned_lines.push((
                         format!("{}: {}  ({delta_str})", s.name, format_value(val, style, 2)),
                         s.line.color,
+                        FontWeight::NORMAL,
+                    ));
+                }
+            }
+
+            // Explicit envelope band range readouts when configured.
+            for band in &style.band_fills {
+                if band.lower_idx != band.upper_idx
+                    && let (Some(ls), Some(us)) =
+                        (series.get(band.lower_idx), series.get(band.upper_idx))
+                    && ls.visible
+                    && us.visible
+                    && let (Some(Some(l_runs)), Some(Some(u_runs))) = (
+                        sampled_runs.get(band.lower_idx),
+                        sampled_runs.get(band.upper_idx),
+                    )
+                    && let (Some(lv), Some(uv)) = (
+                        eval_series_runs_at_u(l_runs, hover_u),
+                        eval_series_runs_at_u(u_runs, hover_u),
+                    )
+                {
+                    let lo = lv.min(uv);
+                    let hi = lv.max(uv);
+                    let band_lbl = if band.label.is_empty() {
+                        format!("{} – {}", ls.name, us.name)
+                    } else {
+                        band.label.clone()
+                    };
+                    owned_lines.push((
+                        format!(
+                            "{band_lbl}: {} – {}",
+                            format_value(lo, style, 2),
+                            format_value(hi, style, 2)
+                        ),
+                        style.axis_text_color,
                         FontWeight::NORMAL,
                     ));
                 }

@@ -671,10 +671,10 @@ mod heatmap_public_api {
 #[cfg(feature = "term-structure")]
 mod term_structure_public_api {
     use gpui_kit::{AppContext as _, TestAppContext, px, size};
-    use gpui_klinechart::LineStyle;
+    use gpui_klinechart::{Color, LineStyle};
     use gpui_klinechart_charts::{
-        CurveInterpolation, TermPoint, TermReferenceX, TermSeries, TermStructureChart,
-        TermStructureStyle, TermXAxisMode, sample_monotone_cubic,
+        CurveInterpolation, TermBandFill, TermPoint, TermReferenceX, TermSeries,
+        TermStructureChart, TermStructureStyle, TermXAxisMode, sample_monotone_cubic,
     };
 
     #[gpui_kit::test]
@@ -708,6 +708,12 @@ mod term_structure_public_api {
             .with_x_axis_mode(TermXAxisMode::Proportional)
             .with_interpolation(CurveInterpolation::MonotoneCubic)
             .with_spread_fill(0, 1)
+            .with_band_fills(vec![TermBandFill::new(
+                0,
+                1,
+                Color::from_rgb_hex(0x58a6ff).with_alpha(32),
+                "52W Range",
+            )])
             .with_reference_x(Some(TermReferenceX::new(2.0, "2Y", LineStyle::default())));
         assert!(style.validate().is_ok());
 
@@ -748,10 +754,11 @@ mod payoff_public_api {
     use gpui_klinechart::{LineStyle, TrendPalette};
     use gpui_klinechart_charts::{
         OptionPayoffChart, OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams,
-        PayoffLeg, PayoffLimit, PayoffReferenceLine, bear_put_spread, bsm_price_and_greeks,
-        bull_call_spread, compute_payoff_summary, covered_call, default_price_range,
-        expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle, long_strangle,
-        paint_option_payoff, protective_put, sample_payoff_curve, short_put,
+        PayoffLeg, PayoffLimit, PayoffPlotMetric, PayoffReferenceLine, PayoffScenarioPoint,
+        bear_put_spread, bsm_price_and_greeks, bull_call_spread, compute_payoff_summary,
+        covered_call, default_price_range, evaluate_payoff_scenarios, expiration_pnl_at,
+        iron_condor, long_butterfly, long_call, long_straddle, long_strangle, paint_option_payoff,
+        protective_put, sample_payoff_curve, short_put,
     };
 
     #[gpui_kit::test]
@@ -760,6 +767,7 @@ mod payoff_public_api {
             .with_risk_free_rate(0.04)
             .with_dividend_yield(0.01)
             .with_default_iv(0.25)
+            .with_iv_shock(0.02)
             .with_default_days_to_expiry(30.0)
             .with_eval_days_elapsed(0.0)
             .with_fee_offset(-2.0)
@@ -790,9 +798,12 @@ mod payoff_public_api {
             let s = compute_payoff_summary(&strat, &params).expect("valid strategy");
             assert!(s.spot_expiration_pnl.is_finite());
         }
-        let (call_p, _) =
+        let (call_p, call_g) =
             bsm_price_and_greeks(OptionRight::Call, 100.0, 100.0, 0.25, 0.04, 0.01, 0.25);
-        assert!(call_p > 0.0);
+        assert!(call_p > 0.0 && call_g.rho > 0.0);
+        let scenarios: Vec<PayoffScenarioPoint> =
+            evaluate_payoff_scenarios(&legs, &params, &[-0.05, 0.0, 0.05]).expect("scenarios");
+        assert_eq!(scenarios.len(), 3);
         let curve = sample_payoff_curve(&legs, &params, "T+0", 0.0, LineStyle::default())
             .expect("sampled curve");
         assert_eq!(curve.points.len(), 80);
@@ -808,6 +819,7 @@ mod payoff_public_api {
             LineStyle::default(),
         )];
         let style = OptionPayoffStyle::dark()
+            .with_plot_metric(PayoffPlotMetric::Delta)
             .with_trend_palette(TrendPalette::red_up_dark())
             .with_padding_fraction(0.1);
         assert!(style.validate().is_ok());

@@ -16,7 +16,7 @@ use super::math::{
 };
 use super::{
     OptionGreeks, OptionPayoffStyle, PayoffCurve, PayoffEvalParams, PayoffHoverInfo, PayoffLeg,
-    PayoffLimit, PayoffReferenceLine, PayoffSummary,
+    PayoffLimit, PayoffPlotMetric, PayoffReferenceLine, PayoffSummary,
 };
 use crate::render_util::{
     bounds_cache_key, color_to_hsla, format_compact_number, format_signed_pct, make_line,
@@ -236,6 +236,7 @@ pub(super) struct PayoffPreparedFrame {
     pub(super) theo_label: Option<String>,
     pub(super) theo_points: Vec<(f64, f64)>,
     pub(super) theo_greeks: Vec<OptionGreeks>,
+    pub(super) metric_points: Vec<(f64, f64)>,
     pub(super) strikes: Vec<f64>,
 }
 
@@ -322,6 +323,48 @@ fn format_pnl(pnl: f64, style: &OptionPayoffStyle) -> String {
     }
     let sign = if pnl > 0.0 { "+" } else { "-" };
     format!("{sign}{}", format_compact_number(abs))
+}
+
+fn format_greek_value(metric: PayoffPlotMetric, value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_owned();
+    }
+    match metric {
+        PayoffPlotMetric::Pnl => format_compact_number(value),
+        PayoffPlotMetric::Gamma => {
+            if value.abs() < 5e-5 {
+                "0".to_owned()
+            } else if value.abs() < 1.0 {
+                format!("{value:+.4}")
+            } else {
+                format!("{value:+.3}")
+            }
+        }
+        PayoffPlotMetric::Theta => {
+            if value.abs() < 5e-4 {
+                "0/d".to_owned()
+            } else {
+                format!("{value:+.2}/d")
+            }
+        }
+        PayoffPlotMetric::Delta | PayoffPlotMetric::Vega | PayoffPlotMetric::Rho => {
+            if value.abs() < 5e-4 {
+                "0".to_owned()
+            } else if value.abs() >= 1_000.0 {
+                let sign = if value > 0.0 { "+" } else { "-" };
+                format!("{sign}{}", format_compact_number(value.abs()))
+            } else {
+                format!("{value:+.2}")
+            }
+        }
+    }
+}
+
+fn format_y_tick(value: f64, style: &OptionPayoffStyle) -> String {
+    match style.plot_metric {
+        PayoffPlotMetric::Pnl => format_pnl(value, style),
+        other => format_greek_value(other, value),
+    }
 }
 
 fn format_limit(limit: PayoffLimit, style: &OptionPayoffStyle) -> String {
@@ -413,6 +456,7 @@ pub(super) fn interpolate_greeks(
         gamma: a.gamma + (b.gamma - a.gamma) * t,
         theta: a.theta + (b.theta - a.theta) * t,
         vega: a.vega + (b.vega - a.vega) * t,
+        rho: a.rho + (b.rho - a.rho) * t,
     })
 }
 
@@ -455,7 +499,7 @@ fn estimate_y_axis_width(
     let mut widest = Y_AXIS_MIN_WIDTH;
     let axis_hsla = color_to_hsla(style.axis_text);
     for tick in [y_min, 0.0, y_max] {
-        let lbl = format_pnl(tick, style);
+        let lbl = format_y_tick(tick, style);
         let shaped = shape_text(
             window,
             &lbl,
@@ -511,8 +555,10 @@ fn prepare_payoff_frame(
     let exp_vertices = build_expiration_vertices(legs, params, x_min, x_max);
 
     let want_theo = !legs.is_empty() && has_remaining_time(legs, params);
-    let (theo_label, theo_points, theo_greeks) = if want_theo {
-        let label = theoretical_curve_label(legs, params);
+    let need_greeks_grid =
+        !legs.is_empty() && (want_theo || style.plot_metric != PayoffPlotMetric::Pnl);
+    let (theo_label, theo_points, theo_greeks) = if need_greeks_grid {
+        let label = want_theo.then(|| theoretical_curve_label(legs, params));
         let n = params.sample_count.max(2);
         let mut pts = Vec::with_capacity(n);
         let mut gs = Vec::with_capacity(n);
@@ -523,9 +569,19 @@ fn prepare_payoff_frame(
             pts.push((x, pnl));
             gs.push(g);
         }
-        (Some(label), pts, gs)
+        (label, pts, gs)
     } else {
         (None, Vec::new(), Vec::new())
+    };
+
+    let metric_points: Vec<(f64, f64)> = if style.plot_metric == PayoffPlotMetric::Pnl {
+        Vec::new()
+    } else {
+        theo_points
+            .iter()
+            .zip(&theo_greeks)
+            .filter_map(|(&(x, _), &g)| style.plot_metric.extract_greek(g).map(|v| (x, v)))
+            .collect()
     };
 
     let mut y_lo = 0.0_f64;
@@ -537,30 +593,41 @@ fn prepare_payoff_frame(
         }
     };
 
-    if show_expiration {
-        for &(_, y) in &exp_vertices {
-            include_y(y);
-        }
-    }
-    if show_theoretical {
-        for &(_, y) in &theo_points {
-            include_y(y);
-        }
-    }
-    for curve in custom_curves {
-        if !curve.visible {
-            continue;
-        }
-        for &(x, y) in &curve.points {
-            if x >= x_min && x <= x_max {
+    if style.plot_metric == PayoffPlotMetric::Pnl {
+        if show_expiration {
+            for &(_, y) in &exp_vertices {
                 include_y(y);
             }
+        }
+        if show_theoretical && want_theo {
+            for &(_, y) in &theo_points {
+                include_y(y);
+            }
+        }
+        for curve in custom_curves {
+            if !curve.visible {
+                continue;
+            }
+            for &(x, y) in &curve.points {
+                if x >= x_min && x <= x_max {
+                    include_y(y);
+                }
+            }
+        }
+    } else {
+        for &(_, y) in &metric_points {
+            include_y(y);
         }
     }
 
     let raw_y_span = y_hi - y_lo;
-    let (y_min, y_max) = if !raw_y_span.is_finite() || raw_y_span <= 1e-6 {
-        let pad = y_hi.abs().max(y_lo.abs()).max(10.0) * 0.25;
+    let (y_min, y_max) = if !raw_y_span.is_finite() || raw_y_span <= 1e-9 {
+        let min_pad = if style.plot_metric == PayoffPlotMetric::Pnl {
+            10.0
+        } else {
+            1.0
+        };
+        let pad = y_hi.abs().max(y_lo.abs()).max(min_pad) * 0.25;
         (y_lo - pad, y_hi + pad)
     } else {
         let pad_frac = style.padding_fraction.clamp(0.0, 0.49);
@@ -600,6 +667,7 @@ fn prepare_payoff_frame(
         theo_label,
         theo_points,
         theo_greeks,
+        metric_points,
         strikes,
     }
 }
@@ -808,6 +876,7 @@ fn paint_summary_bar(
         items.push(("Γ", format!("{:+.3}", g.gamma), style.text));
         items.push(("Θ", format!("{:+.2}/d", g.theta), style.text));
         items.push(("ν", format!("{:+.2}", g.vega), style.text));
+        items.push(("ρ", format!("{:+.2}", g.rho), style.text));
     }
 
     window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
@@ -880,16 +949,26 @@ fn paint_legend_bar(
 ) -> Vec<PayoffLegendHit> {
     let mut hits = Vec::new();
     let mut entries: Vec<(String, LineStyle, bool)> = Vec::with_capacity(custom_curves.len() + 2);
-    entries.push((
-        EXPIRATION_LABEL.to_owned(),
-        style.expiration_line,
-        show_expiration,
-    ));
-    if let Some(lbl) = theo_label {
-        entries.push((lbl.to_owned(), style.theoretical_line, show_theoretical));
-    }
-    for curve in custom_curves {
-        entries.push((curve.label.clone(), curve.line, curve.visible));
+    if style.plot_metric == PayoffPlotMetric::Pnl {
+        entries.push((
+            EXPIRATION_LABEL.to_owned(),
+            style.expiration_line,
+            show_expiration,
+        ));
+        if let Some(lbl) = theo_label {
+            entries.push((lbl.to_owned(), style.theoretical_line, show_theoretical));
+        }
+        for curve in custom_curves {
+            entries.push((curve.label.clone(), curve.line, curve.visible));
+        }
+    } else {
+        let mut line = style.theoretical_line;
+        line.pattern = LinePattern::Solid;
+        let lbl = match theo_label {
+            Some(t_lbl) => format!("{} · {t_lbl}", style.plot_metric.label()),
+            None => style.plot_metric.label().to_owned(),
+        };
+        entries.push((lbl, line, true));
     }
 
     window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
@@ -1344,40 +1423,62 @@ fn paint_prepared(
                     }
                 }
 
-                // Zero-crossing split gradient fill and expiration curve stroke.
-                if show_expiration {
+                if style.plot_metric == PayoffPlotMetric::Pnl {
+                    // Zero-crossing split gradient fill and expiration curve stroke.
+                    if show_expiration {
+                        paint_zero_split_fill(
+                            window,
+                            &prepared.exp_vertices,
+                            &layout,
+                            style.profit_color,
+                            style.loss_color,
+                            style.profit_fill_alpha,
+                            style.loss_fill_alpha,
+                        );
+                        paint_polyline(
+                            window,
+                            &prepared.exp_vertices,
+                            &style.expiration_line,
+                            &layout,
+                        );
+                    }
+
+                    // Built-in BSM theoretical curve.
+                    if show_theoretical
+                        && prepared.theo_label.is_some()
+                        && !prepared.theo_points.is_empty()
+                    {
+                        paint_polyline(
+                            window,
+                            &prepared.theo_points,
+                            &style.theoretical_line,
+                            &layout,
+                        );
+                    }
+
+                    // Visible custom host-injected curves.
+                    for curve in custom_curves {
+                        if curve.visible
+                            && !curve.points.is_empty()
+                            && curve.line.validate().is_ok()
+                        {
+                            paint_polyline(window, &curve.points, &curve.line, &layout);
+                        }
+                    }
+                } else if !prepared.metric_points.is_empty() {
                     paint_zero_split_fill(
                         window,
-                        &prepared.exp_vertices,
+                        &prepared.metric_points,
                         &layout,
                         style.profit_color,
                         style.loss_color,
                         style.profit_fill_alpha,
                         style.loss_fill_alpha,
                     );
-                    paint_polyline(
-                        window,
-                        &prepared.exp_vertices,
-                        &style.expiration_line,
-                        &layout,
-                    );
-                }
-
-                // Built-in BSM theoretical curve.
-                if show_theoretical && !prepared.theo_points.is_empty() {
-                    paint_polyline(
-                        window,
-                        &prepared.theo_points,
-                        &style.theoretical_line,
-                        &layout,
-                    );
-                }
-
-                // Visible custom host-injected curves.
-                for curve in custom_curves {
-                    if curve.visible && !curve.points.is_empty() && curve.line.validate().is_ok() {
-                        paint_polyline(window, &curve.points, &curve.line, &layout);
-                    }
+                    let mut metric_line = style.theoretical_line;
+                    metric_line.pattern = LinePattern::Solid;
+                    metric_line.width = style.expiration_line.width.max(1.8);
+                    paint_polyline(window, &prepared.metric_points, &metric_line, &layout);
                 }
 
                 // Spot vertical line and top pill badge.
@@ -1405,7 +1506,8 @@ fn paint_prepared(
                 }
 
                 // Breakeven dots and bottom pill badges with horizontal collision avoidance.
-                if style.show_breakevens
+                if style.plot_metric == PayoffPlotMetric::Pnl
+                    && style.show_breakevens
                     && let Some(ref summary) = prepared.summary
                 {
                     let zero_y = layout.map_y(0.0);
@@ -1475,30 +1577,49 @@ fn paint_prepared(
                     );
                     paint_vertical_line(window, hx, py0, py0 + ph, &cross);
 
-                    if show_expiration {
-                        let ey = layout.map_y(h.expiration_pnl);
-                        let dot_color = if h.expiration_pnl >= 0.0 {
+                    if style.plot_metric == PayoffPlotMetric::Pnl {
+                        if show_expiration {
+                            let ey = layout.map_y(h.expiration_pnl);
+                            let dot_color = if h.expiration_pnl >= 0.0 {
+                                style.profit_color
+                            } else {
+                                style.loss_color
+                            };
+                            paint_dot(window, hx, ey, 4.0, dot_color, style.background, 1.5);
+                        }
+                        for (lbl, val) in &h.curve_pnls {
+                            let color = if prepared.theo_label.as_deref() == Some(lbl.as_str()) {
+                                style.theoretical_line.color
+                            } else {
+                                custom_curves
+                                    .iter()
+                                    .find(|c| c.label == *lbl)
+                                    .map_or(style.text, |c| c.line.color)
+                            };
+                            paint_dot(
+                                window,
+                                hx,
+                                layout.map_y(*val),
+                                3.5,
+                                color,
+                                style.background,
+                                1.5,
+                            );
+                        }
+                    } else if let Some(val) =
+                        h.greeks.and_then(|g| style.plot_metric.extract_greek(g))
+                    {
+                        let dot_color = if val >= 0.0 {
                             style.profit_color
                         } else {
                             style.loss_color
                         };
-                        paint_dot(window, hx, ey, 4.0, dot_color, style.background, 1.5);
-                    }
-                    for (lbl, val) in &h.curve_pnls {
-                        let color = if prepared.theo_label.as_deref() == Some(lbl.as_str()) {
-                            style.theoretical_line.color
-                        } else {
-                            custom_curves
-                                .iter()
-                                .find(|c| c.label == *lbl)
-                                .map_or(style.text, |c| c.line.color)
-                        };
                         paint_dot(
                             window,
                             hx,
-                            layout.map_y(*val),
-                            3.5,
-                            color,
+                            layout.map_y(val),
+                            4.0,
+                            dot_color,
                             style.background,
                             1.5,
                         );
@@ -1531,7 +1652,7 @@ fn paint_prepared(
                         paint_text(
                             window,
                             cx,
-                            &format_pnl(tick, style),
+                            &format_y_tick(tick, style),
                             ((px0 + pw + 6.0) as f32, ly),
                             TextAlign::Left,
                             None,
@@ -1619,38 +1740,60 @@ fn paint_prepared(
                 style.tooltip_text,
                 FontWeight::SEMIBOLD,
             ));
-            if show_expiration {
-                let exp_color = if h.expiration_pnl >= 0.0 {
+            if style.plot_metric == PayoffPlotMetric::Pnl {
+                if show_expiration {
+                    let exp_color = if h.expiration_pnl >= 0.0 {
+                        style.profit_color
+                    } else {
+                        style.loss_color
+                    };
+                    owned.push((
+                        format!("Exp P&L: {}", format_pnl(h.expiration_pnl, style)),
+                        exp_color,
+                        FontWeight::MEDIUM,
+                    ));
+                }
+                for (lbl, val) in &h.curve_pnls {
+                    let col = if prepared.theo_label.as_deref() == Some(lbl.as_str()) {
+                        style.theoretical_line.color
+                    } else {
+                        custom_curves
+                            .iter()
+                            .find(|c| c.label == *lbl)
+                            .map_or(style.tooltip_text, |c| c.line.color)
+                    };
+                    owned.push((
+                        format!("{lbl}: {}", format_pnl(*val, style)),
+                        col,
+                        FontWeight::NORMAL,
+                    ));
+                }
+            } else if let Some(val) = h.greeks.and_then(|g| style.plot_metric.extract_greek(g)) {
+                let m_color = if val >= 0.0 {
                     style.profit_color
                 } else {
                     style.loss_color
                 };
                 owned.push((
-                    format!("Exp P&L: {}", format_pnl(h.expiration_pnl, style)),
-                    exp_color,
+                    format!(
+                        "{}: {}",
+                        style.plot_metric.label(),
+                        format_greek_value(style.plot_metric, val)
+                    ),
+                    m_color,
                     FontWeight::MEDIUM,
                 ));
-            }
-            for (lbl, val) in &h.curve_pnls {
-                let col = if prepared.theo_label.as_deref() == Some(lbl.as_str()) {
-                    style.theoretical_line.color
-                } else {
-                    custom_curves
-                        .iter()
-                        .find(|c| c.label == *lbl)
-                        .map_or(style.tooltip_text, |c| c.line.color)
-                };
                 owned.push((
-                    format!("{lbl}: {}", format_pnl(*val, style)),
-                    col,
+                    format!("Exp P&L: {}", format_pnl(h.expiration_pnl, style)),
+                    style.tooltip_muted_text,
                     FontWeight::NORMAL,
                 ));
             }
             if let Some(g) = h.greeks {
                 owned.push((
                     format!(
-                        "Δ {:+.2} · Γ {:+.3} · Θ {:+.2}/d · ν {:+.2}",
-                        g.delta, g.gamma, g.theta, g.vega
+                        "Δ {:+.2} · Γ {:+.3} · Θ {:+.2}/d · ν {:+.2} · ρ {:+.2}",
+                        g.delta, g.gamma, g.theta, g.vega, g.rho
                     ),
                     style.tooltip_muted_text,
                     FontWeight::NORMAL,
@@ -1659,10 +1802,16 @@ fn paint_prepared(
             let refs: Vec<(&str, Color, FontWeight)> =
                 owned.iter().map(|(t, c, w)| (t.as_str(), *c, *w)).collect();
             let hx = layout.map_x(h.underlying_price) as f32;
-            let anchor_pnl_y = if show_expiration {
-                layout.map_y(h.expiration_pnl)
-            } else if let Some(&(_, first_val)) = h.curve_pnls.first() {
-                layout.map_y(first_val)
+            let anchor_pnl_y = if style.plot_metric == PayoffPlotMetric::Pnl {
+                if show_expiration {
+                    layout.map_y(h.expiration_pnl)
+                } else if let Some(&(_, first_val)) = h.curve_pnls.first() {
+                    layout.map_y(first_val)
+                } else {
+                    py0 + ph * 0.5
+                }
+            } else if let Some(val) = h.greeks.and_then(|g| style.plot_metric.extract_greek(g)) {
+                layout.map_y(val)
             } else {
                 py0 + ph * 0.5
             };

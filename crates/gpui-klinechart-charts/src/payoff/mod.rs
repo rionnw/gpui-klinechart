@@ -36,8 +36,8 @@ use self::paint::{
 
 pub use math::{
     bear_put_spread, bsm_price_and_greeks, bull_call_spread, compute_payoff_summary, covered_call,
-    default_price_range, expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle,
-    long_strangle, protective_put, sample_payoff_curve, short_put,
+    default_price_range, evaluate_payoff_scenarios, expiration_pnl_at, iron_condor, long_butterfly,
+    long_call, long_straddle, long_strangle, protective_put, sample_payoff_curve, short_put,
 };
 
 const DEFAULT_SAMPLE_COUNT: usize = 160;
@@ -318,6 +318,10 @@ pub struct PayoffEvalParams {
     pub dividend_yield: f64,
     /// Default implied volatility (`> 0.0`) used when a leg omits `iv`.
     pub default_iv: f64,
+    /// Additive implied volatility shock applied uniformly to `default_iv` and
+    /// every leg's optional per-leg `iv` override (for example `+0.05` for
+    /// `+5` vol points; effective leg IV is clamped to `>= 0.0`).
+    pub iv_shock: f64,
     /// Default calendar days to expiry (`> 0.0`) used when a leg omits `days_to_expiry`.
     pub default_days_to_expiry: f64,
     /// Calendar days already elapsed since entry (`>= 0.0`) for T+N simulation.
@@ -345,6 +349,7 @@ impl PayoffEvalParams {
             risk_free_rate: 0.04,
             dividend_yield: 0.0,
             default_iv: 0.25,
+            iv_shock: 0.0,
             default_days_to_expiry: 30.0,
             eval_days_elapsed: 0.0,
             fee_offset: 0.0,
@@ -371,6 +376,13 @@ impl PayoffEvalParams {
     #[must_use]
     pub const fn with_default_iv(mut self, iv: f64) -> Self {
         self.default_iv = iv;
+        self
+    }
+
+    /// Sets [`Self::iv_shock`].
+    #[must_use]
+    pub const fn with_iv_shock(mut self, iv_shock: f64) -> Self {
+        self.iv_shock = iv_shock;
         self
     }
 
@@ -431,6 +443,7 @@ impl PayoffEvalParams {
             ("risk_free_rate", self.risk_free_rate),
             ("dividend_yield", self.dividend_yield),
             ("default_iv", self.default_iv),
+            ("iv_shock", self.iv_shock),
             ("default_days_to_expiry", self.default_days_to_expiry),
             ("eval_days_elapsed", self.eval_days_elapsed),
             ("fee_offset", self.fee_offset),
@@ -559,6 +572,55 @@ pub enum PayoffLimit {
     Unlimited,
 }
 
+/// Vertical metric plotted along the Y axis of [`OptionPayoffChart`] and
+/// [`paint_option_payoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum PayoffPlotMetric {
+    /// Expiration and theoretical P&L (default).
+    #[default]
+    Pnl,
+    /// Aggregate portfolio delta (`dP&L / dS`) across underlying price.
+    Delta,
+    /// Aggregate portfolio gamma (`d²P&L / dS²`) across underlying price.
+    Gamma,
+    /// Aggregate portfolio vega (`dP&L / +1% IV`) across underlying price.
+    Vega,
+    /// Aggregate portfolio daily theta (`dP&L / day`) across underlying price.
+    Theta,
+    /// Aggregate portfolio rho (`dP&L / +1% rate`) across underlying price.
+    Rho,
+}
+
+impl PayoffPlotMetric {
+    /// Short display label used in legend chips and tooltips.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pnl => "P&L",
+            Self::Delta => "Delta (Δ)",
+            Self::Gamma => "Gamma (Γ)",
+            Self::Vega => "Vega (ν)",
+            Self::Theta => "Theta (Θ)",
+            Self::Rho => "Rho (ρ)",
+        }
+    }
+
+    /// Extracts the scalar Greek value for non-[`Self::Pnl`] metrics.
+    #[must_use]
+    pub const fn extract_greek(self, greeks: OptionGreeks) -> Option<f64> {
+        match self {
+            Self::Pnl => None,
+            Self::Delta => Some(greeks.delta),
+            Self::Gamma => Some(greeks.gamma),
+            Self::Vega => Some(greeks.vega),
+            Self::Theta => Some(greeks.theta),
+            Self::Rho => Some(greeks.rho),
+        }
+    }
+}
+
 /// Aggregate option Greeks for a portfolio at one underlying price.
 ///
 /// Units:
@@ -566,8 +628,10 @@ pub enum PayoffLimit {
 /// - `gamma`: delta change per `+1.0` underlying move
 /// - `theta`: daily time decay per calendar day (`annual_theta / 365.0`)
 /// - `vega`: price change per `+1%` (`+0.01`) implied volatility point
+/// - `rho`: price change per `+1%` (`+0.01`) risk-free interest rate shift
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct OptionGreeks {
     /// Portfolio delta (`dP&L / dS`).
@@ -578,6 +642,25 @@ pub struct OptionGreeks {
     pub theta: f64,
     /// Vega per `+1%` vol point.
     pub vega: f64,
+    /// Rho per `+1%` risk-free rate shift.
+    pub rho: f64,
+}
+
+/// Single evaluated scenario row returned by [`evaluate_payoff_scenarios`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct PayoffScenarioPoint {
+    /// Relative spot shock fraction (e.g. `-0.10` for `-10%`, `+0.05` for `+5%`).
+    pub spot_shock_pct: f64,
+    /// Shocked underlying price `(params.spot * (1.0 + spot_shock_pct)).max(0.0)`.
+    pub underlying_price: f64,
+    /// Exact expiration P&L at `underlying_price` (including `params.fee_offset`).
+    pub expiration_pnl: f64,
+    /// Theoretical BSM P&L at `underlying_price` under `params`.
+    pub theoretical_pnl: f64,
+    /// Aggregate portfolio Greeks at `underlying_price`.
+    pub greeks: OptionGreeks,
 }
 
 /// Analytical summary of a multi-leg option payoff profile.
@@ -629,6 +712,8 @@ pub struct PayoffHoverInfo {
 #[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct OptionPayoffStyle {
+    /// Active vertical metric plotted along the Y axis (`Pnl` or any Greek).
+    pub plot_metric: PayoffPlotMetric,
     /// Chart canvas background color.
     pub background: Color,
     /// Grid line color.
@@ -700,6 +785,7 @@ pub struct OptionPayoffStyle {
 impl fmt::Debug for OptionPayoffStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OptionPayoffStyle")
+            .field("plot_metric", &self.plot_metric)
             .field("background", &self.background)
             .field("grid", &self.grid)
             .field("axis_text", &self.axis_text)
@@ -744,7 +830,8 @@ impl fmt::Debug for OptionPayoffStyle {
 
 impl PartialEq for OptionPayoffStyle {
     fn eq(&self, other: &Self) -> bool {
-        self.background == other.background
+        self.plot_metric == other.plot_metric
+            && self.background == other.background
             && self.grid == other.grid
             && self.axis_text == other.axis_text
             && self.muted_text == other.muted_text
@@ -810,6 +897,7 @@ impl OptionPayoffStyle {
         };
 
         Self {
+            plot_metric: PayoffPlotMetric::Pnl,
             background: Color::from_rgb_hex(0x0d1117),
             grid: Color::from_rgb_hex(0x1c2636),
             axis_text: Color::from_rgb_hex(0x8b98ab),
@@ -869,6 +957,7 @@ impl OptionPayoffStyle {
         };
 
         Self {
+            plot_metric: PayoffPlotMetric::Pnl,
             background: Color::from_rgb_hex(0xffffff),
             grid: Color::from_rgb_hex(0xeaeef2),
             axis_text: Color::from_rgb_hex(0x57606a),
@@ -909,6 +998,13 @@ impl OptionPayoffStyle {
     pub fn with_trend_palette(mut self, palette: TrendPalette) -> Self {
         self.profit_color = palette.up;
         self.loss_color = palette.down;
+        self
+    }
+
+    /// Sets [`Self::plot_metric`] (`Pnl`, `Delta`, `Gamma`, `Vega`, `Theta`, or `Rho`).
+    #[must_use]
+    pub const fn with_plot_metric(mut self, metric: PayoffPlotMetric) -> Self {
+        self.plot_metric = metric;
         self
     }
 
@@ -1285,7 +1381,8 @@ impl OptionPayoffChart {
         cx: &mut Context<Self>,
     ) -> Result<(), ChartsError> {
         style.validate()?;
-        let layout_changed = style.font_size != self.style.font_size
+        let layout_changed = style.plot_metric != self.style.plot_metric
+            || style.font_size != self.style.font_size
             || style.small_font_size != self.style.small_font_size
             || style.font_family != self.style.font_family
             || style.padding_fraction != self.style.padding_fraction
@@ -1305,6 +1402,27 @@ impl OptionPayoffChart {
         }
         cx.notify();
         Ok(())
+    }
+
+    /// Returns the active plotted vertical metric (`Pnl` or a Greek).
+    #[must_use]
+    pub fn plot_metric(&self) -> PayoffPlotMetric {
+        self.style.plot_metric
+    }
+
+    /// Switches the plotted vertical metric (`Pnl`, `Delta`, `Gamma`, `Vega`,
+    /// `Theta`, or `Rho`), invalidating cached geometry and stale hover.
+    pub fn set_plot_metric(&mut self, metric: PayoffPlotMetric, cx: &mut Context<Self>) {
+        if self.style.plot_metric == metric {
+            return;
+        }
+        let mut next = (*self.style).clone();
+        next.plot_metric = metric;
+        self.style = Rc::new(next);
+        self.style_revision = self.style_revision.wrapping_add(1);
+        self.render_cache.borrow_mut().take();
+        self.clear_hover_without_notify();
+        cx.notify();
     }
 
     /// Returns the current analytical [`PayoffSummary`], if computable.
@@ -1678,13 +1796,107 @@ mod tests {
         assert!((cg.gamma - pg.gamma).abs() < 1e-10);
         assert!(cg.vega > 0.0 && (cg.vega - pg.vega).abs() < 1e-10);
         assert!(cg.theta < 0.0 && pg.theta < 0.0);
+        assert!(cg.rho > 0.0 && pg.rho < 0.0);
 
-        // At expiry exact intrinsic limits.
-        let (c_exp, _) =
+        // Analytical rho put-call parity: d(C - P)/dr = K * t * e^{-rt} (scaled by 0.01 per +1%).
+        let rho_parity = k * t * (-r * t).exp() * 0.01;
+        assert!(
+            ((cg.rho - pg.rho) - rho_parity).abs() < 1e-10,
+            "rho parity failed: C_rho={} P_rho={} expected_diff={rho_parity}",
+            cg.rho,
+            pg.rho
+        );
+        // Central finite-difference check on rho (within A&S 7.1.26 erf approximation tolerance).
+        let dr = 1e-4;
+        let (c_up, _) = bsm_price_and_greeks(OptionRight::Call, s, k, t, r + dr, q, iv);
+        let (c_dn, _) = bsm_price_and_greeks(OptionRight::Call, s, k, t, r - dr, q, iv);
+        let fd_rho = ((c_up - c_dn) / (2.0 * dr)) * 0.01;
+        assert!(
+            (cg.rho - fd_rho).abs() < 5e-6,
+            "call rho finite diff mismatch: analytic={} fd={fd_rho}",
+            cg.rho
+        );
+
+        // At expiry exact intrinsic limits (rho == 0).
+        let (c_exp, cg_exp) =
             bsm_price_and_greeks(OptionRight::Call, 110.0, 100.0, 0.0, 0.04, 0.0, 0.25);
-        let (p_exp, _) = bsm_price_and_greeks(OptionRight::Put, 90.0, 100.0, 0.0, 0.04, 0.0, 0.25);
+        let (p_exp, pg_exp) =
+            bsm_price_and_greeks(OptionRight::Put, 90.0, 100.0, 0.0, 0.04, 0.0, 0.25);
         assert!((c_exp - 10.0).abs() < 1e-12);
         assert!((p_exp - 10.0).abs() < 1e-12);
+        assert_eq!(cg_exp.rho, 0.0);
+        assert_eq!(pg_exp.rho, 0.0);
+
+        // Zero spot put rho limit.
+        let (_, pg_zero) = bsm_price_and_greeks(OptionRight::Put, 0.0, k, t, r, q, iv);
+        assert!((pg_zero.rho - (-k * t * (-r * t).exp() * 0.01)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn iv_shock_and_evaluate_payoff_scenarios_work_across_per_leg_overrides() {
+        let legs = vec![
+            PayoffLeg::call(100.0, 5.0, 1.0, 100.0).with_iv(0.30),
+            PayoffLeg::put(95.0, 2.5, -1.0, 100.0),
+        ];
+        let base = PayoffEvalParams::new(100.0)
+            .with_default_iv(0.25)
+            .with_default_days_to_expiry(30.0);
+        let shocked = base.clone().with_iv_shock(0.05);
+
+        // Per-leg IV override (0.30 -> 0.35) AND default IV (0.25 -> 0.30) must both shift.
+        let explicit_shifted_legs = vec![
+            PayoffLeg::call(100.0, 5.0, 1.0, 100.0).with_iv(0.35),
+            PayoffLeg::put(95.0, 2.5, -1.0, 100.0).with_iv(0.30),
+        ];
+        let s_shocked = compute_payoff_summary(&legs, &shocked).expect("shocked summary");
+        let s_explicit =
+            compute_payoff_summary(&explicit_shifted_legs, &base).expect("explicit summary");
+        assert!(
+            (s_shocked.spot_theoretical_pnl.unwrap() - s_explicit.spot_theoretical_pnl.unwrap())
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (s_shocked.spot_greeks.unwrap().rho - s_explicit.spot_greeks.unwrap().rho).abs() < 1e-9
+        );
+        // Expected-move band widens with positive iv_shock.
+        let s_base = compute_payoff_summary(&legs, &base).expect("base summary");
+        let (b_lo, b_hi) = s_base.expected_move_1sd.unwrap();
+        let (sh_lo, sh_hi) = s_shocked.expected_move_1sd.unwrap();
+        assert!(sh_hi - sh_lo > b_hi - b_lo);
+
+        // Large negative iv_shock clamps effective IV to 0.0 cleanly (no NaN/Inf).
+        let crushed = base.clone().with_iv_shock(-1.0);
+        let s_crushed = compute_payoff_summary(&legs, &crushed).expect("crushed ok");
+        assert!(s_crushed.spot_theoretical_pnl.unwrap().is_finite());
+        assert!(s_crushed.expected_move_1sd.is_none());
+
+        // Non-finite iv_shock fails validation.
+        assert!(base.clone().with_iv_shock(f64::NAN).validate().is_err());
+
+        // Batch scenario stress evaluation.
+        let shocks = [-0.10, -0.05, 0.0, 0.05, 0.10, -1.5];
+        let scenarios = evaluate_payoff_scenarios(&legs, &shocked, &shocks).expect("scenarios");
+        assert_eq!(scenarios.len(), shocks.len());
+        assert!((scenarios[0].underlying_price - 90.0).abs() < 1e-12);
+        assert!((scenarios[2].underlying_price - 100.0).abs() < 1e-12);
+        assert!(
+            (scenarios[2].theoretical_pnl - s_shocked.spot_theoretical_pnl.unwrap()).abs() < 1e-9
+        );
+        assert_eq!(scenarios[5].underlying_price, 0.0);
+        assert!(scenarios[5].theoretical_pnl.is_finite());
+
+        // Non-finite shock rejects atomically.
+        assert!(evaluate_payoff_scenarios(&legs, &base, &[0.0, f64::INFINITY]).is_err());
+
+        #[cfg(feature = "serde")]
+        {
+            // Legacy JSON without `rho` deserializes cleanly with `rho == 0.0`.
+            let legacy = r#"{"delta":0.5,"gamma":0.02,"theta":-0.1,"vega":0.15}"#;
+            let g: OptionGreeks = serde_json::from_str(legacy).expect("legacy greeks");
+            assert_eq!(g.rho, 0.0);
+            assert_eq!(g.delta, 0.5);
+        }
     }
 
     #[test]
@@ -1909,6 +2121,25 @@ mod tests {
                 "custom curve must not clamp outside its X domain: {:?}",
                 h.curve_pnls
             );
+
+            // Switching through all 6 PayoffPlotMetric tabs renders and hovers cleanly.
+            for metric in [
+                PayoffPlotMetric::Delta,
+                PayoffPlotMetric::Gamma,
+                PayoffPlotMetric::Vega,
+                PayoffPlotMetric::Theta,
+                PayoffPlotMetric::Rho,
+                PayoffPlotMetric::Pnl,
+            ] {
+                chart.update(cx, |c, cx| c.set_plot_metric(metric, cx));
+                assert_eq!(chart.read(cx).plot_metric(), metric);
+                assert!(chart.read(cx).hover_info().is_none());
+                window.render_frame(cx);
+                window.pointer_move(point(px(360.0), px(220.0)), None, cx);
+                window.render_frame(cx);
+                let h = chart.read(cx).hover_info().cloned().expect("hovered");
+                assert!(h.greeks.is_some());
+            }
 
             // Invalid style update rejects atomically.
             assert!(

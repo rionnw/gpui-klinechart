@@ -158,6 +158,41 @@ impl TermReferenceX {
     }
 }
 
+/// Translucent envelope band shaded between two [`TermSeries`] curves (for
+/// example a 30-day or 52-week historical IV low/high range).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct TermBandFill {
+    /// Index of the lower-bound series in the `series` slice.
+    pub lower_idx: usize,
+    /// Index of the upper-bound series in the `series` slice.
+    pub upper_idx: usize,
+    /// Fill color (including alpha translucency) shaded between both curves.
+    pub fill_color: Color,
+    /// Optional tooltip range caption (for example `"52W Range"`); when empty,
+    /// defaults to `"{lower.name} – {upper.name}"`.
+    pub label: String,
+}
+
+impl TermBandFill {
+    /// Creates a new [`TermBandFill`] spanning `lower_idx` and `upper_idx`.
+    #[must_use]
+    pub fn new(
+        lower_idx: usize,
+        upper_idx: usize,
+        fill_color: Color,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            lower_idx,
+            upper_idx,
+            fill_color,
+            label: label.into(),
+        }
+    }
+}
+
 /// Pointer hover snapshot snapped to a canonical X slot.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -397,6 +432,9 @@ pub struct TermStructureStyle {
     pub reference_x: Option<TermReferenceX>,
     /// Optional `(primary_idx, compare_idx)` pair filled with crossing-split spread shading.
     pub spread_fill: Option<(usize, usize)>,
+    /// Optional translucent envelope bands shaded between pairs of series
+    /// (for example 30-day / 52-week historical IV high-low ranges).
+    pub band_fills: Vec<TermBandFill>,
     /// Chart canvas background color.
     pub background: Color,
     /// Grid line and subtle plot border color.
@@ -442,6 +480,7 @@ impl std::fmt::Debug for TermStructureStyle {
             .field("interpolation", &self.interpolation)
             .field("reference_x", &self.reference_x)
             .field("spread_fill", &self.spread_fill)
+            .field("band_fills", &self.band_fills)
             .field("background", &self.background)
             .field("grid_color", &self.grid_color)
             .field("axis_text_color", &self.axis_text_color)
@@ -473,6 +512,7 @@ impl PartialEq for TermStructureStyle {
             && self.interpolation == other.interpolation
             && self.reference_x == other.reference_x
             && self.spread_fill == other.spread_fill
+            && self.band_fills == other.band_fills
             && self.background == other.background
             && self.grid_color == other.grid_color
             && self.axis_text_color == other.axis_text_color
@@ -509,6 +549,7 @@ impl TermStructureStyle {
             interpolation: CurveInterpolation::MonotoneCubic,
             reference_x: None,
             spread_fill: None,
+            band_fills: Vec::new(),
             background: Color::from_rgb_hex(0x0d1117),
             grid_color: Color::from_rgb_hex(0x1c2636),
             axis_text_color: Color::from_rgb_hex(0x8b98ab),
@@ -538,6 +579,7 @@ impl TermStructureStyle {
             interpolation: CurveInterpolation::MonotoneCubic,
             reference_x: None,
             spread_fill: None,
+            band_fills: Vec::new(),
             background: Color::from_rgb_hex(0xffffff),
             grid_color: Color::from_rgb_hex(0xeaeef2),
             axis_text_color: Color::from_rgb_hex(0x656d76),
@@ -590,6 +632,28 @@ impl TermStructureStyle {
     #[must_use]
     pub fn with_spread_fill(mut self, primary_idx: usize, compare_idx: usize) -> Self {
         self.spread_fill = Some((primary_idx, compare_idx));
+        self
+    }
+
+    /// Appends a translucent envelope band shaded between `lower_idx` and
+    /// `upper_idx` (e.g. a 30-day or 52-week historical range).
+    #[must_use]
+    pub fn with_band_fill(
+        mut self,
+        lower_idx: usize,
+        upper_idx: usize,
+        fill_color: Color,
+        label: impl Into<String>,
+    ) -> Self {
+        self.band_fills
+            .push(TermBandFill::new(lower_idx, upper_idx, fill_color, label));
+        self
+    }
+
+    /// Replaces [`Self::band_fills`].
+    #[must_use]
+    pub fn with_band_fills(mut self, band_fills: Vec<TermBandFill>) -> Self {
+        self.band_fills = band_fills;
         self
     }
 
@@ -1689,5 +1753,79 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("draw heterogeneous knot hover");
+    }
+
+    #[gpui_kit::test]
+    fn historical_band_fill_paints_normal_crossing_and_hidden_series(cx: &mut TestAppContext) {
+        let s_cur = TermSeries::new(
+            "cur",
+            "Current IV",
+            vec![
+                TermPoint::new(1.0, "30D", 20.0),
+                TermPoint::new(2.0, "60D", 18.5),
+                TermPoint::new(3.0, "90D", 19.2),
+            ],
+            line(0x58a6ff),
+        );
+        let s_lo = TermSeries::new(
+            "lo",
+            "52W Low",
+            vec![
+                TermPoint::new(1.0, "30D", 15.0),
+                TermPoint::new(2.0, "60D", 16.0),
+                TermPoint::new(3.0, "90D", 21.0), // intentionally crosses above s_hi at 90D
+            ],
+            line(0x6e7681),
+        )
+        .with_markers(false);
+        let s_hi = TermSeries::new(
+            "hi",
+            "52W High",
+            vec![
+                TermPoint::new(1.0, "30D", 28.0),
+                TermPoint::new(2.0, "60D", 26.0),
+                TermPoint::new(3.0, "90D", 19.0),
+            ],
+            line(0x6e7681),
+        )
+        .with_markers(false);
+
+        let style = TermStructureStyle::dark().with_band_fill(
+            1,
+            2,
+            Color::from_rgb_hex(0x58a6ff).with_alpha(36),
+            "52W Range",
+        );
+        assert!(style.validate().is_ok());
+        assert_eq!(style.band_fills.len(), 1);
+
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&style).expect("serialize band style");
+            let decoded: TermStructureStyle =
+                serde_json::from_str(&json).expect("deserialize band style");
+            assert_eq!(decoded.band_fills, style.band_fills);
+        }
+
+        let mut hidden_series = vec![s_cur.clone(), s_lo.clone(), s_hi.clone()];
+        hidden_series[1].visible = false;
+        let hover = TermHoverInfo::new(1, 2.0, "60D", (180.0, 110.0));
+        let cases = vec![
+            (
+                360.0,
+                220.0,
+                vec![s_cur, s_lo, s_hi],
+                style.clone(),
+                Some(hover.clone()),
+            ),
+            (360.0, 220.0, hidden_series, style, Some(hover)),
+        ];
+        let window = cx.open_window(size(px(400.0), px(500.0)), |_w, _cx| StatelessSmokeView {
+            cases,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("draw historical band fills");
     }
 }

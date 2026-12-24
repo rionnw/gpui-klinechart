@@ -4,7 +4,8 @@
 use gpui_klinechart::LineStyle;
 
 use super::{
-    OptionGreeks, OptionRight, PayoffCurve, PayoffEvalParams, PayoffLeg, PayoffLimit, PayoffSummary,
+    OptionGreeks, OptionRight, PayoffCurve, PayoffEvalParams, PayoffLeg, PayoffLimit,
+    PayoffScenarioPoint, PayoffSummary,
 };
 use crate::ChartsError;
 
@@ -111,6 +112,7 @@ pub fn expiration_pnl_at(legs: &[PayoffLeg], price: f64, fee_offset: f64) -> f64
 /// - `gamma`: delta change per `+1.0` underlying move
 /// - `theta`: daily time decay per calendar day (`annual_theta / 365.0`)
 /// - `vega`: price change per `+1%` (`+0.01`) implied volatility point
+/// - `rho`: price change per `+1%` (`+0.01`) risk-free interest rate shift
 ///
 /// Returns exact discounted intrinsic limits when `t_years <= 0.0` or
 /// `iv <= 0.0`, and guards non-positive `spot`, non-positive `strike`, and
@@ -155,6 +157,7 @@ pub fn bsm_price_and_greeks(
                         gamma: 0.0,
                         theta: 0.0,
                         vega: 0.0,
+                        rho: 0.0,
                     },
                 )
             }
@@ -174,6 +177,7 @@ pub fn bsm_price_and_greeks(
                         gamma: 0.0,
                         theta: 0.0,
                         vega: 0.0,
+                        rho: 0.0,
                     },
                 )
             }
@@ -196,6 +200,7 @@ pub fn bsm_price_and_greeks(
                     gamma: 0.0,
                     theta: 0.0,
                     vega: 0.0,
+                    rho: finite_or_zero(-strike * t_years * disc_r * 0.01),
                 },
             ),
         };
@@ -211,12 +216,12 @@ pub fn bsm_price_and_greeks(
         return match right {
             OptionRight::Call => {
                 let price = diff.max(0.0);
-                let delta = if diff > tol {
-                    disc_q
+                let (delta, rho) = if diff > tol {
+                    (disc_q, strike * t_years * disc_r * 0.01)
                 } else if diff.abs() <= tol {
-                    0.5 * disc_q
+                    (0.5 * disc_q, 0.5 * strike * t_years * disc_r * 0.01)
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
                 (
                     finite_or_zero(price),
@@ -225,17 +230,18 @@ pub fn bsm_price_and_greeks(
                         gamma: 0.0,
                         theta: 0.0,
                         vega: 0.0,
+                        rho: finite_or_zero(rho),
                     },
                 )
             }
             OptionRight::Put => {
                 let price = (-diff).max(0.0);
-                let delta = if diff < -tol {
-                    -disc_q
+                let (delta, rho) = if diff < -tol {
+                    (-disc_q, -strike * t_years * disc_r * 0.01)
                 } else if diff.abs() <= tol {
-                    -0.5 * disc_q
+                    (-0.5 * disc_q, -0.5 * strike * t_years * disc_r * 0.01)
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
                 (
                     finite_or_zero(price),
@@ -244,6 +250,7 @@ pub fn bsm_price_and_greeks(
                         gamma: 0.0,
                         theta: 0.0,
                         vega: 0.0,
+                        rho: finite_or_zero(rho),
                     },
                 )
             }
@@ -256,13 +263,14 @@ pub fn bsm_price_and_greeks(
     let nd1 = norm_cdf(d1);
     let nd2 = norm_cdf(d2);
 
-    let (price, delta, theta_annual) = match right {
+    let (price, delta, theta_annual, rho) = match right {
         OptionRight::Call => {
             let p = (spot * disc_q * nd1 - strike * disc_r * nd2).max(0.0);
             let d = disc_q * nd1;
             let th = -(spot * disc_q * pdf_d1 * iv) / (2.0 * sqrt_t) - r * strike * disc_r * nd2
                 + q * spot * disc_q * nd1;
-            (p, d, th)
+            let rh = strike * t_years * disc_r * nd2 * 0.01;
+            (p, d, th, rh)
         }
         OptionRight::Put => {
             let nmd1 = norm_cdf(-d1);
@@ -271,7 +279,8 @@ pub fn bsm_price_and_greeks(
             let d = -disc_q * nmd1;
             let th = -(spot * disc_q * pdf_d1 * iv) / (2.0 * sqrt_t) + r * strike * disc_r * nmd2
                 - q * spot * disc_q * nmd1;
-            (p, d, th)
+            let rh = -strike * t_years * disc_r * nmd2 * 0.01;
+            (p, d, th, rh)
         }
     };
 
@@ -286,6 +295,7 @@ pub fn bsm_price_and_greeks(
             gamma: finite_or_zero(gamma),
             theta: finite_or_zero(theta),
             vega: finite_or_zero(vega),
+            rho: finite_or_zero(rho),
         },
     )
 }
@@ -322,7 +332,7 @@ pub(super) fn theoretical_pnl_and_greeks_at(
                 iv,
                 days_to_expiry,
             } => {
-                let leg_iv = iv.unwrap_or(params.default_iv);
+                let leg_iv = (iv.unwrap_or(params.default_iv) + params.iv_shock).max(0.0);
                 let leg_dte = days_to_expiry.unwrap_or(params.default_days_to_expiry);
                 let rem_t = (leg_dte - elapsed).max(0.0) / DAYS_PER_YEAR;
                 let (theo, g) = bsm_price_and_greeks(
@@ -341,6 +351,7 @@ pub(super) fn theoretical_pnl_and_greeks_at(
                     greeks.gamma += finite_or_zero(g.gamma * scale);
                     greeks.theta += finite_or_zero(g.theta * scale);
                     greeks.vega += finite_or_zero(g.vega * scale);
+                    greeks.rho += finite_or_zero(g.rho * scale);
                 }
             }
             PayoffLeg::Underlying {
@@ -552,7 +563,7 @@ pub fn compute_payoff_summary(
     };
 
     let t_eff = effective_horizon_years(legs, params);
-    let iv = params.default_iv;
+    let iv = (params.default_iv + params.iv_shock).max(0.0);
     let (expected_move_1sd, expected_move_2sd, probability_of_profit) =
         if t_eff > 0.0 && iv > 0.0 && params.spot > 0.0 {
             let sigma = iv * t_eff.sqrt();
@@ -731,6 +742,57 @@ pub fn sample_payoff_curve(
         points.push((x, pnl));
     }
     Ok(PayoffCurve::new(label, points, line))
+}
+
+/// Evaluates expiration P&L, BSM theoretical P&L, and portfolio Greeks across
+/// a slice of relative underlying spot shocks (for example `[-0.10, -0.05, 0.0,
+/// 0.05, 0.10]` for `-10%` to `+10%`), applying [`PayoffEvalParams::iv_shock`],
+/// [`PayoffEvalParams::eval_days_elapsed`], and [`PayoffEvalParams::fee_offset`].
+///
+/// Shocked underlying prices are clamped to `>= 0.0`.
+///
+/// # Errors
+///
+/// Returns [`ChartsError`] if `params`, any leg, or any entry in
+/// `spot_shocks_pct` fails validation.
+pub fn evaluate_payoff_scenarios(
+    legs: &[PayoffLeg],
+    params: &PayoffEvalParams,
+    spot_shocks_pct: &[f64],
+) -> Result<Vec<PayoffScenarioPoint>, ChartsError> {
+    params.validate()?;
+    for leg in legs {
+        leg.validate()?;
+    }
+    for &shock in spot_shocks_pct {
+        if !shock.is_finite() {
+            return Err(ChartsError::InvalidFiniteValue {
+                field: "spot_shocks_pct",
+                value: shock,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(spot_shocks_pct.len());
+    for &shock in spot_shocks_pct {
+        let raw_price = params.spot * (1.0 + shock);
+        let underlying_price = if raw_price.is_finite() {
+            raw_price.max(0.0)
+        } else {
+            0.0
+        };
+        let expiration_pnl = expiration_pnl_at(legs, underlying_price, params.fee_offset);
+        let (theoretical_pnl, greeks) =
+            theoretical_pnl_and_greeks_at(legs, params, underlying_price, params.eval_days_elapsed);
+        out.push(PayoffScenarioPoint {
+            spot_shock_pct: shock,
+            underlying_price,
+            expiration_pnl,
+            theoretical_pnl,
+            greeks,
+        });
+    }
+    Ok(out)
 }
 
 /// Long single call leg.
