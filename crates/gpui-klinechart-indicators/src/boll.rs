@@ -31,6 +31,24 @@ impl Boll {
         self.multiplier
     }
 
+    /// Plot identifier for the Bollinger middle basis line (`"basis"`).
+    pub const PLOT_BASIS: &'static str = "basis";
+    /// Plot identifier for the Bollinger upper band (`"upper"`).
+    pub const PLOT_UPPER: &'static str = "upper";
+    /// Plot identifier for the Bollinger lower band (`"lower"`).
+    pub const PLOT_LOWER: &'static str = "lower";
+
+    /// Creates Bollinger Bands with `period >= 1` and finite positive
+    /// `multiplier` (commonly `2.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] or
+    /// [`IndicatorError::InvalidParameter`].
+    pub fn try_new(period: usize, multiplier: f64) -> Result<Self, IndicatorError> {
+        Self::new(period, multiplier)
+    }
+
     /// Creates Bollinger Bands with `period >= 1` and finite positive
     /// `multiplier` (commonly `2.0`).
     ///
@@ -52,9 +70,9 @@ impl Boll {
             period,
             multiplier,
             plots: [
-                IndicatorPlot::line("basis", format!("BOLL({period}) Basis")),
-                IndicatorPlot::line("upper", format!("BOLL({period}) Upper")),
-                IndicatorPlot::line("lower", format!("BOLL({period}) Lower")),
+                IndicatorPlot::line(Self::PLOT_BASIS, format!("BOLL({period}) Basis")),
+                IndicatorPlot::line(Self::PLOT_UPPER, format!("BOLL({period}) Upper")),
+                IndicatorPlot::line(Self::PLOT_LOWER, format!("BOLL({period}) Lower")),
             ],
             anchor: 0.0,
             tail_sum: 0.0,

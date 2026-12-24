@@ -91,6 +91,8 @@ pub struct SparklineStyle {
     pub total_slots: Option<usize>,
     /// Visual downsampling strategy applied per contiguous finite run.
     pub downsample: SparklineDownsample,
+    /// When `true`, draws a crisp circular marker at the final finite sample.
+    pub show_last_dot: bool,
 }
 
 impl Default for SparklineStyle {
@@ -113,6 +115,7 @@ impl SparklineStyle {
             reference_line: None,
             total_slots: None,
             downsample: SparklineDownsample::default(),
+            show_last_dot: false,
         }
     }
 
@@ -134,6 +137,7 @@ impl SparklineStyle {
             reference_line: None,
             total_slots: None,
             downsample: SparklineDownsample::default(),
+            show_last_dot: false,
         }
     }
 
@@ -209,6 +213,13 @@ impl SparklineStyle {
     #[must_use]
     pub const fn with_downsample(mut self, downsample: SparklineDownsample) -> Self {
         self.downsample = downsample;
+        self
+    }
+
+    /// Sets [`Self::show_last_dot`] to render a terminal dot at the last finite sample.
+    #[must_use]
+    pub const fn with_show_last_dot(mut self, show: bool) -> Self {
+        self.show_last_dot = show;
         self
     }
 
@@ -787,6 +798,31 @@ fn paint_sparkline_inner(
 
         if let Some(path) = stroke_path {
             window.paint_path(path, stroke_color);
+        }
+
+        if style.show_last_dot
+            && let Some((last_idx, &last_val)) =
+                values.iter().enumerate().rev().find(|(_, v)| v.is_finite())
+        {
+            let x = map_x(last_idx);
+            let y = map_y(last_val);
+            let last_dot_d = (style.line.width * 2.5)
+                .max(4.0)
+                .min(width as f32)
+                .min(height as f32);
+            if x.is_finite() && y.is_finite() && last_dot_d > 0.0 {
+                let half = f64::from(last_dot_d) * 0.5;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px((x - half) as f32), px((y - half) as f32)),
+                            size(px(last_dot_d), px(last_dot_d)),
+                        ),
+                        stroke_color,
+                    )
+                    .corner_radii(Corners::all(px(last_dot_d * 0.5))),
+                );
+            }
         }
     });
 }

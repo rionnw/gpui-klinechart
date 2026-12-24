@@ -1456,6 +1456,31 @@ fn paint_term_structure_prepared(
                     }
                 }
 
+                // Optional horizontal reference lines (e.g. 20D HV or policy target rate).
+                for ry in &style.reference_y {
+                    let ref_py = map_y(ry.y);
+                    if ref_py.is_finite() && ref_py >= py0 && ref_py <= py0 + ph {
+                        paint_horizontal_line(window, px0, px0 + pw, ref_py, &ry.line);
+                        if !ry.label.is_empty() {
+                            let badge_font = (style.label_font_size - 1.0).max(9.0);
+                            paint_pill_badge(
+                                window,
+                                cx,
+                                &ry.label,
+                                (px0 + pw) as f32 - 44.0,
+                                (ref_py as f32 - badge_font - 6.0).max(py0 as f32 + 2.0),
+                                plot,
+                                style.tooltip_bg,
+                                ry.line.color.with_alpha(185),
+                                ry.line.color,
+                                badge_font,
+                                &style.font_family,
+                                text_cache,
+                            );
+                        }
+                    }
+                }
+
                 // Paint secondary series first, first visible series last on top for crisp hierarchy.
                 let top_idx = series.iter().position(|s| s.visible);
                 let mut draw_order: Vec<usize> = (0..series.len())

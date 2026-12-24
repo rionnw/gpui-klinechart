@@ -47,6 +47,9 @@ impl ParabolicSar {
     /// Creates a Parabolic SAR indicator requiring finite positive `step` and
     /// `max_step` with `step <= max_step`.
     ///
+    /// Plot identifier for the Parabolic SAR line (`"psar"`).
+    pub const PLOT_PSAR: &'static str = "psar";
+
     /// # Errors
     ///
     /// Returns [`IndicatorError::InvalidParameter`] when `step` or `max_step`
@@ -73,7 +76,7 @@ impl ParabolicSar {
         Ok(Self {
             step,
             max_step,
-            plot: IndicatorPlot::line("psar", format!("PSAR({step},{max_step})")),
+            plot: IndicatorPlot::line(Self::PLOT_PSAR, format!("PSAR({step},{max_step})")),
             prev_state: None,
             last_state: None,
             state: SyncState::new(),

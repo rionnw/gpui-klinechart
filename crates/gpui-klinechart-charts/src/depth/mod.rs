@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div,
+    App, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -549,6 +549,13 @@ impl DepthStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Sets [`Self::volume_formatter`].
     #[must_use]
     pub fn with_volume_formatter(mut self, formatter: Option<ValueFormatter>) -> Self {
@@ -668,7 +675,34 @@ pub struct DepthChart {
     on_click: Option<DepthClickCallback>,
 }
 
+/// Native GPUI events emitted by [`DepthChart`] via [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum DepthChartEvent {
+    /// The hovered depth readout changed (`None` when leaving the plot).
+    HoverChanged(Option<DepthHoverInfo>),
+    /// A depth price point inside the plot was clicked.
+    Clicked(DepthHoverInfo),
+}
+
+impl EventEmitter<DepthChartEvent> for DepthChart {}
+
 impl DepthChart {
+    /// Creates a new [`DepthChart`] entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`DepthStyle::validate`] fails.
+    pub fn try_new(
+        bids: Vec<DepthLevel>,
+        asks: Vec<DepthLevel>,
+        style: DepthStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(bids, asks, style, cx))
+    }
+
     /// Creates a new [`DepthChart`] entity from L2 bid/ask snapshots and `style`.
     ///
     /// Accepts any `style` without calling [`DepthStyle::validate`]; if
@@ -720,7 +754,7 @@ impl DepthChart {
         self.last_layout.set(None);
         self.cache.borrow_mut().take();
         if self.hovered.take().is_some() {
-            self.fire_hover();
+            self.fire_hover(cx);
         }
         cx.notify();
     }
@@ -758,10 +792,10 @@ impl DepthChart {
             self.last_layout.set(None);
             self.cache.borrow_mut().take();
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
             }
         } else {
-            self.refresh_hover_if_active();
+            self.refresh_hover_if_active(cx);
         }
         cx.notify();
         Ok(())
@@ -797,7 +831,7 @@ impl DepthChart {
         self
     }
 
-    fn refresh_hover_if_active(&mut self) {
+    fn refresh_hover_if_active(&mut self, cx: &mut Context<Self>) {
         let prev = self.hovered;
         let next = match (self.last_abs_pos, self.last_layout.get()) {
             (Some((ax, ay)), Some(layout)) if layout.contains_plot(ax, ay) => {
@@ -807,14 +841,15 @@ impl DepthChart {
         };
         if prev != next {
             self.hovered = next;
-            self.fire_hover();
+            self.fire_hover(cx);
         }
     }
 
-    fn fire_hover(&self) {
+    fn fire_hover(&self, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(self.hovered.as_ref());
         }
+        cx.emit(DepthChartEvent::HoverChanged(self.hovered));
     }
 
     fn handle_mouse_move(
@@ -831,7 +866,7 @@ impl DepthChart {
         if !layout.contains_plot(abs_x, abs_y) {
             self.last_abs_pos = None;
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
                 cx.notify();
             }
             return;
@@ -841,7 +876,7 @@ impl DepthChart {
         let next = layout.resolve_hover(&self.curve, self.style.mirror_hover, abs_x, abs_y);
         if self.hovered != next {
             self.hovered = next;
-            self.fire_hover();
+            self.fire_hover(cx);
             cx.notify();
         }
     }
@@ -855,7 +890,7 @@ impl DepthChart {
         if !hovered {
             self.last_abs_pos = None;
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
                 cx.notify();
             }
         }
@@ -876,9 +911,11 @@ impl DepthChart {
             return;
         }
         if let Some(info) = layout.resolve_hover(&self.curve, self.style.mirror_hover, abs_x, abs_y)
-            && let Some(cb) = &self.on_click
         {
-            cb(&info);
+            if let Some(cb) = &self.on_click {
+                cb(&info);
+            }
+            cx.emit(DepthChartEvent::Clicked(info));
             cx.notify();
         }
     }
@@ -965,7 +1002,7 @@ impl Render for DepthChart {
                                 let _ = weak.update(cx, |chart, cx| {
                                     chart.last_abs_pos = None;
                                     if chart.hovered.take().is_some() {
-                                        chart.fire_hover();
+                                        chart.fire_hover(cx);
                                         cx.notify();
                                     }
                                 });

@@ -13,9 +13,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
+    App, Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 use gpui_klinechart::core::align_timestamps_to_base;
 use gpui_klinechart::{
@@ -884,6 +884,13 @@ impl EquityCurveStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Validates numeric layout parameters.
     ///
     /// # Errors
@@ -974,7 +981,34 @@ pub struct EquityCurveChart {
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
 }
 
+/// Native GPUI events emitted by [`EquityCurveChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum EquityCurveEvent {
+    /// The hovered point changed (`None` when leaving the plot or resetting).
+    HoverChanged(Option<EquityHoverState>),
+    /// The drag-to-measure range selection changed (`None` when cleared).
+    RangeSelected(Option<(EquitySelection, PeriodMetrics)>),
+}
+
+impl EventEmitter<EquityCurveEvent> for EquityCurveChart {}
+
 impl EquityCurveChart {
+    /// Creates a new interactive [`EquityCurveChart`] entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`EquityCurveStyle::validate`] fails.
+    pub fn try_new(
+        series: Vec<EquitySeries>,
+        style: EquityCurveStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(series, style, cx))
+    }
+
     /// Creates a new interactive [`EquityCurveChart`] entity.
     ///
     /// Accepts any `style` without calling [`EquityCurveStyle::validate`]; if
@@ -1087,11 +1121,17 @@ impl EquityCurveChart {
         self.drag_anchor_index = None;
         self.drag_moved = false;
         self.rebuild_cache();
-        if had_hover && let Some(cb) = &self.on_hover {
-            cb(None);
+        if had_hover {
+            if let Some(cb) = &self.on_hover {
+                cb(None);
+            }
+            cx.emit(EquityCurveEvent::HoverChanged(None));
         }
-        if had_sel && let Some(cb) = &self.on_range_select {
-            cb(None);
+        if had_sel {
+            if let Some(cb) = &self.on_range_select {
+                cb(None);
+            }
+            cx.emit(EquityCurveEvent::RangeSelected(None));
         }
         cx.notify();
     }
@@ -1121,10 +1161,13 @@ impl EquityCurveChart {
         }
         if mode_changed {
             self.rebuild_cache();
-            if self.selected_metrics != prev_metrics
-                && let Some(cb) = &self.on_range_select
-            {
-                cb(self.selected_metrics.as_ref());
+            if self.selected_metrics != prev_metrics {
+                if let Some(cb) = &self.on_range_select {
+                    cb(self.selected_metrics.as_ref());
+                }
+                cx.emit(EquityCurveEvent::RangeSelected(
+                    self.selection.zip(self.selected_metrics),
+                ));
             }
         }
         cx.notify();
@@ -1165,8 +1208,11 @@ impl EquityCurveChart {
             self.drag_anchor_index = None;
             self.drag_moved = false;
             let had_sel = self.selection.take().is_some() | self.selected_metrics.take().is_some();
-            if had_sel && let Some(cb) = &self.on_range_select {
-                cb(None);
+            if had_sel {
+                if let Some(cb) = &self.on_range_select {
+                    cb(None);
+                }
+                cx.emit(EquityCurveEvent::RangeSelected(None));
             }
         }
 
@@ -1178,6 +1224,7 @@ impl EquityCurveChart {
                     if let Some(cb) = &self.on_hover {
                         cb(None);
                     }
+                    cx.emit(EquityCurveEvent::HoverChanged(None));
                 }
                 Some(ref_idx) if Some(ref_idx) != prev_ref_idx => {
                     let pts = &self.series[ref_idx].points;
@@ -1195,6 +1242,7 @@ impl EquityCurveChart {
                         if let Some(cb) = &self.on_hover {
                             cb(self.hover.as_ref());
                         }
+                        cx.emit(EquityCurveEvent::HoverChanged(self.hover));
                     }
                 }
                 Some(_) => {}
@@ -1228,6 +1276,7 @@ impl EquityCurveChart {
             if let Some(cb) = &self.on_range_select {
                 cb(None);
             }
+            cx.emit(EquityCurveEvent::RangeSelected(None));
             cx.notify();
         }
     }
@@ -1355,6 +1404,7 @@ impl EquityCurveChart {
                 if let Some(cb) = &self.on_hover {
                     cb(None);
                 }
+                cx.emit(EquityCurveEvent::HoverChanged(None));
                 cx.notify();
             }
             return;
@@ -1367,6 +1417,7 @@ impl EquityCurveChart {
             if let Some(cb) = &self.on_hover {
                 cb(self.hover.as_ref());
             }
+            cx.emit(EquityCurveEvent::HoverChanged(self.hover));
             changed = true;
         }
 
@@ -1384,6 +1435,9 @@ impl EquityCurveChart {
                     if let Some(cb) = &self.on_range_select {
                         cb(self.selected_metrics.as_ref());
                     }
+                    cx.emit(EquityCurveEvent::RangeSelected(
+                        self.selection.zip(self.selected_metrics),
+                    ));
                     changed = true;
                 }
             } else if self.selection.take().is_some() {
@@ -1391,6 +1445,7 @@ impl EquityCurveChart {
                 if let Some(cb) = &self.on_range_select {
                     cb(None);
                 }
+                cx.emit(EquityCurveEvent::RangeSelected(None));
                 changed = true;
             }
         }
@@ -1422,6 +1477,7 @@ impl EquityCurveChart {
             if let Some(cb) = &self.on_hover {
                 cb(None);
             }
+            cx.emit(EquityCurveEvent::HoverChanged(None));
             cx.notify();
         }
     }

@@ -2069,3 +2069,44 @@ fn v02_period_one_incremental_parity() {
         }
     }
 }
+
+#[test]
+fn vwap_with_session_bucket_resets_and_matches_incremental_parity() {
+    use std::sync::Arc;
+
+    // Session flips at timestamp >= 1_000_000 (simulating an arbitrary non-UTC
+    // exchange open / DST boundary).
+    let bucket_fn = Arc::new(|ts: i64| if ts < 1_000_000 { 1 } else { 2 });
+    let mut vwap = Vwap::with_session_bucket(bucket_fn.clone());
+    assert!(vwap.has_session_bucket());
+    assert_eq!(vwap.reset_interval_ms(), None);
+
+    let mut store = BarStore::new();
+    let seq = [
+        Bar::new(900_000, 10.0, 12.0, 8.0, 10.0, 100.0).unwrap(),
+        Bar::new(960_000, 12.0, 14.0, 10.0, 12.0, 300.0).unwrap(),
+        // New session starts here -> cumulative PV & Vol must reset!
+        Bar::new(1_000_000, 20.0, 22.0, 18.0, 20.0, 50.0).unwrap(),
+        Bar::new(1_060_000, 22.0, 24.0, 20.0, 22.0, 150.0).unwrap(),
+    ];
+
+    for bar in seq {
+        store.try_append(bar).unwrap();
+        let _ = vwap.sync(&store);
+        let mut fresh = Vwap::with_session_bucket(bucket_fn.clone());
+        assert_indicator_bits_match_fresh(&store, &vwap, &mut fresh);
+    }
+
+    assert_eq!(vwap.values()[0], Some(10.0));
+    assert_eq!(vwap.values()[1], Some(11.5));
+    assert_eq!(vwap.values()[2], Some(20.0));
+    assert_eq!(vwap.values()[3], Some(21.5));
+
+    // Tail update at session boundary must preserve parity.
+    store
+        .try_upsert_last(Bar::new(1_060_000, 22.0, 26.0, 20.0, 24.0, 150.0).unwrap())
+        .unwrap();
+    assert_eq!(vwap.sync(&store), IndicatorUpdate::UpdatedLast);
+    let mut fresh = Vwap::with_session_bucket(bucket_fn);
+    assert_indicator_bits_match_fresh(&store, &vwap, &mut fresh);
+}

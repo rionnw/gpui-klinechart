@@ -15,9 +15,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div,
+    Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -689,7 +689,34 @@ pub struct AllocationChart {
     selected_id_snapshot: Option<String>,
 }
 
+/// Native GPUI events emitted by [`AllocationChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum AllocationEvent {
+    /// The hovered slice or legend row changed (`None` when leaving).
+    HoverChanged(Option<AllocationHoverInfo>),
+    /// The selected slice changed via click or [`AllocationChart::set_selected`].
+    SelectionChanged(Option<AllocationHoverInfo>),
+}
+
+impl EventEmitter<AllocationEvent> for AllocationChart {}
+
 impl AllocationChart {
+    /// Creates a new interactive allocation chart after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`AllocationStyle::validate`] fails.
+    pub fn try_new(
+        items: Vec<AllocationItem>,
+        style: AllocationStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(items, style, cx))
+    }
+
     /// Creates a new interactive allocation chart from `items` and `style`.
     ///
     /// Accepts any `style` without calling [`AllocationStyle::validate`]; if
@@ -750,11 +777,11 @@ impl AllocationChart {
             (hover_cleared, selection_cleared)
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         if selection_cleared {
             self.selected_id_snapshot = None;
-            self.fire_select(None);
+            self.fire_select(None, cx);
         }
         cx.notify();
     }
@@ -799,11 +826,11 @@ impl AllocationChart {
             (hover_cleared, selection_cleared)
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         if selection_cleared {
             self.selected_id_snapshot = None;
-            self.fire_select(None);
+            self.fire_select(None, cx);
         }
         cx.notify();
         Ok(())
@@ -879,7 +906,7 @@ impl AllocationChart {
             return;
         }
         self.selected_id_snapshot = id;
-        self.fire_select(info.as_ref());
+        self.fire_select(info.as_ref(), cx);
         cx.notify();
     }
 
@@ -902,16 +929,18 @@ impl AllocationChart {
         self
     }
 
-    fn fire_hover(&self, info: Option<&AllocationHoverInfo>) {
+    fn fire_hover(&self, info: Option<&AllocationHoverInfo>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(info);
         }
+        cx.emit(AllocationEvent::HoverChanged(info.cloned()));
     }
 
-    fn fire_select(&self, info: Option<&AllocationHoverInfo>) {
+    fn fire_select(&self, info: Option<&AllocationHoverInfo>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_select {
             cb(info);
         }
+        cx.emit(AllocationEvent::SelectionChanged(info.cloned()));
     }
 
     fn handle_mouse_move(
@@ -941,7 +970,8 @@ impl AllocationChart {
 
         if index_changed {
             self.hovered_snapshot = new_info;
-            self.fire_hover(self.hovered_snapshot.as_ref());
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -959,7 +989,7 @@ impl AllocationChart {
         }
         if self.state.borrow_mut().clear_hover() {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -995,7 +1025,7 @@ impl AllocationChart {
 
         if changed {
             self.selected_id_snapshot = next_id;
-            self.fire_select(next_info.as_ref());
+            self.fire_select(next_info.as_ref(), cx);
             cx.notify();
         }
     }
@@ -1036,7 +1066,7 @@ impl Render for AllocationChart {
                                 if chart.state.borrow().hovered_slice.is_none()
                                     && chart.hovered_snapshot.take().is_some()
                                 {
-                                    chart.fire_hover(None);
+                                    chart.fire_hover(None, cx);
                                     cx.notify();
                                 }
                             });

@@ -18,9 +18,10 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
+    App, Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window,
+    canvas, div, point, px,
 };
 use gpui_klinechart::{
     ChartRenderCache, Color, LinePattern, LineStyle, TrendPalette, ValueFormatter,
@@ -1058,6 +1059,13 @@ impl OptionPayoffStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Sets [`Self::show_breakevens`].
     #[must_use]
     pub const fn with_show_breakevens(mut self, show: bool) -> Self {
@@ -1222,7 +1230,39 @@ pub struct OptionPayoffChart {
     render_rebuild_count: Rc<Cell<usize>>,
 }
 
+/// Native GPUI events emitted by [`OptionPayoffChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum OptionPayoffEvent {
+    /// The hovered underlying price readout changed (`None` when leaving the plot).
+    HoverChanged(Option<PayoffHoverInfo>),
+}
+
+impl EventEmitter<OptionPayoffEvent> for OptionPayoffChart {}
+
 impl OptionPayoffChart {
+    /// Creates a new interactive [`OptionPayoffChart`] entity after validating
+    /// `legs`, `params`, and `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if any leg, evaluation parameter, or style
+    /// field fails validation.
+    pub fn try_new(
+        legs: Vec<PayoffLeg>,
+        params: PayoffEvalParams,
+        style: OptionPayoffStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        for leg in &legs {
+            leg.validate()?;
+        }
+        params.validate()?;
+        style.validate()?;
+        Ok(Self::new(legs, params, style, cx))
+    }
+
     /// Creates a new interactive [`OptionPayoffChart`] entity.
     ///
     /// Accepts `legs`, `params`, and `style` without failing; invalid
@@ -1275,11 +1315,12 @@ impl OptionPayoffChart {
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 
-    fn clear_hover_without_notify(&mut self) -> bool {
+    fn clear_hover_without_notify(&mut self, cx: &mut Context<Self>) -> bool {
         if self.hover.take().is_some() {
             if let Some(cb) = &self.on_hover {
                 cb(None);
             }
+            cx.emit(OptionPayoffEvent::HoverChanged(None));
             true
         } else {
             false
@@ -1287,7 +1328,7 @@ impl OptionPayoffChart {
     }
 
     fn clear_hover(&mut self, cx: &mut Context<Self>) {
-        if self.clear_hover_without_notify() {
+        if self.clear_hover_without_notify(cx) {
             cx.notify();
         }
     }
@@ -1296,7 +1337,7 @@ impl OptionPayoffChart {
     pub fn set_legs(&mut self, legs: Vec<PayoffLeg>, cx: &mut Context<Self>) {
         self.legs = Rc::from(legs);
         self.recompute_summary();
-        self.clear_hover_without_notify();
+        self.clear_hover_without_notify(cx);
         cx.notify();
     }
 
@@ -1328,7 +1369,7 @@ impl OptionPayoffChart {
         }
         self.params = Rc::new(params);
         self.recompute_summary();
-        self.clear_hover_without_notify();
+        self.clear_hover_without_notify(cx);
         cx.notify();
         Ok(())
     }
@@ -1339,7 +1380,7 @@ impl OptionPayoffChart {
         self.custom_curves = Rc::from(curves);
         self.render_cache.borrow_mut().take();
         self.data_revision = self.data_revision.wrapping_add(1);
-        self.clear_hover_without_notify();
+        self.clear_hover_without_notify(cx);
         cx.notify();
     }
 
@@ -1399,7 +1440,7 @@ impl OptionPayoffChart {
         self.style_revision = self.style_revision.wrapping_add(1);
         self.render_cache.borrow_mut().take();
         if layout_changed {
-            self.clear_hover_without_notify();
+            self.clear_hover_without_notify(cx);
         }
         cx.notify();
         Ok(())
@@ -1422,7 +1463,7 @@ impl OptionPayoffChart {
         self.style = Rc::new(next);
         self.style_revision = self.style_revision.wrapping_add(1);
         self.render_cache.borrow_mut().take();
-        self.clear_hover_without_notify();
+        self.clear_hover_without_notify(cx);
         cx.notify();
     }
 
@@ -1455,7 +1496,7 @@ impl OptionPayoffChart {
     /// strikes, breakevens, and `±1σ` expected move.
     pub fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.reset_view_internal();
-        self.clear_hover_without_notify();
+        self.clear_hover_without_notify(cx);
         cx.notify();
     }
 
@@ -1466,7 +1507,7 @@ impl OptionPayoffChart {
             self.show_expiration = !self.show_expiration;
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
-            self.clear_hover_without_notify();
+            self.clear_hover_without_notify(cx);
             cx.notify();
             return true;
         }
@@ -1480,7 +1521,7 @@ impl OptionPayoffChart {
             self.show_theoretical = !self.show_theoretical;
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
-            self.clear_hover_without_notify();
+            self.clear_hover_without_notify(cx);
             cx.notify();
             return true;
         }
@@ -1490,7 +1531,7 @@ impl OptionPayoffChart {
             self.custom_curves = Rc::from(curves);
             self.render_cache.borrow_mut().take();
             self.data_revision = self.data_revision.wrapping_add(1);
-            self.clear_hover_without_notify();
+            self.clear_hover_without_notify(cx);
             cx.notify();
             return true;
         }
@@ -1541,6 +1582,7 @@ impl OptionPayoffChart {
             if let Some(cb) = &self.on_hover {
                 cb(self.hover.as_ref());
             }
+            cx.emit(OptionPayoffEvent::HoverChanged(self.hover.clone()));
             cx.notify();
         }
     }
@@ -1655,7 +1697,7 @@ impl OptionPayoffChart {
                     drag.last_abs_x = abs_x;
                     self.drag = Some(drag);
                     if self.view_range != prev_range {
-                        self.clear_hover_without_notify();
+                        self.clear_hover_without_notify(cx);
                         cx.notify();
                     }
                 }
@@ -1726,11 +1768,23 @@ impl Render for OptionPayoffChart {
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_change))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                let dy = f64::from(event.delta.pixel_delta(px(16.0)).y);
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let dy = match event.delta {
+                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                    ScrollDelta::Lines(lines) => {
+                        let raw_lh = f32::from(window.line_height());
+                        let line_px = if raw_lh.is_finite() {
+                            raw_lh.clamp(16.0, 20.0)
+                        } else {
+                            18.0
+                        };
+                        (lines.y * line_px).clamp(-120.0, 120.0)
+                    }
+                };
                 let abs_x = f32::from(event.position.x);
-                if this.zoom_at(abs_x, dy as f32) {
-                    this.clear_hover_without_notify();
+                if this.zoom_at(abs_x, dy) {
+                    cx.stop_propagation();
+                    this.clear_hover_without_notify(cx);
                     cx.notify();
                 }
             }))

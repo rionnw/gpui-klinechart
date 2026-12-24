@@ -15,8 +15,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Window, canvas, div,
 };
 use gpui_klinechart::{
     ChartRenderCache, Color, LinePattern, LineStyle, TrendPalette, ValueFormatter,
@@ -676,7 +677,32 @@ pub struct ReturnDistributionChart {
     rebuild_count: Rc<Cell<usize>>,
 }
 
+/// Native GPUI events emitted by [`ReturnDistributionChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ReturnDistributionEvent {
+    /// The hovered histogram bin changed (`None` when leaving the plot).
+    HoverChanged(Option<DistributionHoverInfo>),
+}
+
+impl EventEmitter<ReturnDistributionEvent> for ReturnDistributionChart {}
+
 impl ReturnDistributionChart {
+    /// Creates a new [`ReturnDistributionChart`] entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`ReturnDistributionStyle::validate`] fails.
+    pub fn try_new(
+        returns: Vec<f64>,
+        style: ReturnDistributionStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(returns, style, cx))
+    }
+
     /// Creates a new [`ReturnDistributionChart`] entity with `returns` and `style`.
     ///
     /// Accepts `style` without validating so invalid styles paint a silent
@@ -710,10 +736,10 @@ impl ReturnDistributionChart {
     pub fn set_returns(&mut self, returns: Vec<f64>, cx: &mut Context<Self>) {
         self.returns = Rc::from(returns);
         self.recompute_data();
-        self.hover = None;
+        let had_hover = self.hover.take().is_some();
         self.hover_pos = None;
-        if let Some(cb) = &self.on_hover {
-            cb(None);
+        if had_hover {
+            self.fire_hover(cx);
         }
         cx.notify();
     }
@@ -780,17 +806,13 @@ impl ReturnDistributionChart {
         if data_affecting || layout_affecting {
             if self.hover.take().is_some() {
                 self.hover_pos = None;
-                if let Some(cb) = &self.on_hover {
-                    cb(None);
-                }
+                self.fire_hover(cx);
             }
         } else if let Some(h) = &self.hover {
             let updated = paint::build_hover_info(&self.data, &self.style, h.bin_index);
             if updated != self.hover {
                 self.hover = updated;
-                if let Some(cb) = &self.on_hover {
-                    cb(self.hover.as_ref());
-                }
+                self.fire_hover(cx);
             }
         }
         cx.notify();
@@ -806,12 +828,17 @@ impl ReturnDistributionChart {
         self
     }
 
+    fn fire_hover(&self, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_hover {
+            cb(self.hover.as_ref());
+        }
+        cx.emit(ReturnDistributionEvent::HoverChanged(self.hover.clone()));
+    }
+
     fn clear_hover(&mut self, cx: &mut Context<Self>) {
         if self.hover.take().is_some() {
             self.hover_pos = None;
-            if let Some(cb) = &self.on_hover {
-                cb(None);
-            }
+            self.fire_hover(cx);
             cx.notify();
         } else {
             self.hover_pos = None;
@@ -854,9 +881,7 @@ impl ReturnDistributionChart {
         if self.hover != next_hover {
             self.hover = next_hover;
             self.hover_pos = self.hover.as_ref().map(|_| (abs_x, abs_y));
-            if let Some(cb) = &self.on_hover {
-                cb(self.hover.as_ref());
-            }
+            self.fire_hover(cx);
             cx.notify();
         } else if self.hover.is_some() {
             self.hover_pos = Some((abs_x, abs_y));

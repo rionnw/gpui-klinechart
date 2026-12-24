@@ -16,11 +16,14 @@ impl Default for Volume {
 }
 
 impl Volume {
+    /// Plot identifier for the volume histogram (`"volume"`).
+    pub const PLOT_VOLUME: &'static str = "volume";
+
     /// Creates an empty volume histogram indicator.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            plot: IndicatorPlot::non_negative_histogram("volume", "Volume"),
+            plot: IndicatorPlot::non_negative_histogram(Self::PLOT_VOLUME, "Volume"),
             state: SyncState::new(),
         }
     }

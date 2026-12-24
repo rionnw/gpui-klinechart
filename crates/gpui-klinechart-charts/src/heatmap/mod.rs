@@ -14,9 +14,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div,
+    App, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -390,6 +390,13 @@ impl HeatmapStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Validates color domain and numeric layout fields.
     ///
     /// # Errors
@@ -563,6 +570,17 @@ impl HeatmapSharedState {
 type HoverCallback = Box<dyn Fn(Option<&HeatmapCellHit>)>;
 type ClickCallback = Box<dyn Fn(&HeatmapCellHit)>;
 
+/// Native GPUI events emitted by [`ReturnsHeatmapChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ReturnsHeatmapEvent {
+    /// The hovered cell changed (`None` when leaving the grid or resetting layout).
+    HoverChanged(Option<HeatmapCellHit>),
+    /// A populated cell was clicked.
+    Clicked(HeatmapCellHit),
+}
+
 /// Interactive GPUI returns heatmap entity with cached hit rectangles, hover
 /// highlighting, edge-clamped tooltips, and hover/click callbacks.
 pub struct ReturnsHeatmapChart {
@@ -575,7 +593,23 @@ pub struct ReturnsHeatmapChart {
     hovered_snapshot: Option<HeatmapCellHit>,
 }
 
+impl EventEmitter<ReturnsHeatmapEvent> for ReturnsHeatmapChart {}
+
 impl ReturnsHeatmapChart {
+    /// Creates a new interactive returns heatmap entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`HeatmapStyle::validate`] fails.
+    pub fn try_new(
+        data: ReturnsHeatmapData,
+        style: HeatmapStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(data, style, cx))
+    }
+
     /// Creates a new interactive returns heatmap entity from `data` and `style`.
     ///
     /// Accepts any `style` without calling [`HeatmapStyle::validate`]; if
@@ -613,7 +647,7 @@ impl ReturnsHeatmapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
     }
@@ -638,7 +672,7 @@ impl ReturnsHeatmapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
         Ok(())
@@ -674,10 +708,11 @@ impl ReturnsHeatmapChart {
         self
     }
 
-    fn fire_hover(&self, hit: Option<&HeatmapCellHit>) {
+    fn fire_hover(&self, hit: Option<&HeatmapCellHit>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(hit);
         }
+        cx.emit(ReturnsHeatmapEvent::HoverChanged(hit.cloned()));
     }
 
     fn handle_mouse_move(
@@ -713,8 +748,8 @@ impl ReturnsHeatmapChart {
 
         if index_changed {
             self.hovered_snapshot = new_hit;
-            let snapshot_ref = self.hovered_snapshot.as_ref();
-            self.fire_hover(snapshot_ref);
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -733,7 +768,7 @@ impl ReturnsHeatmapChart {
         let cleared = self.state.borrow_mut().clear_hover();
         if cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -748,10 +783,11 @@ impl ReturnsHeatmapChart {
             let state = self.state.borrow();
             state.hit_test_window(event.position).map(|(_, _, h)| h)
         };
-        if let Some(cell_hit) = hit
-            && let Some(cb) = &self.on_click
-        {
-            cb(&cell_hit);
+        if let Some(cell_hit) = hit {
+            if let Some(cb) = &self.on_click {
+                cb(&cell_hit);
+            }
+            cx.emit(ReturnsHeatmapEvent::Clicked(cell_hit));
             cx.notify();
         }
     }
@@ -782,7 +818,7 @@ impl Render for ReturnsHeatmapChart {
                                     if chart.state.borrow().hovered_index.is_none()
                                         && chart.hovered_snapshot.take().is_some()
                                     {
-                                        chart.fire_hover(None);
+                                        chart.fire_hover(None, cx);
                                         cx.notify();
                                     }
                                 });

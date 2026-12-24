@@ -56,6 +56,7 @@ pub mod style;
 pub use callbacks::{
     ChartEvent, ChartHitRegion, ChartPointerEvent, CrosshairCallback, KeyCallback, PointerAction,
     PointerCallback, PointerEventKind, PointerInterceptCallback, ViewportCallback,
+    ViewportChangeSource,
 };
 pub use chart::KLineChart;
 pub use error::ChartError;

@@ -364,6 +364,162 @@ impl IndicatorOverlayController {
         Ok(indicator_id)
     }
 
+    /// Replaces a registered indicator's calculation engine in-place while
+    /// preserving every mounted [`SeriesId`], [`SeriesAppearance`], visibility,
+    /// and pane placement.
+    ///
+    /// Useful when updating indicator parameters (for example changing
+    /// `Boll(20, 2.0)` to `Boll(20, 2.5)` or `Sma(20)` to `Sma(50)`) without
+    /// breaking downstream `SeriesId` bindings such as `BandFillPrimitive`.
+    ///
+    /// All existing bound `plot_id`s must be present on `indicator` with
+    /// matching [`ValueConstraint`]s and the same plot count; validation runs
+    /// atomically before mutating `chart` or controller state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorChartError::IndicatorNotFound`] when `id` is unknown,
+    /// [`IndicatorChartError::PlotNotFound`] when the replacement indicator's
+    /// plot schema does not match the existing bindings, or
+    /// [`IndicatorChartError::Chart`] if a bound series is missing or point
+    /// validation fails.
+    pub fn try_replace_indicator(
+        &mut self,
+        chart: &mut KLineChart,
+        id: IndicatorId,
+        mut indicator: Box<dyn Indicator>,
+        cx: &mut Context<KLineChart>,
+    ) -> Result<(), IndicatorChartError> {
+        if self.manager.get_by_id(id).is_none() {
+            return Err(IndicatorChartError::IndicatorNotFound { indicator_id: id });
+        }
+        let binding_indices: Vec<usize> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| (b.indicator_id == id).then_some(idx))
+            .collect();
+        for &bi in &binding_indices {
+            let sid = self.bindings[bi].series_id;
+            if !chart.has_series(sid) {
+                return Err(IndicatorChartError::Chart(ChartError::SeriesNotFound {
+                    series_id: sid,
+                }));
+            }
+        }
+        if indicator.plots().len() != binding_indices.len() {
+            let extra_plot = indicator
+                .plots()
+                .iter()
+                .find(|p| {
+                    !binding_indices
+                        .iter()
+                        .any(|&bi| self.bindings[bi].plot_id == p.id())
+                })
+                .map(|p| p.id().to_owned())
+                .or_else(|| {
+                    binding_indices
+                        .iter()
+                        .find(|&&bi| indicator.plot(&self.bindings[bi].plot_id).is_none())
+                        .map(|&bi| self.bindings[bi].plot_id.clone())
+                })
+                .unwrap_or_default();
+            return Err(IndicatorChartError::PlotNotFound {
+                indicator_id: id,
+                plot_id: extra_plot,
+            });
+        }
+        for &bi in &binding_indices {
+            let binding = &self.bindings[bi];
+            let Some(plot) = indicator.plot(&binding.plot_id) else {
+                return Err(IndicatorChartError::PlotNotFound {
+                    indicator_id: id,
+                    plot_id: binding.plot_id.clone(),
+                });
+            };
+            if plot.value_constraint() != binding.constraint {
+                return Err(IndicatorChartError::PlotNotFound {
+                    indicator_id: id,
+                    plot_id: binding.plot_id.clone(),
+                });
+            }
+        }
+
+        let scalar_main = chart.is_main_series_scalar();
+        struct ReplacementPlotOp {
+            binding_index: usize,
+            series_id: SeriesId,
+            title: String,
+            points: Vec<(i64, Option<f64>)>,
+        }
+        let (store_key, updates) = chart.with_bar_store(|store| {
+            let _ = indicator.sync(store);
+            let key = (store.generation(), store.revision(), store.len());
+            let timestamps = store.timestamps();
+            let mut ops = Vec::with_capacity(binding_indices.len());
+            for &bi in &binding_indices {
+                let binding = &self.bindings[bi];
+                let plot = indicator
+                    .plot(&binding.plot_id)
+                    .expect("plot existence pre-validated");
+                let points = if scalar_main {
+                    Vec::new()
+                } else {
+                    let len = timestamps.len().min(plot.values().len());
+                    timestamps[..len]
+                        .iter()
+                        .copied()
+                        .zip(plot.values()[..len].iter().copied())
+                        .collect()
+                };
+                ops.push(ReplacementPlotOp {
+                    binding_index: bi,
+                    series_id: binding.series_id,
+                    title: plot.title().to_owned(),
+                    points,
+                });
+            }
+            (key, ops)
+        });
+
+        // Pre-validate every replacement series payload before mutating chart.
+        for op in &updates {
+            let constraint = self.bindings[op.binding_index].constraint;
+            let mut prev_ts: Option<i64> = None;
+            for &(ts, value) in &op.points {
+                if let Some(last_timestamp) = prev_ts
+                    && ts <= last_timestamp
+                {
+                    return Err(IndicatorChartError::Chart(ChartError::Series(
+                        ValueSeriesError::OutOfOrder {
+                            timestamp: ts,
+                            last_timestamp,
+                        },
+                    )));
+                }
+                validate_sync_sample(ts, value, constraint)
+                    .map_err(|e| IndicatorChartError::Chart(ChartError::Series(e)))?;
+                prev_ts = Some(ts);
+            }
+        }
+
+        chart.batch(cx, |chart, cx| {
+            for op in &updates {
+                chart.try_replace_series_points(op.series_id, &op.points, cx)?;
+                chart.try_set_series_title(op.series_id, Some(op.title.clone()), cx)?;
+            }
+            Ok::<(), ChartError>(())
+        })?;
+
+        let _ = self.manager.replace(id, indicator);
+        for op in updates {
+            self.bindings[op.binding_index].dirty = scalar_main;
+            self.bindings[op.binding_index].last_applied =
+                if scalar_main { None } else { Some(store_key) };
+        }
+        Ok(())
+    }
+
     /// Removes `id` and all of its mounted series from `chart`.
     ///
     /// Tolerates [`ChartError::SeriesNotFound`] if the host already removed a
@@ -1528,6 +1684,93 @@ mod tests {
             assert_eq!(controller.indicator_id_for_series(basis_id), None);
             assert_eq!(controller.indicator_id_for_series(upper_id), None);
             assert_eq!(controller.indicator_id_for_series(lower_id), None);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn controller_try_replace_indicator_preserves_series_ids_style_and_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        let bars = sample_bars(30);
+        let chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+        chart.update(cx, |chart, cx| {
+            chart.try_set_bars(&bars, 0.05, cx).unwrap();
+            let mut controller = IndicatorOverlayController::new();
+            let boll_id = controller
+                .try_add_indicator(
+                    chart,
+                    Box::new(Boll::try_new(5, 2.0).unwrap()),
+                    PaneId::Main,
+                    cx,
+                )
+                .unwrap();
+
+            let basis_sid = controller.series_id(boll_id, Boll::PLOT_BASIS).unwrap();
+            let upper_sid = controller.series_id(boll_id, Boll::PLOT_UPPER).unwrap();
+            let lower_sid = controller.series_id(boll_id, Boll::PLOT_LOWER).unwrap();
+
+            // Customize appearance and visibility before replacing.
+            let mut custom_line = LineStyle::default();
+            custom_line.width = 2.5;
+            controller
+                .try_set_plot_appearance(
+                    chart,
+                    boll_id,
+                    Boll::PLOT_UPPER,
+                    SeriesStyle::Line(custom_line),
+                    cx,
+                )
+                .unwrap();
+            controller
+                .try_set_indicator_visible(chart, boll_id, false, cx)
+                .unwrap();
+
+            // Replace in-place with new period & multiplier.
+            controller
+                .try_replace_indicator(
+                    chart,
+                    boll_id,
+                    Box::new(Boll::try_new(10, 2.5).unwrap()),
+                    cx,
+                )
+                .unwrap();
+
+            // SeriesIds, custom appearance, and visibility must be preserved verbatim.
+            assert_eq!(
+                controller.series_id(boll_id, Boll::PLOT_BASIS),
+                Some(basis_sid)
+            );
+            assert_eq!(
+                controller.series_id(boll_id, Boll::PLOT_UPPER),
+                Some(upper_sid)
+            );
+            assert_eq!(
+                controller.series_id(boll_id, Boll::PLOT_LOWER),
+                Some(lower_sid)
+            );
+            assert_eq!(
+                chart.series_style(upper_sid),
+                Some(SeriesStyle::Line(custom_line))
+            );
+            assert_eq!(controller.is_indicator_visible(chart, boll_id), Some(false));
+            assert_eq!(
+                chart.series_title(basis_sid).as_deref(),
+                Some("BOLL(10) Basis")
+            );
+            assert_eq!(
+                chart.series_title(upper_sid).as_deref(),
+                Some("BOLL(10) Upper")
+            );
+
+            // Replacing with an incompatible plot schema fails atomically.
+            let err = controller
+                .try_replace_indicator(chart, boll_id, Box::new(Sma::try_new(5).unwrap()), cx)
+                .unwrap_err();
+            assert!(matches!(err, IndicatorChartError::PlotNotFound { .. }));
+            assert_eq!(
+                chart.series_title(basis_sid).as_deref(),
+                Some("BOLL(10) Basis")
+            );
         });
     }
 }

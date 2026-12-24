@@ -145,10 +145,18 @@ struct TimescaleClustersKey {
     radius_bits: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CachedTimescaleCluster {
+    primary_idx: usize,
+    anchor_x: f64,
+    cy: f64,
+    member_indices: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct CachedTimescaleClusters {
     key: Option<TimescaleClustersKey>,
-    clusters: Rc<[(usize, f64, f64, usize)]>,
+    clusters: Rc<[CachedTimescaleCluster]>,
 }
 
 /// Pane-scoped `AboveSeries` primitive for bar markers and in-plot bottom
@@ -177,7 +185,19 @@ pub struct MarksPrimitive {
     cluster_build_count: std::cell::Cell<usize>,
 }
 
+impl Default for MarksPrimitive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MarksPrimitive {
+    /// Creates an empty marks primitive targeting [`PaneId::Main`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new(PaneId::Main).expect("main pane is always valid")
+    }
+
     /// Creates an empty marks primitive targeting `pane`.
     ///
     /// # Errors
@@ -437,6 +457,43 @@ impl MarksPrimitive {
     pub fn timescale_marks(&self) -> &[TimescaleMark] {
         &self.timescale_marks
     }
+
+    /// Returns all [`TimescaleMark`]s grouped into the most recently painted
+    /// cluster containing `mark_id` (ordered by descending priority, then
+    /// descending timestamp), together with the cluster bubble's window-space
+    /// center `(anchor_x, anchor_y)`.
+    ///
+    /// Useful when a host receives [`MarkHit::Timescale`] on click or hover
+    /// and wants to anchor a custom interactive popover listing every event
+    /// merged into that bubble.
+    #[must_use]
+    pub fn timescale_cluster_for(
+        &self,
+        mark_id: &str,
+    ) -> Option<(Vec<&TimescaleMark>, (f64, f64))> {
+        let cache = self.cached_clusters.borrow();
+        for cluster in cache.clusters.iter() {
+            let contains = cluster.member_indices.iter().any(|&idx| {
+                self.timescale_marks
+                    .get(idx)
+                    .is_some_and(|m| m.id == mark_id)
+            });
+            if contains {
+                let mut members: Vec<&TimescaleMark> = cluster
+                    .member_indices
+                    .iter()
+                    .filter_map(|&idx| self.timescale_marks.get(idx))
+                    .collect();
+                members.sort_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| b.timestamp.cmp(&a.timestamp))
+                });
+                return Some((members, (cluster.anchor_x, cluster.cy)));
+            }
+        }
+        None
+    }
 }
 
 fn bar_mark_color(mark: &BarMark, ctx: &PrimitivePaintContext<'_>) -> Hsla {
@@ -514,13 +571,12 @@ fn timescale_bubble_font_size(radius: f32) -> f32 {
 }
 
 /// Projects and clusters timescale marks in screen space inside the target
-/// pane's bottom strip `(primary_mark_idx, anchor_x, cy, cluster_count)`,
-/// clustering same-bar marks into compact stacks.
+/// pane's bottom strip, clustering same-bar/nearby marks into compact stacks.
 fn visible_timescale_clusters(
     marks: &[TimescaleMark],
     radius: f64,
     ctx: &PrimitivePaintContext<'_>,
-) -> Vec<(usize, f64, f64, usize)> {
+) -> Vec<CachedTimescaleCluster> {
     let plot = ctx.plot_bounds();
     let plot_x0 = f32::from(plot.origin.x) as f64;
     let plot_y0 = f32::from(plot.origin.y) as f64;
@@ -576,22 +632,27 @@ fn visible_timescale_clusters(
             .then_with(|| marks[b.1].timestamp.cmp(&marks[a.1].timestamp))
     });
 
-    let mut clusters: Vec<(usize, f64, f64, usize)> = Vec::new();
+    let mut clusters: Vec<CachedTimescaleCluster> = Vec::new();
     for (x, idx) in projected {
         if let Some(last) = clusters.last_mut()
-            && (x - last.1).abs() < cluster_gap
+            && (x - last.anchor_x).abs() < cluster_gap
         {
-            let cur_best = &marks[last.0];
+            let cur_best = &marks[last.primary_idx];
             let cand = &marks[idx];
             if cand.priority > cur_best.priority
                 || (cand.priority == cur_best.priority && cand.timestamp > cur_best.timestamp)
             {
-                last.0 = idx;
+                last.primary_idx = idx;
             }
-            last.3 += 1;
+            last.member_indices.push(idx);
             continue;
         }
-        clusters.push((idx, x, cy, 1));
+        clusters.push(CachedTimescaleCluster {
+            primary_idx: idx,
+            anchor_x: x,
+            cy,
+            member_indices: vec![idx],
+        });
     }
     clusters
 }
@@ -619,7 +680,7 @@ impl MarksPrimitive {
         &self,
         radius: f64,
         ctx: &PrimitivePaintContext<'_>,
-    ) -> Rc<[(usize, f64, f64, usize)]> {
+    ) -> Rc<[CachedTimescaleCluster]> {
         let model = ctx.model();
         let store = model.store();
         let visible = ctx.visible_range();
@@ -660,7 +721,7 @@ impl MarksPrimitive {
         #[cfg(test)]
         self.cluster_build_count
             .set(self.cluster_build_count.get() + 1);
-        let built: Rc<[(usize, f64, f64, usize)]> = Rc::from(visible_timescale_clusters(
+        let built: Rc<[CachedTimescaleCluster]> = Rc::from(visible_timescale_clusters(
             &self.timescale_marks,
             radius,
             ctx,
@@ -865,7 +926,10 @@ impl Primitive for MarksPrimitive {
                 let font_size = timescale_bubble_font_size(self.timescale_bubble_radius);
                 let line_h = f64::from(font_size * 1.25);
 
-                for &(idx, bx, by, _count) in clusters.iter() {
+                for cluster in clusters.iter() {
+                    let idx = cluster.primary_idx;
+                    let bx = cluster.anchor_x;
+                    let by = cluster.cy;
                     if bx < plot_x0 - radius || bx > plot_x1 + radius {
                         continue;
                     }
@@ -954,7 +1018,10 @@ impl Primitive for MarksPrimitive {
                 if self.show_timescale_marks {
                     let radius = f64::from(self.timescale_bubble_radius);
                     let clusters = self.timescale_clusters_cached(radius, ctx);
-                    for &(idx, bx, by, _) in clusters.iter().rev() {
+                    for cluster in clusters.iter().rev() {
+                        let idx = cluster.primary_idx;
+                        let bx = cluster.anchor_x;
+                        let by = cluster.cy;
                         if (pt.0 - bx).hypot(pt.1 - by) <= radius + 4.0 {
                             return Some(PrimitiveHit::new(
                                 Cow::Owned(format!(
@@ -1331,17 +1398,39 @@ mod tests {
         // Updating timescale marks bumps marks_revision and invalidates cache.
         marks
             .borrow_mut()
-            .try_set_timescale_marks(vec![TimescaleMark {
-                id: "ev2".to_owned(),
-                timestamp: 2_000,
-                label: "D".to_owned(),
-                color: None,
-                tooltip: None,
-                priority: 1,
-            }])
+            .try_set_timescale_marks(vec![
+                TimescaleMark {
+                    id: "ev2".to_owned(),
+                    timestamp: 2_000,
+                    label: "D".to_owned(),
+                    color: None,
+                    tooltip: None,
+                    priority: 1,
+                },
+                TimescaleMark {
+                    id: "ev3".to_owned(),
+                    timestamp: 2_000,
+                    label: "E".to_owned(),
+                    color: None,
+                    tooltip: None,
+                    priority: 5,
+                },
+            ])
             .unwrap();
         win.update(cx, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(marks.borrow().cluster_build_count.get(), 2);
+
+        // Cluster lookup returns all marks merged into the bubble, sorted by priority desc.
+        let marks_ref = marks.borrow();
+        let (members, (ax, ay)) = marks_ref
+            .timescale_cluster_for("ev3")
+            .expect("cluster must exist after paint");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].id, "ev3");
+        assert_eq!(members[1].id, "ev2");
+        assert!(ax.is_finite() && ay.is_finite());
+        assert!(marks_ref.timescale_cluster_for("ev2").is_some());
+        assert!(marks_ref.timescale_cluster_for("missing").is_none());
     }
 }

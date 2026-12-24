@@ -70,6 +70,29 @@ impl Macd {
         self.signal_period
     }
 
+    /// Plot identifier for the MACD histogram (`"histogram"`).
+    pub const PLOT_HISTOGRAM: &'static str = "histogram";
+    /// Plot identifier for the MACD line (`"macd"`).
+    pub const PLOT_MACD: &'static str = "macd";
+    /// Plot identifier for the MACD signal line (`"signal"`).
+    pub const PLOT_SIGNAL: &'static str = "signal";
+
+    /// Creates a MACD indicator requiring `fast_period >= 1`,
+    /// `slow_period >= 1`, `signal_period >= 1`, and
+    /// `fast_period < slow_period`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] if any period is `0`, or
+    /// [`IndicatorError::InvalidParameter`] if `fast_period >= slow_period`.
+    pub fn try_new(
+        fast_period: usize,
+        slow_period: usize,
+        signal_period: usize,
+    ) -> Result<Self, IndicatorError> {
+        Self::new(fast_period, slow_period, signal_period)
+    }
+
     /// Creates a MACD indicator requiring `fast_period >= 1`,
     /// `slow_period >= 1`, `signal_period >= 1`, and
     /// `fast_period < slow_period`.
@@ -100,11 +123,14 @@ impl Macd {
             signal_period,
             plots: [
                 IndicatorPlot::histogram(
-                    "histogram",
+                    Self::PLOT_HISTOGRAM,
                     format!("MACD({fast_period},{slow_period},{signal_period}) Hist"),
                 ),
-                IndicatorPlot::line("macd", format!("MACD({fast_period},{slow_period})")),
-                IndicatorPlot::line("signal", format!("Signal({signal_period})")),
+                IndicatorPlot::line(
+                    Self::PLOT_MACD,
+                    format!("MACD({fast_period},{slow_period})"),
+                ),
+                IndicatorPlot::line(Self::PLOT_SIGNAL, format!("Signal({signal_period})")),
             ],
             prev_fast: None,
             last_fast: None,

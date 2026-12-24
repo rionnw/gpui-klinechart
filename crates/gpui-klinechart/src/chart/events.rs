@@ -297,7 +297,7 @@ impl KLineChart {
         );
         if handled {
             cx.stop_propagation();
-            self.notify_after_change(cx);
+            self.notify_after_user_change(cx);
         }
     }
 
@@ -399,7 +399,7 @@ impl KLineChart {
             state.begin_pointer_press(local, event.click_count, now)
         };
         if changed || force_notify {
-            self.notify_after_change(cx);
+            self.notify_after_user_change(cx);
         }
     }
 
@@ -696,7 +696,7 @@ impl KLineChart {
             cx.emit(ChartEvent::PointerLeft);
         }
         if changed || force_notify {
-            self.notify_after_change(cx);
+            self.notify_after_user_change(cx);
         }
     }
 
@@ -909,7 +909,7 @@ impl KLineChart {
         }
 
         if force_notify {
-            self.notify_after_change(cx);
+            self.notify_after_user_change(cx);
         }
     }
 
@@ -979,7 +979,7 @@ impl KLineChart {
             state.scroll_wheel(local, dx, dy, zoom_modifier_held)
         };
         if changed || force_notify {
-            self.notify_after_change(cx);
+            self.notify_after_user_change(cx);
         }
     }
 }

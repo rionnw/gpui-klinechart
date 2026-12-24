@@ -21,6 +21,18 @@ impl Rsi {
         self.period
     }
 
+    /// Plot identifier for the RSI line (`"rsi"`).
+    pub const PLOT_RSI: &'static str = "rsi";
+
+    /// Creates an RSI indicator with the given lookback period (must be `>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates an RSI indicator with the given lookback period (must be `>= 1`).
     ///
     /// # Errors
@@ -32,7 +44,7 @@ impl Rsi {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("rsi", format!("RSI({period})")),
+            plot: IndicatorPlot::line(Self::PLOT_RSI, format!("RSI({period})")),
             last_avg_gain: 0.0,
             last_avg_loss: 0.0,
             prev_avg_gain: 0.0,

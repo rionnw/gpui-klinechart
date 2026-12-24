@@ -5,7 +5,7 @@ mod api_panes;
 mod api_viewport;
 mod events;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::callbacks::{
     ChartEvent, CrosshairCallback, KeyCallback, PointerCallback, PointerInterceptCallback,
-    ViewportCallback,
+    ViewportCallback, ViewportChangeSource,
 };
 use crate::error::ChartError;
 use crate::options::ChartOptions;
@@ -40,6 +40,7 @@ pub struct KLineChart {
     on_key_down: Option<KeyCallback>,
     last_viewport: Option<(f64, f64)>,
     last_crosshair: Option<Option<(PaneId, i64, f64)>>,
+    pending_viewport_source: Rc<Cell<Option<ViewportChangeSource>>>,
     focus_handle: OnceCell<FocusHandle>,
     render_cache: Rc<ChartRenderCache>,
     batch_depth: u32,
@@ -72,6 +73,7 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
+            pending_viewport_source: Rc::new(Cell::new(None)),
             focus_handle: OnceCell::new(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
@@ -100,6 +102,7 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
+            pending_viewport_source: Rc::new(Cell::new(None)),
             focus_handle: OnceCell::new(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
@@ -190,7 +193,13 @@ impl KLineChart {
         result
     }
 
-    fn notify_after_change(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn notify_after_change(&mut self, cx: &mut Context<Self>) {
+        self.mark_dirty(cx, true);
+    }
+
+    pub(super) fn notify_after_user_change(&mut self, cx: &mut Context<Self>) {
+        self.pending_viewport_source
+            .set(Some(ViewportChangeSource::User));
         self.mark_dirty(cx, true);
     }
 
@@ -199,6 +208,10 @@ impl KLineChart {
             let state = self.state.borrow();
             (state.viewport_snapshot(), state.crosshair_snapshot())
         };
+        let source = self
+            .pending_viewport_source
+            .take()
+            .unwrap_or(ViewportChangeSource::Programmatic);
         if self.last_viewport != Some(viewport) {
             self.last_viewport = Some(viewport);
             if let Some(callback) = self.on_viewport_change.clone() {
@@ -207,6 +220,7 @@ impl KLineChart {
             cx.emit(ChartEvent::ViewportChanged {
                 bar_spacing: viewport.0,
                 right_offset: viewport.1,
+                source,
             });
         }
         if self.last_crosshair != Some(crosshair.clone()) {
@@ -233,6 +247,8 @@ impl Render for KLineChart {
             state.step_kinetic(now)
         };
         if kinetic_active {
+            self.pending_viewport_source
+                .set(Some(ViewportChangeSource::User));
             let entity_id = cx.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(entity_id));
         }
@@ -242,6 +258,7 @@ impl Render for KLineChart {
         let state_paint = self.state.clone();
         let render_cache_prepaint = self.render_cache.clone();
         let render_cache_paint = self.render_cache.clone();
+        let pending_viewport_source_prepaint = self.pending_viewport_source.clone();
         let entity_id = cx.entity_id();
         let weak_chart = cx.entity().downgrade();
         let focus_handle = self.focus_handle(cx);
@@ -268,6 +285,7 @@ impl Render for KLineChart {
                     move |bounds, window, _cx| {
                         let mut state = state_prepaint.borrow_mut();
                         let before = state.viewport_snapshot();
+                        let had_pending_fit = state.fit_content_pending;
                         let next_sf = f64::from(window.scale_factor().max(1.0));
                         let sf_changed = (state.scale_factor - next_sf).abs() > 1e-6;
                         state.scale_factor = next_sf;
@@ -318,6 +336,12 @@ impl Render for KLineChart {
                             }
                         }
                         if state.viewport_snapshot() != before {
+                            let src = if had_pending_fit {
+                                ViewportChangeSource::Programmatic
+                            } else {
+                                ViewportChangeSource::Resize
+                            };
+                            pending_viewport_source_prepaint.set(Some(src));
                             // `cx.notify()` invoked synchronously during draw/prepaint is wiped by
                             // GPUI's `Window::draw` (`dirty_views.clear()`), so schedule on the
                             // next frame to flush viewport listeners and repaint cleanly.

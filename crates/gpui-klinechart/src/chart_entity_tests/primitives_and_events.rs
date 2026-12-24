@@ -3091,3 +3091,116 @@ fn prepaint_viewport_change_schedules_next_frame_notify(cx: &mut TestAppContext)
         "viewport change from prepaint must survive dirty_views.clear() and flush on next frame"
     );
 }
+
+#[gpui_kit::test]
+fn viewport_change_source_distinguishes_programmatic_user_and_resize(cx: &mut TestAppContext) {
+    use crate::{ChartEvent, ViewportChangeSource};
+    use std::cell::RefCell;
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+    let sources: Rc<RefCell<Vec<ViewportChangeSource>>> = Rc::new(RefCell::new(Vec::new()));
+    let sources_sub = sources.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&chart, move |_, event: &ChartEvent, _| {
+            if let ChartEvent::ViewportChanged { source, .. } = event {
+                sources_sub.borrow_mut().push(*source);
+            }
+        })
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+        });
+        window.render_frame(cx);
+        assert!(chart.read(cx).pane_local_rect(&PaneId::Main).is_some());
+        sources.borrow_mut().clear();
+
+        // 1. Programmatic spacing change -> Programmatic.
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(24.0, cx).unwrap();
+        });
+    })
+    .expect("programmatic viewport update");
+    assert_eq!(
+        sources.borrow().as_slice(),
+        &[ViewportChangeSource::Programmatic]
+    );
+    sources.borrow_mut().clear();
+
+    // 2. User wheel zoom -> User.
+    cx.update_window(window.into(), |_, window, cx| {
+        scroll_at(window, point(px(260.0), px(150.0)), 0.0, -40.0, cx);
+    })
+    .expect("user wheel zoom");
+    assert_eq!(sources.borrow().as_slice(), &[ViewportChangeSource::User]);
+}
+
+#[gpui_kit::test]
+fn pointer_event_exposes_nearest_bar_step_and_effective_crosshair_mode(cx: &mut TestAppContext) {
+    use crate::{CrosshairMode, PointerAction, PointerEventKind};
+    use std::cell::RefCell;
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.set_crosshair_mode(CrosshairMode::MagnetWeak, cx);
+        });
+        chart
+    });
+
+    type CapturedPointerSnap = (Option<Bar>, Option<i64>, CrosshairMode);
+    let captured: Rc<RefCell<Option<CapturedPointerSnap>>> = Rc::new(RefCell::new(None));
+    let cap_cb = captured.clone();
+    chart.update(cx, |c, _| {
+        c.set_on_pointer_event(Some(Rc::new(move |ev| {
+            if ev.kind == PointerEventKind::Move {
+                *cap_cb.borrow_mut() = Some((
+                    ev.nearest_bar(),
+                    ev.inferred_bar_step_ms(),
+                    ev.effective_crosshair_mode(),
+                ));
+            }
+            PointerAction::Propagate
+        })));
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(point(px(260.0), px(150.0)), None, cx);
+    })
+    .expect("pointer nearest bar test");
+
+    let (nearest_bar, step_ms, mode) = captured
+        .borrow()
+        .expect("Move pointer event should have been captured");
+    assert!(nearest_bar.is_some());
+    assert!(step_ms.is_some_and(|s| s > 0));
+    assert_eq!(mode, CrosshairMode::MagnetWeak);
+}
+
+#[test]
+fn color_to_and_from_hsla_round_trip() {
+    use crate::Color;
+
+    let orig = Color::rgba(0x26, 0xa6, 0x9a, 0xcc);
+    let hsla: gpui_kit::Hsla = orig.into();
+    let back: Color = hsla.into();
+    assert!((i16::from(back.r()) - i16::from(orig.r())).abs() <= 1);
+    assert!((i16::from(back.g()) - i16::from(orig.g())).abs() <= 1);
+    assert!((i16::from(back.b()) - i16::from(orig.b())).abs() <= 1);
+    assert!((i16::from(back.a()) - i16::from(orig.a())).abs() <= 1);
+}

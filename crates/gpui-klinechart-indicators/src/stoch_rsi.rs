@@ -50,6 +50,11 @@ impl StochRsi {
         self.d_smooth
     }
 
+    /// Plot identifier for the `%K` line (`"k"`).
+    pub const PLOT_K: &'static str = "k";
+    /// Plot identifier for the `%D` line (`"d"`).
+    pub const PLOT_D: &'static str = "d";
+
     /// Creates a Stochastic RSI indicator with all four periods `>= 1`.
     ///
     /// # Errors
@@ -75,10 +80,10 @@ impl StochRsi {
             raw_stoch: Vec::new(),
             plots: [
                 IndicatorPlot::line(
-                    "k",
+                    Self::PLOT_K,
                     format!("StochRSI({rsi_period},{stoch_period},{k_smooth},{d_smooth}) K"),
                 ),
-                IndicatorPlot::line("d", "D"),
+                IndicatorPlot::line(Self::PLOT_D, "D"),
             ],
         })
     }

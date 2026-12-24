@@ -1,5 +1,7 @@
 //! Platform-independent colors and generic background-region styling.
 
+use gpui_kit::{Hsla, Rgba, rgba};
+
 /// RGBA color in 8-bit channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -79,5 +81,40 @@ impl Color {
     #[must_use]
     pub const fn to_rgba_u32(self) -> u32 {
         ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
+    }
+
+    /// Converts this 8-bit RGBA color into a GPUI [`Hsla`] color.
+    #[must_use]
+    pub fn to_hsla(self) -> Hsla {
+        Hsla::from(rgba(self.to_rgba_u32()))
+    }
+
+    /// Converts a GPUI [`Hsla`] color into an 8-bit RGBA [`Color`], clamping
+    /// out-of-range or non-finite channels safely.
+    #[must_use]
+    pub fn from_hsla(hsla: Hsla) -> Self {
+        let c: Rgba = hsla.into();
+        let to_u8 = |v: f32| -> u8 {
+            if v.is_finite() {
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
+            }
+        };
+        Self::rgba(to_u8(c.r), to_u8(c.g), to_u8(c.b), to_u8(c.a))
+    }
+}
+
+impl From<Color> for Hsla {
+    #[inline]
+    fn from(color: Color) -> Self {
+        color.to_hsla()
+    }
+}
+
+impl From<Hsla> for Color {
+    #[inline]
+    fn from(hsla: Hsla) -> Self {
+        Self::from_hsla(hsla)
     }
 }

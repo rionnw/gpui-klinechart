@@ -972,21 +972,27 @@ pub(super) fn vwap_value_at_anchor(
 
 /// Output sample of [`compute_anchored_vwap`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct VwapPoint {
-    pub(super) timestamp: i64,
-    pub(super) vwap: f64,
-    pub(super) std_dev: f64,
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct AnchoredVwapPoint {
+    /// Bar Unix millisecond timestamp.
+    pub timestamp: i64,
+    /// Cumulative volume-weighted average price at `timestamp`.
+    pub vwap: f64,
+    /// Volume-weighted standard deviation around `vwap` at `timestamp`.
+    pub std_dev: f64,
 }
 
 /// Computes cumulative Anchored VWAP and volume-weighted standard deviation
 /// from `anchor_timestamp` forward using numerically stable weighted Welford
 /// variance. Returns an empty `Vec` on empty store, anchor past last bar, or
 /// when all volumes are zero/non-finite.
-pub(super) fn compute_anchored_vwap(
+#[must_use]
+pub fn compute_anchored_vwap(
     store: &BarStore,
     anchor_timestamp: i64,
     source: VwapPriceSource,
-) -> Vec<VwapPoint> {
+) -> Vec<AnchoredVwapPoint> {
     let ts = store.timestamps();
     if ts.is_empty() {
         return Vec::new();
@@ -1024,7 +1030,7 @@ pub(super) fn compute_anchored_vwap(
         }
         if cum_vol > 0.0 && mean.is_finite() {
             let std_dev = (m2 / cum_vol).max(0.0).sqrt();
-            out.push(VwapPoint {
+            out.push(AnchoredVwapPoint {
                 timestamp: ts[i],
                 vwap: mean,
                 std_dev: if std_dev.is_finite() { std_dev } else { 0.0 },

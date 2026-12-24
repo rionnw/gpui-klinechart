@@ -17,6 +17,18 @@ impl Atr {
         self.period
     }
 
+    /// Plot identifier for the ATR line (`"atr"`).
+    pub const PLOT_ATR: &'static str = "atr";
+
+    /// Creates an ATR indicator with the given lookback period (must be `>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates an ATR indicator with the given lookback period (must be `>= 1`).
     ///
     /// # Errors
@@ -28,7 +40,7 @@ impl Atr {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("atr", format!("ATR({period})"))
+            plot: IndicatorPlot::line(Self::PLOT_ATR, format!("ATR({period})"))
                 .with_value_constraint(ValueConstraint::NonNegative),
             state: SyncState::new(),
         })

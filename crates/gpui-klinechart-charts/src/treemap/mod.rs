@@ -12,10 +12,10 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, Corners, Edges, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, TextAlign, Window, canvas, div, fill, point, px,
-    size,
+    App, Bounds, ContentMask, Context, Corners, Edges, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, TextAlign,
+    Window, canvas, div, fill, point, px, size,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -274,6 +274,13 @@ impl TreemapStyle {
     #[must_use]
     pub const fn with_show_tooltip(mut self, show: bool) -> Self {
         self.show_tooltip = show;
+        self
+    }
+
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
         self
     }
 
@@ -915,6 +922,18 @@ impl TreemapSharedState {
 type HoverCallback = Box<dyn Fn(Option<&TreemapTile>)>;
 type ClickCallback = Box<dyn Fn(&TreemapTile)>;
 
+/// Native GPUI events emitted by [`TreemapChart`] via [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum TreemapEvent {
+    /// The hovered tile changed (`None` when the pointer leaves or layout resets).
+    HoverChanged(Option<TreemapTile>),
+    /// A leaf tile or group header was clicked.
+    Clicked(TreemapTile),
+    /// The active drill-down group path changed.
+    DrillDownChanged(Vec<String>),
+}
+
 /// Interactive GPUI treemap entity with cached layout, hover tooltips, click
 /// callbacks, and hierarchical drill-down breadcrumbs.
 pub struct TreemapChart {
@@ -927,7 +946,23 @@ pub struct TreemapChart {
     hovered_snapshot: Option<TreemapTile>,
 }
 
+impl EventEmitter<TreemapEvent> for TreemapChart {}
+
 impl TreemapChart {
+    /// Creates a new interactive treemap entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`TreemapStyle::validate`] fails.
+    pub fn try_new(
+        nodes: Vec<TreemapNode>,
+        style: TreemapStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(nodes, style, cx))
+    }
+
     /// Creates a new interactive treemap entity from `nodes` and `style`.
     ///
     /// Accepts any `style` without calling [`TreemapStyle::validate`]; if
@@ -969,7 +1004,7 @@ impl TreemapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
     }
@@ -1001,7 +1036,7 @@ impl TreemapChart {
             }
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
         Ok(())
@@ -1053,8 +1088,10 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
         true
     }
@@ -1075,8 +1112,10 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
         true
     }
@@ -1116,15 +1155,18 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
     }
 
-    fn fire_hover(&self, tile: Option<&TreemapTile>) {
+    fn fire_hover(&self, tile: Option<&TreemapTile>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(tile);
         }
+        cx.emit(TreemapEvent::HoverChanged(tile.cloned()));
     }
 
     fn handle_mouse_move(
@@ -1160,8 +1202,8 @@ impl TreemapChart {
 
         if index_changed {
             self.hovered_snapshot = new_tile;
-            let snapshot_ref = self.hovered_snapshot.as_ref();
-            self.fire_hover(snapshot_ref);
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -1180,7 +1222,7 @@ impl TreemapChart {
         let cleared = self.state.borrow_mut().clear_hover();
         if cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -1214,14 +1256,17 @@ impl TreemapChart {
         }
         if hover_cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
+        }
+        if drilled {
+            let path = self.state.borrow().drill_path.clone();
+            cx.emit(TreemapEvent::DrillDownChanged(path));
         }
         if let Some(cb) = &self.on_click {
             cb(&clicked_tile);
         }
-        if drilled || self.on_click.is_some() {
-            cx.notify();
-        }
+        cx.emit(TreemapEvent::Clicked(clicked_tile));
+        cx.notify();
     }
 
     fn render_breadcrumbs(
@@ -1353,7 +1398,7 @@ impl Render for TreemapChart {
                                         if chart.state.borrow().hovered_index.is_none()
                                             && chart.hovered_snapshot.take().is_some()
                                         {
-                                            chart.fire_hover(None);
+                                            chart.fire_hover(None, cx);
                                             cx.notify();
                                         }
                                     });

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::{Context, Pixels, Point};
+use gpui_kit::{Bounds, Context, Pixels, Point};
 
 use crate::error::ChartError;
 use crate::layout::ChartLayoutMetrics;
@@ -238,6 +238,13 @@ impl KLineChart {
     #[must_use]
     pub fn layout_metrics(&self) -> Option<ChartLayoutMetrics> {
         self.state.borrow().layout_metrics()
+    }
+
+    /// Returns the chart-local plot rectangle for `pane`, or `None` before
+    /// layout or when `pane` does not exist.
+    #[must_use]
+    pub fn pane_local_rect(&self, pane: &PaneId) -> Option<Bounds<Pixels>> {
+        self.layout_metrics()?.pane_rect(pane)
     }
 
     /// Converts a GPUI window coordinate into chart-local coordinates relative

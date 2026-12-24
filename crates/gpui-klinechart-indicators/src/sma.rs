@@ -37,6 +37,18 @@ impl Sma {
         self.period
     }
 
+    /// Plot identifier for the SMA line (`"sma"`).
+    pub const PLOT_SMA: &'static str = "sma";
+
+    /// Creates an SMA indicator with the given lookback period (must be `>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates an SMA indicator with the given lookback period (must be `>= 1`).
     ///
     /// # Errors
@@ -48,7 +60,7 @@ impl Sma {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("sma", format!("SMA({period})")),
+            plot: IndicatorPlot::line(Self::PLOT_SMA, format!("SMA({period})")),
             tail_sum: 0.0,
             last_close: 0.0,
             updates_since_recompute: 0,
