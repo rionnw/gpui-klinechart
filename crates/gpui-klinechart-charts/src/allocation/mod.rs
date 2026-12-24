@@ -15,8 +15,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+    Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
@@ -689,7 +689,34 @@ pub struct AllocationChart {
     selected_id_snapshot: Option<String>,
 }
 
+/// Native GPUI events emitted by [`AllocationChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum AllocationEvent {
+    /// The hovered slice or legend row changed (`None` when leaving).
+    HoverChanged(Option<AllocationHoverInfo>),
+    /// The selected slice changed via click or [`AllocationChart::set_selected`].
+    SelectionChanged(Option<AllocationHoverInfo>),
+}
+
+impl EventEmitter<AllocationEvent> for AllocationChart {}
+
 impl AllocationChart {
+    /// Creates a new interactive allocation chart after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`AllocationStyle::validate`] fails.
+    pub fn try_new(
+        items: Vec<AllocationItem>,
+        style: AllocationStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(items, style, cx))
+    }
+
     /// Creates a new interactive allocation chart from `items` and `style`.
     ///
     /// Accepts any `style` without calling [`AllocationStyle::validate`]; if
@@ -750,11 +777,11 @@ impl AllocationChart {
             (hover_cleared, selection_cleared)
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         if selection_cleared {
             self.selected_id_snapshot = None;
-            self.fire_select(None);
+            self.fire_select(None, cx);
         }
         cx.notify();
     }
@@ -799,11 +826,11 @@ impl AllocationChart {
             (hover_cleared, selection_cleared)
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         if selection_cleared {
             self.selected_id_snapshot = None;
-            self.fire_select(None);
+            self.fire_select(None, cx);
         }
         cx.notify();
         Ok(())
@@ -879,7 +906,7 @@ impl AllocationChart {
             return;
         }
         self.selected_id_snapshot = id;
-        self.fire_select(info.as_ref());
+        self.fire_select(info.as_ref(), cx);
         cx.notify();
     }
 
@@ -902,34 +929,26 @@ impl AllocationChart {
         self
     }
 
-    fn fire_hover(&self, info: Option<&AllocationHoverInfo>) {
+    fn fire_hover(&self, info: Option<&AllocationHoverInfo>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(info);
         }
+        cx.emit(AllocationEvent::HoverChanged(info.cloned()));
     }
 
-    fn fire_select(&self, info: Option<&AllocationHoverInfo>) {
+    fn fire_select(&self, info: Option<&AllocationHoverInfo>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_select {
             cb(info);
         }
+        cx.emit(AllocationEvent::SelectionChanged(info.cloned()));
     }
 
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            let cleared = self.state.borrow_mut().clear_hover();
-            if cleared {
-                self.hovered_snapshot = None;
-                self.fire_hover(None);
-                cx.notify();
-            }
-            return;
-        }
-
         let (index_changed, should_notify, new_info) = {
             let mut state = self.state.borrow_mut();
             match state.hit_test_window(event.position) {
@@ -951,7 +970,8 @@ impl AllocationChart {
 
         if index_changed {
             self.hovered_snapshot = new_info;
-            self.fire_hover(self.hovered_snapshot.as_ref());
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -969,7 +989,7 @@ impl AllocationChart {
         }
         if self.state.borrow_mut().clear_hover() {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -1005,7 +1025,7 @@ impl AllocationChart {
 
         if changed {
             self.selected_id_snapshot = next_id;
-            self.fire_select(next_info.as_ref());
+            self.fire_select(next_info.as_ref(), cx);
             cx.notify();
         }
     }
@@ -1021,15 +1041,15 @@ impl Render for AllocationChart {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache = Rc::clone(&self.text_cache);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         let mut root = div()
             .id(("allocation-chart", cx.entity_id()))
             .size_full()
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_boundary))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down));
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move));
 
         if style_valid {
             root = root.bg(color_to_hsla(bg));
@@ -1037,7 +1057,7 @@ impl Render for AllocationChart {
 
         root.child(
             canvas(
-                move |bounds, window, cx| {
+                move |bounds, _window, cx| {
                     let hover_invalidated = state_prepaint.borrow_mut().ensure_layout(bounds);
                     if hover_invalidated {
                         let weak = weak_for_sync.clone();
@@ -1046,24 +1066,14 @@ impl Render for AllocationChart {
                                 if chart.state.borrow().hovered_slice.is_none()
                                     && chart.hovered_snapshot.take().is_some()
                                 {
-                                    chart.fire_hover(None);
+                                    chart.fire_hover(None, cx);
                                     cx.notify();
                                 }
                             });
                         });
                     }
-                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
                 },
-                move |bounds, hitbox, window, cx| {
-                    let weak_for_move = weak_self.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let inside = hitbox.is_hovered_at(event.position, window);
-                            let _ = weak_for_move.update(cx, |chart, cx| {
-                                chart.handle_mouse_move(event, inside, cx);
-                            });
-                        }
-                    });
+                move |bounds, (), window, cx| {
                     let state = state_paint.borrow();
                     if let Some(entry) = &state.cache {
                         let selected_slice = state.selected_slice_index();
@@ -1090,7 +1100,8 @@ impl Render for AllocationChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, px, size};
 
     fn sample_portfolio() -> Vec<AllocationItem> {
         vec![
@@ -1452,42 +1463,16 @@ mod tests {
 
         // Hover slice 0 and click to select it.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: slice_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: slice_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(slice_pt, None, cx);
+            window.pointer_down(slice_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("hover and select slice");
 
         // Hovering legend row 1 updates hover without recomputing layout.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: legend_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(legend_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover legend row");
 

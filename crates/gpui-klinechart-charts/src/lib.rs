@@ -95,54 +95,54 @@ pub use error::ChartsError;
 
 #[cfg(feature = "allocation")]
 pub use allocation::{
-    AllocationChart, AllocationHoverInfo, AllocationItem, AllocationLayout, AllocationLayoutMode,
-    AllocationSlice, AllocationStyle, compute_allocation_layout, paint_allocation,
-    paint_allocation_with_cache,
+    AllocationChart, AllocationEvent, AllocationHoverInfo, AllocationItem, AllocationLayout,
+    AllocationLayoutMode, AllocationSlice, AllocationStyle, compute_allocation_layout,
+    paint_allocation, paint_allocation_with_cache,
 };
 #[cfg(feature = "depth")]
 pub use depth::{
-    DepthChart, DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthLevel, DepthSide,
-    DepthStyle, DepthValueMode, compute_depth_curve, paint_depth_chart,
+    DepthChart, DepthChartEvent, DepthCumulativePoint, DepthCurve, DepthHoverInfo, DepthLevel,
+    DepthSide, DepthStyle, DepthValueMode, compute_depth_curve, paint_depth_chart,
 };
 #[cfg(feature = "distribution")]
 pub use distribution::{
     DistributionData, DistributionHoverInfo, DistributionOverlayMode, DistributionStats,
-    HistogramBin, ReturnDistributionChart, ReturnDistributionStyle, VarMetric,
-    compute_distribution, paint_distribution_data, paint_return_distribution,
+    HistogramBin, ReturnDistributionChart, ReturnDistributionEvent, ReturnDistributionStyle,
+    VarMetric, compute_distribution, paint_distribution_data, paint_return_distribution,
     paint_return_distribution_with_cache,
 };
 #[cfg(feature = "equity")]
 pub use equity::{
-    DrawdownSummary, EquityCurveChart, EquityCurveStyle, EquityFillMode, EquityHoverState,
-    EquityPoint, EquitySelection, EquitySeries, EquitySeriesRole, PeriodMetrics,
+    DrawdownSummary, EquityCurveChart, EquityCurveEvent, EquityCurveStyle, EquityFillMode,
+    EquityHoverState, EquityPoint, EquitySelection, EquitySeries, EquitySeriesRole, PeriodMetrics,
     compute_period_metrics, cumulative_returns_from_nav, excess_returns, paint_equity_curve,
     underwater_drawdown,
 };
 #[cfg(feature = "heatmap")]
 pub use heatmap::{
     DailyReturnCell, HeatmapCellHit, HeatmapStyle, MonthlyReturnCell, ReturnsHeatmapChart,
-    ReturnsHeatmapData, monthly_returns_from_daily, paint_returns_heatmap,
+    ReturnsHeatmapData, ReturnsHeatmapEvent, monthly_returns_from_daily, paint_returns_heatmap,
 };
 #[cfg(feature = "payoff")]
 pub use payoff::{
-    OptionGreeks, OptionPayoffChart, OptionPayoffStyle, OptionRight, PayoffCurve, PayoffEvalParams,
-    PayoffHoverInfo, PayoffLeg, PayoffLimit, PayoffPlotMetric, PayoffReferenceLine,
-    PayoffScenarioPoint, PayoffSummary, bear_put_spread, bsm_price_and_greeks, bull_call_spread,
-    compute_payoff_summary, covered_call, default_price_range, evaluate_payoff_scenarios,
-    expiration_pnl_at, iron_condor, long_butterfly, long_call, long_straddle, long_strangle,
-    paint_option_payoff, paint_option_payoff_with_cache, protective_put, sample_payoff_curve,
-    short_put,
+    OptionGreeks, OptionPayoffChart, OptionPayoffEvent, OptionPayoffStyle, OptionRight,
+    PayoffCurve, PayoffEvalParams, PayoffHoverInfo, PayoffLeg, PayoffLimit, PayoffPlotMetric,
+    PayoffReferenceLine, PayoffScenarioPoint, PayoffSummary, bear_put_spread, bsm_price_and_greeks,
+    bull_call_spread, compute_payoff_summary, covered_call, default_price_range,
+    evaluate_payoff_scenarios, expiration_pnl_at, iron_condor, long_butterfly, long_call,
+    long_straddle, long_strangle, paint_option_payoff, paint_option_payoff_with_cache,
+    protective_put, sample_payoff_curve, short_put,
 };
 #[cfg(feature = "sparkline")]
 pub use sparkline::{Sparkline, SparklineDownsample, SparklineStyle, paint_sparkline, sparkline};
 #[cfg(feature = "term-structure")]
 pub use term_structure::{
-    CurveInterpolation, TermBandFill, TermHoverInfo, TermPoint, TermReferenceX, TermSeries,
-    TermStructureChart, TermStructureStyle, TermXAxisMode, paint_term_structure,
-    sample_monotone_cubic,
+    CurveInterpolation, TermBandFill, TermHoverInfo, TermPoint, TermReferenceX, TermReferenceY,
+    TermSeries, TermStructureChart, TermStructureEvent, TermStructureStyle, TermXAxisMode,
+    paint_term_structure, sample_monotone_cubic,
 };
 #[cfg(feature = "treemap")]
 pub use treemap::{
-    TreemapChart, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, TreemapTile,
+    TreemapChart, TreemapEvent, TreemapLayout, TreemapNode, TreemapRect, TreemapStyle, TreemapTile,
     compute_treemap_layout, paint_treemap, paint_treemap_with_cache,
 };

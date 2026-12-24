@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{KeyDownEvent, Modifiers, MouseButton, Pixels, Point};
-use gpui_klinechart_core::{TimeProjection, ValueProjection};
+use gpui_klinechart_core::{Bar, TimeProjection, ValueProjection};
 
 use crate::layout::timestamp_to_screen_x_in_slice;
+use crate::options::CrosshairMode;
 use crate::pane::PaneId;
 use crate::primitive::{PrimitiveHit, PrimitiveId};
 
@@ -137,6 +138,9 @@ pub struct ChartPointerEvent {
     pub(crate) time_projection: Option<TimeProjection>,
     pub(crate) container_origin_x: Option<f64>,
     pub(crate) view_timestamps: Option<CachedViewTimestamps>,
+    pub(crate) nearest_bar: Option<Bar>,
+    pub(crate) inferred_bar_step_ms: Option<i64>,
+    pub(crate) effective_crosshair_mode: CrosshairMode,
 }
 
 impl fmt::Debug for ChartPointerEvent {
@@ -220,6 +224,32 @@ impl ChartPointerEvent {
     pub fn time_to_local_x(&self, timestamp: i64) -> Option<f64> {
         Some(self.time_to_x(timestamp)? - self.container_origin_x?)
     }
+
+    /// Returns the nearest visible view [`Bar`] under this pointer event's
+    /// horizontal position, or `None` when the chart is empty, before layout,
+    /// or in pure scalar main-series mode.
+    ///
+    /// Allows overlays and drawing helpers (such as magnet snapping) to inspect
+    /// OHLC prices directly from the event without mirroring a duplicate
+    /// `BarStore`.
+    #[must_use]
+    pub const fn nearest_bar(&self) -> Option<Bar> {
+        self.nearest_bar
+    }
+
+    /// Returns the inferred bar interval step in Unix milliseconds derived from
+    /// the active view timeline, if at least two bars are present.
+    #[must_use]
+    pub const fn inferred_bar_step_ms(&self) -> Option<i64> {
+        self.inferred_bar_step_ms
+    }
+
+    /// Returns the effective [`CrosshairMode`] active when this event was
+    /// generated (after applying any temporary platform secondary-key magnet).
+    #[must_use]
+    pub const fn effective_crosshair_mode(&self) -> CrosshairMode {
+        self.effective_crosshair_mode
+    }
 }
 
 /// Primary pointer/scroll interceptor invoked before built-in chart pan/zoom
@@ -238,6 +268,25 @@ pub type PointerCallback = Rc<dyn Fn(&ChartPointerEvent)>;
 /// event propagate without repainting.
 pub type KeyCallback = Rc<dyn Fn(&KeyDownEvent) -> bool>;
 
+/// Origin of a horizontal viewport change emitted in
+/// [`ChartEvent::ViewportChanged`].
+///
+/// Hosts implementing multi-chart viewport sync or viewport persistence can
+/// filter on [`Self::User`] to ignore echoed programmatic updates and layout
+/// resizes without external recursion-depth counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ViewportChangeSource {
+    /// Initiated by direct user input (drag pan, wheel zoom, double-click
+    /// reset, keyboard navigation, or kinetic coasting).
+    User,
+    /// Initiated by a host programmatic API call (`try_set_logical_range`,
+    /// `try_set_visible_time_range`, `fit_content`, `try_set_bars`, etc.).
+    Programmatic,
+    /// Caused by container layout or resize during prepaint.
+    Resize,
+}
+
 /// Native GPUI events emitted by [`crate::KLineChart`] via
 /// [`gpui_kit::EventEmitter`].
 ///
@@ -253,6 +302,8 @@ pub enum ChartEvent {
         bar_spacing: f64,
         /// Right offset in bar slots past the latest bar.
         right_offset: f64,
+        /// Origin of this viewport change.
+        source: ViewportChangeSource,
     },
     /// The local crosshair snapshot changed (never emitted by
     /// `set_external_crosshair` or `try_set_pinned_crosshair`).

@@ -70,7 +70,19 @@ pub struct BandFillPrimitive {
     entries: Vec<BandFillEntry>,
 }
 
+impl Default for BandFillPrimitive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BandFillPrimitive {
+    /// Creates an empty band fill overlay targeting [`PaneId::Main`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new(PaneId::Main).expect("main pane is always valid")
+    }
+
     /// Creates an empty band fill overlay targeting `pane`.
     ///
     /// # Errors

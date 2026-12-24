@@ -33,6 +33,9 @@ impl WilliamsR {
         self.period
     }
 
+    /// Plot identifier for the Williams %R line (`"wr"`).
+    pub const PLOT_WR: &'static str = "wr";
+
     /// Creates a Williams %R indicator with `period >= 1`.
     ///
     /// # Errors
@@ -44,7 +47,7 @@ impl WilliamsR {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("wr", format!("%R({period})")),
+            plot: IndicatorPlot::line(Self::PLOT_WR, format!("%R({period})")),
             deque: VecDeque::new(),
             hi_buf: Vec::new(),
             lo_buf: Vec::new(),

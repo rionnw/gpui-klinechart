@@ -12,6 +12,7 @@ pub use controller::{
     DrawingTool, MagnetMode, ShapeInteractionOutcome, ShapesInteractionHelper,
     snap_anchor_to_store, snap_anchor_to_store_weak,
 };
+pub use geometry::{AnchoredVwapPoint, compute_anchored_vwap};
 pub use types::{
     MarqueeSelection, MeasureOverlay, ShapeAnchor, ShapeEntity, ShapeHit, ShapeKind, ShapeStyle,
     VwapPriceSource,
@@ -91,7 +92,19 @@ impl fmt::Debug for ShapesPrimitive {
     }
 }
 
+impl Default for ShapesPrimitive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ShapesPrimitive {
+    /// Creates an empty shapes collection targeting [`PaneId::Main`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new(PaneId::Main).expect("main pane is always valid")
+    }
+
     /// Creates an empty shapes collection targeting `pane`.
     ///
     /// # Errors

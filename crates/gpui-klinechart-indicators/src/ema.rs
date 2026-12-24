@@ -36,6 +36,18 @@ impl Ema {
         self.period
     }
 
+    /// Plot identifier for the EMA line (`"ema"`).
+    pub const PLOT_EMA: &'static str = "ema";
+
+    /// Creates an EMA indicator with the given lookback period (must be `>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates an EMA indicator with the given lookback period (must be `>= 1`).
     ///
     /// # Errors
@@ -47,7 +59,7 @@ impl Ema {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("ema", format!("EMA({period})")),
+            plot: IndicatorPlot::line(Self::PLOT_EMA, format!("EMA({period})")),
             state: SyncState::new(),
         })
     }

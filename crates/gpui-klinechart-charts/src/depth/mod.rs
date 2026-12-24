@@ -14,8 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    App, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
@@ -549,6 +549,13 @@ impl DepthStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Sets [`Self::volume_formatter`].
     #[must_use]
     pub fn with_volume_formatter(mut self, formatter: Option<ValueFormatter>) -> Self {
@@ -668,7 +675,34 @@ pub struct DepthChart {
     on_click: Option<DepthClickCallback>,
 }
 
+/// Native GPUI events emitted by [`DepthChart`] via [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum DepthChartEvent {
+    /// The hovered depth readout changed (`None` when leaving the plot).
+    HoverChanged(Option<DepthHoverInfo>),
+    /// A depth price point inside the plot was clicked.
+    Clicked(DepthHoverInfo),
+}
+
+impl EventEmitter<DepthChartEvent> for DepthChart {}
+
 impl DepthChart {
+    /// Creates a new [`DepthChart`] entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`DepthStyle::validate`] fails.
+    pub fn try_new(
+        bids: Vec<DepthLevel>,
+        asks: Vec<DepthLevel>,
+        style: DepthStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(bids, asks, style, cx))
+    }
+
     /// Creates a new [`DepthChart`] entity from L2 bid/ask snapshots and `style`.
     ///
     /// Accepts any `style` without calling [`DepthStyle::validate`]; if
@@ -720,7 +754,7 @@ impl DepthChart {
         self.last_layout.set(None);
         self.cache.borrow_mut().take();
         if self.hovered.take().is_some() {
-            self.fire_hover();
+            self.fire_hover(cx);
         }
         cx.notify();
     }
@@ -758,10 +792,10 @@ impl DepthChart {
             self.last_layout.set(None);
             self.cache.borrow_mut().take();
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
             }
         } else {
-            self.refresh_hover_if_active();
+            self.refresh_hover_if_active(cx);
         }
         cx.notify();
         Ok(())
@@ -797,7 +831,7 @@ impl DepthChart {
         self
     }
 
-    fn refresh_hover_if_active(&mut self) {
+    fn refresh_hover_if_active(&mut self, cx: &mut Context<Self>) {
         let prev = self.hovered;
         let next = match (self.last_abs_pos, self.last_layout.get()) {
             (Some((ax, ay)), Some(layout)) if layout.contains_plot(ax, ay) => {
@@ -807,30 +841,23 @@ impl DepthChart {
         };
         if prev != next {
             self.hovered = next;
-            self.fire_hover();
+            self.fire_hover(cx);
         }
     }
 
-    fn fire_hover(&self) {
+    fn fire_hover(&self, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(self.hovered.as_ref());
         }
+        cx.emit(DepthChartEvent::HoverChanged(self.hovered));
     }
 
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            self.last_abs_pos = None;
-            if self.hovered.take().is_some() {
-                self.fire_hover();
-                cx.notify();
-            }
-            return;
-        }
         let Some(layout) = self.last_layout.get() else {
             return;
         };
@@ -839,7 +866,7 @@ impl DepthChart {
         if !layout.contains_plot(abs_x, abs_y) {
             self.last_abs_pos = None;
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
                 cx.notify();
             }
             return;
@@ -849,7 +876,7 @@ impl DepthChart {
         let next = layout.resolve_hover(&self.curve, self.style.mirror_hover, abs_x, abs_y);
         if self.hovered != next {
             self.hovered = next;
-            self.fire_hover();
+            self.fire_hover(cx);
             cx.notify();
         }
     }
@@ -863,7 +890,7 @@ impl DepthChart {
         if !hovered {
             self.last_abs_pos = None;
             if self.hovered.take().is_some() {
-                self.fire_hover();
+                self.fire_hover(cx);
                 cx.notify();
             }
         }
@@ -884,9 +911,11 @@ impl DepthChart {
             return;
         }
         if let Some(info) = layout.resolve_hover(&self.curve, self.style.mirror_hover, abs_x, abs_y)
-            && let Some(cb) = &self.on_click
         {
-            cb(&info);
+            if let Some(cb) = &self.on_click {
+                cb(&info);
+            }
+            cx.emit(DepthChartEvent::Clicked(info));
             cx.notify();
         }
     }
@@ -907,8 +936,7 @@ impl Render for DepthChart {
         let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.layout_rebuild_count);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         div()
             .id(("depth-chart", cx.entity_id()))
@@ -916,6 +944,7 @@ impl Render for DepthChart {
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_boundary))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -973,25 +1002,15 @@ impl Render for DepthChart {
                                 let _ = weak.update(cx, |chart, cx| {
                                     chart.last_abs_pos = None;
                                     if chart.hovered.take().is_some() {
-                                        chart.fire_hover();
+                                        chart.fire_hover(cx);
                                         cx.notify();
                                     }
                                 });
                             });
                         }
-                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                        (layout, hitbox)
+                        layout
                     },
-                    move |bounds, (layout, hitbox), window, cx| {
-                        let weak_for_move = weak_self.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Bubble {
-                                let inside = hitbox.is_hovered_at(event.position, window);
-                                let _ = weak_for_move.update(cx, |chart, cx| {
-                                    chart.handle_mouse_move(event, inside, cx);
-                                });
-                            }
-                        });
+                    move |bounds, layout, window, cx| {
                         paint_depth_with_layout(
                             &curve_paint,
                             &style_paint,
@@ -1012,7 +1031,8 @@ impl Render for DepthChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, px, size};
     use std::cell::RefCell;
 
     fn sample_book() -> (Vec<DepthLevel>, Vec<DepthLevel>) {
@@ -1393,46 +1413,12 @@ mod tests {
         let bid_pt = point(px(180.0), px(200.0));
         let bid_pt_2 = point(px(210.0), px(200.0));
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt_2,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: bid_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: bid_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(bid_pt, None, cx);
+            window.render_frame(cx);
+            window.pointer_move(bid_pt_2, None, cx);
+            window.pointer_move(bid_pt, None, cx);
+            window.pointer_down(bid_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("hover bid side");
         assert_eq!(
@@ -1477,5 +1463,69 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("draw notional mode");
+    }
+
+    #[gpui_kit::test]
+    fn occluded_overlay_clears_hover_and_suppresses_mouse_move(cx: &mut TestAppContext) {
+        struct OccludeHost {
+            chart: Entity<DepthChart>,
+        }
+
+        impl Render for OccludeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(self.chart.clone())
+                    .child(
+                        div()
+                            .id("occlude-cover")
+                            .occlude()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(320.0))
+                            .h_full(),
+                    )
+            }
+        }
+
+        let hover_log = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let hover_cb = Rc::clone(&hover_log);
+        let chart = cx.new(|cx| {
+            let (bids, asks) = sample_book();
+            let mut c = DepthChart::new(bids, asks, DepthStyle::dark(), cx);
+            c.on_hover(move |info| hover_cb.borrow_mut().push(info.is_some()));
+            c
+        });
+        let win_chart = chart.clone();
+        let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| OccludeHost {
+            chart: win_chart,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Move into unoccluded left half (bid side).
+            window.pointer_move(point(px(140.0), px(180.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .expect("hover unoccluded left");
+        assert!(chart.read_with(cx, |c, _| c.hovered().is_some()));
+
+        // Move onto occluded right sibling -> on_hover(&false) clears hover.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.pointer_move(point(px(480.0), px(180.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .expect("hover occluded right");
+        assert!(
+            chart.read_with(cx, |c, _| c.hovered().is_none()),
+            "hover must clear when cursor moves onto an .occlude() sibling"
+        );
+        assert_eq!(hover_log.borrow().last().copied(), Some(false));
     }
 }

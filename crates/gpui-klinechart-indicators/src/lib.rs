@@ -68,7 +68,7 @@ pub use sma::Sma;
 pub use stoch_rsi::StochRsi;
 pub use supertrend::SuperTrend;
 pub use volume::Volume;
-pub use vwap::Vwap;
+pub use vwap::{Vwap, VwapSessionBucket};
 pub use williams_r::WilliamsR;
 
 /// Errors returned by built-in indicator constructors and derived helpers.
@@ -500,6 +500,18 @@ impl IndicatorManager {
     pub fn remove(&mut self, id: IndicatorId) -> Option<Box<dyn Indicator>> {
         let index = self.indicators.iter().position(|entry| entry.id == id)?;
         Some(self.indicators.remove(index).indicator)
+    }
+
+    /// Replaces the indicator stored under `id` in-place while preserving
+    /// registration order and returns the previous indicator, or `None` if
+    /// `id` is not registered.
+    pub fn replace(
+        &mut self,
+        id: IndicatorId,
+        indicator: Box<dyn Indicator>,
+    ) -> Option<Box<dyn Indicator>> {
+        let entry = self.indicators.iter_mut().find(|entry| entry.id == id)?;
+        Some(std::mem::replace(&mut entry.indicator, indicator))
     }
 
     /// Removes and drops all registered indicators.

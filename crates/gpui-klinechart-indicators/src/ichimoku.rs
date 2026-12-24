@@ -63,6 +63,31 @@ impl Ichimoku {
         self.displacement
     }
 
+    /// Plot identifier for Tenkan-sen (`"tenkan"`).
+    pub const PLOT_TENKAN: &'static str = "tenkan";
+    /// Plot identifier for Kijun-sen (`"kijun"`).
+    pub const PLOT_KIJUN: &'static str = "kijun";
+    /// Plot identifier for Senkou Span A (`"senkou_a"`).
+    pub const PLOT_SENKOU_A: &'static str = "senkou_a";
+    /// Plot identifier for Senkou Span B (`"senkou_b"`).
+    pub const PLOT_SENKOU_B: &'static str = "senkou_b";
+    /// Plot identifier for Chikou Span (`"chikou"`).
+    pub const PLOT_CHIKOU: &'static str = "chikou";
+
+    /// Creates an Ichimoku indicator with all four parameters `>= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] if any parameter is `0`.
+    pub fn try_new(
+        conversion_period: usize,
+        base_period: usize,
+        span_b_period: usize,
+        displacement: usize,
+    ) -> Result<Self, IndicatorError> {
+        Self::new(conversion_period, base_period, span_b_period, displacement)
+    }
+
     /// Creates an Ichimoku indicator with all four parameters `>= 1`.
     ///
     /// # Errors
@@ -85,11 +110,11 @@ impl Ichimoku {
             span_b_period,
             displacement,
             plots: [
-                IndicatorPlot::line("tenkan", format!("Tenkan({conversion_period})")),
-                IndicatorPlot::line("kijun", format!("Kijun({base_period})")),
-                IndicatorPlot::line("senkou_a", "Senkou A"),
-                IndicatorPlot::line("senkou_b", "Senkou B"),
-                IndicatorPlot::line("chikou", "Chikou"),
+                IndicatorPlot::line(Self::PLOT_TENKAN, format!("Tenkan({conversion_period})")),
+                IndicatorPlot::line(Self::PLOT_KIJUN, format!("Kijun({base_period})")),
+                IndicatorPlot::line(Self::PLOT_SENKOU_A, "Senkou A"),
+                IndicatorPlot::line(Self::PLOT_SENKOU_B, "Senkou B"),
+                IndicatorPlot::line(Self::PLOT_CHIKOU, "Chikou"),
             ],
             deque: VecDeque::new(),
             hi_buf: Vec::new(),

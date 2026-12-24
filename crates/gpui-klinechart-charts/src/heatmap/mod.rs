@@ -14,8 +14,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    App, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
@@ -390,6 +390,13 @@ impl HeatmapStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Validates color domain and numeric layout fields.
     ///
     /// # Errors
@@ -563,6 +570,17 @@ impl HeatmapSharedState {
 type HoverCallback = Box<dyn Fn(Option<&HeatmapCellHit>)>;
 type ClickCallback = Box<dyn Fn(&HeatmapCellHit)>;
 
+/// Native GPUI events emitted by [`ReturnsHeatmapChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ReturnsHeatmapEvent {
+    /// The hovered cell changed (`None` when leaving the grid or resetting layout).
+    HoverChanged(Option<HeatmapCellHit>),
+    /// A populated cell was clicked.
+    Clicked(HeatmapCellHit),
+}
+
 /// Interactive GPUI returns heatmap entity with cached hit rectangles, hover
 /// highlighting, edge-clamped tooltips, and hover/click callbacks.
 pub struct ReturnsHeatmapChart {
@@ -575,7 +593,23 @@ pub struct ReturnsHeatmapChart {
     hovered_snapshot: Option<HeatmapCellHit>,
 }
 
+impl EventEmitter<ReturnsHeatmapEvent> for ReturnsHeatmapChart {}
+
 impl ReturnsHeatmapChart {
+    /// Creates a new interactive returns heatmap entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`HeatmapStyle::validate`] fails.
+    pub fn try_new(
+        data: ReturnsHeatmapData,
+        style: HeatmapStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(data, style, cx))
+    }
+
     /// Creates a new interactive returns heatmap entity from `data` and `style`.
     ///
     /// Accepts any `style` without calling [`HeatmapStyle::validate`]; if
@@ -613,7 +647,7 @@ impl ReturnsHeatmapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
     }
@@ -638,7 +672,7 @@ impl ReturnsHeatmapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
         Ok(())
@@ -674,28 +708,19 @@ impl ReturnsHeatmapChart {
         self
     }
 
-    fn fire_hover(&self, hit: Option<&HeatmapCellHit>) {
+    fn fire_hover(&self, hit: Option<&HeatmapCellHit>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(hit);
         }
+        cx.emit(ReturnsHeatmapEvent::HoverChanged(hit.cloned()));
     }
 
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            let cleared = self.state.borrow_mut().clear_hover();
-            if cleared {
-                self.hovered_snapshot = None;
-                self.fire_hover(None);
-                cx.notify();
-            }
-            return;
-        }
-
         let (index_changed, should_notify, new_hit) = {
             let mut state = self.state.borrow_mut();
             let hit = state.hit_test_window(event.position);
@@ -723,8 +748,8 @@ impl ReturnsHeatmapChart {
 
         if index_changed {
             self.hovered_snapshot = new_hit;
-            let snapshot_ref = self.hovered_snapshot.as_ref();
-            self.fire_hover(snapshot_ref);
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -743,7 +768,7 @@ impl ReturnsHeatmapChart {
         let cleared = self.state.borrow_mut().clear_hover();
         if cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -758,10 +783,11 @@ impl ReturnsHeatmapChart {
             let state = self.state.borrow();
             state.hit_test_window(event.position).map(|(_, _, h)| h)
         };
-        if let Some(cell_hit) = hit
-            && let Some(cb) = &self.on_click
-        {
-            cb(&cell_hit);
+        if let Some(cell_hit) = hit {
+            if let Some(cb) = &self.on_click {
+                cb(&cell_hit);
+            }
+            cx.emit(ReturnsHeatmapEvent::Clicked(cell_hit));
             cx.notify();
         }
     }
@@ -772,8 +798,7 @@ impl Render for ReturnsHeatmapChart {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache = Rc::clone(&self.text_cache);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         div()
             .id(("returns-heatmap-chart", cx.entity_id()))
@@ -781,9 +806,10 @@ impl Render for ReturnsHeatmapChart {
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_boundary))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .child(
                 canvas(
-                    move |bounds, window, cx| {
+                    move |bounds, _window, cx| {
                         let hover_invalidated = state_prepaint.borrow_mut().ensure_layout(bounds);
                         if hover_invalidated {
                             let weak = weak_for_sync.clone();
@@ -792,24 +818,14 @@ impl Render for ReturnsHeatmapChart {
                                     if chart.state.borrow().hovered_index.is_none()
                                         && chart.hovered_snapshot.take().is_some()
                                     {
-                                        chart.fire_hover(None);
+                                        chart.fire_hover(None, cx);
                                         cx.notify();
                                     }
                                 });
                             });
                         }
-                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
-                    move |bounds, hitbox, window, cx| {
-                        let weak_for_move = weak_self.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Bubble {
-                                let inside = hitbox.is_hovered_at(event.position, window);
-                                let _ = weak_for_move.update(cx, |chart, cx| {
-                                    chart.handle_mouse_move(event, inside, cx);
-                                });
-                            }
-                        });
+                    move |bounds, (), window, cx| {
                         let state = state_paint.borrow();
                         if let Some(entry) = &state.cache {
                             let hovered = state
@@ -836,7 +852,8 @@ impl Render for ReturnsHeatmapChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, px, size};
     use gpui_klinechart::core::civil_time_parts;
 
     fn utc_ms(year: i64, month: u32, day: u32, hour: u32) -> i64 {
@@ -1193,27 +1210,9 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hit_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hit_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hit_pt, None, cx);
+            window.pointer_down(hit_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("monthly hover and click");
 
@@ -1258,16 +1257,8 @@ mod tests {
             point(px(hit.x + hit.width * 0.5), px(hit.y + hit.height * 0.5))
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: daily_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(daily_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("daily hover draw");
         assert_eq!(
@@ -1277,16 +1268,8 @@ mod tests {
 
         // Moving to an empty region clears hover.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: point(px(2.0), px(2.0)),
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(point(px(2.0), px(2.0)), None, cx);
+            window.render_frame(cx);
         })
         .expect("clear hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_cell().is_none()));
@@ -1387,33 +1370,15 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hit_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hit_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_cell().is_some()));
 
         let before_click = notify_count.get();
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hit_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
+            window.pointer_down(hit_pt, MouseButton::Left, cx);
         })
         .expect("click event");
         assert_eq!(click_count.get(), 1);

@@ -608,6 +608,7 @@ fn next_rand(state: &mut u64) -> f64 {
 fn main() {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
+        gpui_klinechart::actions::bind_default_keybindings(cx);
         cx.activate(true);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(740.0)), cx);

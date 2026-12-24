@@ -1,9 +1,21 @@
+use std::fmt;
+use std::sync::Arc;
+
 use gpui_klinechart_core::BarStore;
 
 use crate::{Indicator, IndicatorError, IndicatorPlot, IndicatorUpdate, SyncPlan, SyncState};
 
-/// Volume Weighted Average Price (cumulative or periodically reset by timestamp
-/// bucket using `timestamp.div_euclid(reset_interval_ms)`).
+/// Custom session bucket resolver for [`Vwap::with_session_bucket`].
+///
+/// Maps each bar's Unix millisecond timestamp to an opaque integer session ID.
+/// Whenever the returned session ID changes between consecutive bars, cumulative
+/// price×volume and volume reset cleanly — enabling exchange/DST-aware RTH or
+/// intraday resets without pulling calendar dependencies into this crate.
+pub type VwapSessionBucket = Arc<dyn Fn(i64) -> i64 + Send + Sync>;
+
+/// Volume Weighted Average Price (cumulative, periodically reset by fixed
+/// timestamp bucket `timestamp.div_euclid(reset_interval_ms)`, or reset by a
+/// custom [`VwapSessionBucket`] callback).
 ///
 /// Timestamps across the workspace are Unix milliseconds (`i64`), so pass
 /// millisecond bucket intervals (for example `86_400_000` for UTC daily
@@ -24,9 +36,10 @@ use crate::{Indicator, IndicatorError, IndicatorPlot, IndicatorUpdate, SyncPlan,
 /// assert_eq!(vwap.values()[0], Some(10.0));
 /// assert_eq!(vwap.values()[1], Some(11.5));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Vwap {
     reset_interval_ms: Option<i64>,
+    session_bucket: Option<VwapSessionBucket>,
     plot: IndicatorPlot,
     prev_bucket: Option<i64>,
     last_bucket: Option<i64>,
@@ -37,6 +50,18 @@ pub struct Vwap {
     state: SyncState,
 }
 
+impl fmt::Debug for Vwap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vwap")
+            .field("reset_interval_ms", &self.reset_interval_ms)
+            .field("has_session_bucket", &self.session_bucket.is_some())
+            .field("plot", &self.plot)
+            .field("last_bucket", &self.last_bucket)
+            .field("last_cum_vol", &self.last_cum_vol)
+            .finish()
+    }
+}
+
 impl Default for Vwap {
     fn default() -> Self {
         Self::new()
@@ -44,12 +69,16 @@ impl Default for Vwap {
 }
 
 impl Vwap {
+    /// Plot identifier for the VWAP line (`"vwap"`).
+    pub const PLOT_VWAP: &'static str = "vwap";
+
     /// Creates a cumulative VWAP indicator that never resets across bars.
     #[must_use]
     pub fn new() -> Self {
         Self {
             reset_interval_ms: None,
-            plot: IndicatorPlot::line("vwap", "VWAP"),
+            session_bucket: None,
+            plot: IndicatorPlot::line(Self::PLOT_VWAP, "VWAP"),
             prev_bucket: None,
             last_bucket: None,
             prev_cum_pv: 0.0,
@@ -82,10 +111,27 @@ impl Vwap {
         })
     }
 
+    /// Creates a VWAP indicator that resets whenever `bucket_fn(timestamp_ms)`
+    /// returns a different session key than the previous bar (for example
+    /// exchange-local trading dates honoring DST transitions).
+    #[must_use]
+    pub fn with_session_bucket(bucket_fn: VwapSessionBucket) -> Self {
+        Self {
+            session_bucket: Some(bucket_fn),
+            ..Self::new()
+        }
+    }
+
     /// Returns the configured reset bucket duration in Unix milliseconds, if any.
     #[must_use]
     pub fn reset_interval_ms(&self) -> Option<i64> {
         self.reset_interval_ms
+    }
+
+    /// Returns `true` when a custom [`VwapSessionBucket`] callback is active.
+    #[must_use]
+    pub fn has_session_bucket(&self) -> bool {
+        self.session_bucket.is_some()
     }
 
     fn step_at(
@@ -96,10 +142,14 @@ impl Vwap {
         prior_cum_pv: f64,
         prior_cum_vol: f64,
     ) -> (Option<i64>, f64, f64, Option<f64>) {
-        let bucket = self
-            .reset_interval_ms
-            .map(|interval| store.timestamps()[index].div_euclid(interval));
-        let reset = index == 0 || (self.reset_interval_ms.is_some() && bucket != prior_bucket);
+        let ts = store.timestamps()[index];
+        let bucket = if let Some(ref bucket_fn) = self.session_bucket {
+            Some(bucket_fn(ts))
+        } else {
+            self.reset_interval_ms
+                .map(|interval| ts.div_euclid(interval))
+        };
+        let reset = index == 0 || (bucket.is_some() && bucket != prior_bucket);
         let typical = (store.highs()[index] + store.lows()[index] + store.closes()[index]) / 3.0;
         let vol = store.volumes()[index];
         let (cum_pv, cum_vol) = if reset {

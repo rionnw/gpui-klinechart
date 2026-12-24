@@ -20,11 +20,15 @@ impl Default for Obv {
 }
 
 impl Obv {
+    /// Plot identifier for the OBV line (`"obv"`).
+    pub const PLOT_OBV: &'static str = "obv";
+
     /// Creates an OBV indicator.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            plot: IndicatorPlot::line("obv", "OBV").with_value_constraint(ValueConstraint::Any),
+            plot: IndicatorPlot::line(Self::PLOT_OBV, "OBV")
+                .with_value_constraint(ValueConstraint::Any),
             state: SyncState::new(),
         }
     }

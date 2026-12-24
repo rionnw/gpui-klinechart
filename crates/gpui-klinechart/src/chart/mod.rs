@@ -1,22 +1,23 @@
 //! GPUI chart component holding model, mounted series, primitives, styles, and repaint lifecycle.
 
+pub mod actions;
 mod api_data;
 mod api_panes;
 mod api_viewport;
 mod events;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
-    Context, DispatchPhase, EventEmitter, FocusHandle, HitboxBehavior, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Window, canvas, div,
+    App, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, HitboxBehavior,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, OngoingScroll, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 
 use crate::callbacks::{
     ChartEvent, CrosshairCallback, KeyCallback, PointerCallback, PointerInterceptCallback,
-    ViewportCallback,
+    ViewportCallback, ViewportChangeSource,
 };
 use crate::error::ChartError;
 use crate::options::ChartOptions;
@@ -40,7 +41,9 @@ pub struct KLineChart {
     on_key_down: Option<KeyCallback>,
     last_viewport: Option<(f64, f64)>,
     last_crosshair: Option<Option<(PaneId, i64, f64)>>,
-    focus_handle: Option<FocusHandle>,
+    pending_viewport_source: Rc<Cell<Option<ViewportChangeSource>>>,
+    focus_handle: OnceCell<FocusHandle>,
+    ongoing_scroll: OngoingScroll,
     render_cache: Rc<ChartRenderCache>,
     batch_depth: u32,
     batch_dirty: bool,
@@ -48,6 +51,12 @@ pub struct KLineChart {
 }
 
 impl EventEmitter<ChartEvent> for KLineChart {}
+
+impl Focusable for KLineChart {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.focus_handle.get_or_init(|| cx.focus_handle()).clone()
+    }
+}
 
 /// Construction, options & batching.
 impl KLineChart {
@@ -66,7 +75,9 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
-            focus_handle: None,
+            pending_viewport_source: Rc::new(Cell::new(None)),
+            focus_handle: OnceCell::new(),
+            ongoing_scroll: OngoingScroll::default(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -94,7 +105,9 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
-            focus_handle: None,
+            pending_viewport_source: Rc::new(Cell::new(None)),
+            focus_handle: OnceCell::new(),
+            ongoing_scroll: OngoingScroll::default(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -131,10 +144,11 @@ impl KLineChart {
 
     /// Returns the focus handle tracked by this chart's root element, creating
     /// it lazily if needed.
-    pub fn focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
-        self.focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone()
+    ///
+    /// Also implemented via [`gpui_kit::Focusable`].
+    #[must_use]
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.focus_handle.get_or_init(|| cx.focus_handle()).clone()
     }
 
     /// Groups multiple chart mutations into a single listener-flush and repaint
@@ -183,7 +197,13 @@ impl KLineChart {
         result
     }
 
-    fn notify_after_change(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn notify_after_change(&mut self, cx: &mut Context<Self>) {
+        self.mark_dirty(cx, true);
+    }
+
+    pub(super) fn notify_after_user_change(&mut self, cx: &mut Context<Self>) {
+        self.pending_viewport_source
+            .set(Some(ViewportChangeSource::User));
         self.mark_dirty(cx, true);
     }
 
@@ -192,6 +212,10 @@ impl KLineChart {
             let state = self.state.borrow();
             (state.viewport_snapshot(), state.crosshair_snapshot())
         };
+        let source = self
+            .pending_viewport_source
+            .take()
+            .unwrap_or(ViewportChangeSource::Programmatic);
         if self.last_viewport != Some(viewport) {
             self.last_viewport = Some(viewport);
             if let Some(callback) = self.on_viewport_change.clone() {
@@ -200,6 +224,7 @@ impl KLineChart {
             cx.emit(ChartEvent::ViewportChanged {
                 bar_spacing: viewport.0,
                 right_offset: viewport.1,
+                source,
             });
         }
         if self.last_crosshair != Some(crosshair.clone()) {
@@ -226,6 +251,8 @@ impl Render for KLineChart {
             state.step_kinetic(now)
         };
         if kinetic_active {
+            self.pending_viewport_source
+                .set(Some(ViewportChangeSource::User));
             let entity_id = cx.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(entity_id));
         }
@@ -235,20 +262,27 @@ impl Render for KLineChart {
         let state_paint = self.state.clone();
         let render_cache_prepaint = self.render_cache.clone();
         let render_cache_paint = self.render_cache.clone();
-        let viewport_dirty = Rc::new(Cell::new(false));
-        let viewport_dirty_prepaint = viewport_dirty.clone();
-        let viewport_dirty_paint = viewport_dirty;
+        let pending_viewport_source_prepaint = self.pending_viewport_source.clone();
         let entity_id = cx.entity_id();
         let weak_chart = cx.entity().downgrade();
-        let focus_handle = self
-            .focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone();
+        let focus_handle = self.focus_handle(cx);
         div()
             .id(("kline-chart", cx.entity_id()))
+            .key_context(actions::KLINE_CHART_KEY_CONTEXT)
             .track_focus(&focus_handle)
             .cursor(cursor)
             .size_full()
+            .on_action(cx.listener(Self::on_action_pan_left))
+            .on_action(cx.listener(Self::on_action_pan_right))
+            .on_action(cx.listener(Self::on_action_pan_left_step))
+            .on_action(cx.listener(Self::on_action_pan_right_step))
+            .on_action(cx.listener(Self::on_action_page_left))
+            .on_action(cx.listener(Self::on_action_page_right))
+            .on_action(cx.listener(Self::on_action_zoom_in))
+            .on_action(cx.listener(Self::on_action_zoom_out))
+            .on_action(cx.listener(Self::on_action_reset_view))
+            .on_action(cx.listener(Self::on_action_scroll_to_oldest))
+            .on_action(cx.listener(Self::on_action_scroll_to_realtime))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_hover(cx.listener(Self::on_hover))
@@ -267,6 +301,7 @@ impl Render for KLineChart {
                     move |bounds, window, _cx| {
                         let mut state = state_prepaint.borrow_mut();
                         let before = state.viewport_snapshot();
+                        let had_pending_fit = state.fit_content_pending;
                         let next_sf = f64::from(window.scale_factor().max(1.0));
                         let sf_changed = (state.scale_factor - next_sf).abs() > 1e-6;
                         state.scale_factor = next_sf;
@@ -317,15 +352,21 @@ impl Render for KLineChart {
                             }
                         }
                         if state.viewport_snapshot() != before {
-                            viewport_dirty_prepaint.set(true);
+                            let src = if had_pending_fit {
+                                ViewportChangeSource::Programmatic
+                            } else {
+                                ViewportChangeSource::Resize
+                            };
+                            pending_viewport_source_prepaint.set(Some(src));
+                            // `cx.notify()` invoked synchronously during draw/prepaint is wiped by
+                            // GPUI's `Window::draw` (`dirty_views.clear()`), so schedule on the
+                            // next frame to flush viewport listeners and repaint cleanly.
+                            window.on_next_frame(move |_, cx| cx.notify(entity_id));
                         }
                         drop(state);
                         window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
                     move |bounds, hitbox, window, cx| {
-                        if viewport_dirty_paint.take() {
-                            cx.notify(entity_id);
-                        }
                         let weak_for_move = weak_chart.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble {

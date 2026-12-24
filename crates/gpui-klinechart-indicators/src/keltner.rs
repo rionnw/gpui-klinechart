@@ -42,6 +42,13 @@ impl KeltnerChannel {
     /// Creates a Keltner Channel indicator with `ema_period >= 1`,
     /// `atr_period >= 1`, and finite positive `multiplier`.
     ///
+    /// Plot identifier for the Keltner upper band (`"upper"`).
+    pub const PLOT_UPPER: &'static str = "upper";
+    /// Plot identifier for the Keltner middle EMA band (`"middle"`).
+    pub const PLOT_MIDDLE: &'static str = "middle";
+    /// Plot identifier for the Keltner lower band (`"lower"`).
+    pub const PLOT_LOWER: &'static str = "lower";
+
     /// # Errors
     ///
     /// Returns [`IndicatorError::InvalidPeriod`] if either period is `0`, or
@@ -66,15 +73,15 @@ impl KeltnerChannel {
             multiplier,
             plots: [
                 IndicatorPlot::line(
-                    "upper",
+                    Self::PLOT_UPPER,
                     format!("KC({ema_period},{atr_period},{multiplier}) Upper"),
                 ),
                 IndicatorPlot::line(
-                    "middle",
+                    Self::PLOT_MIDDLE,
                     format!("KC({ema_period},{atr_period},{multiplier}) Mid"),
                 ),
                 IndicatorPlot::line(
-                    "lower",
+                    Self::PLOT_LOWER,
                     format!("KC({ema_period},{atr_period},{multiplier}) Lower"),
                 ),
             ],

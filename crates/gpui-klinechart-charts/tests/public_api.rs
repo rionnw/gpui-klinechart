@@ -1128,3 +1128,231 @@ mod distribution_serde_public_api {
         assert_eq!(decoded.bins.len(), 4);
     }
 }
+
+#[cfg(all(
+    feature = "sparkline",
+    feature = "treemap",
+    feature = "equity",
+    feature = "depth",
+    feature = "heatmap",
+    feature = "term-structure",
+    feature = "payoff",
+    feature = "allocation",
+    feature = "distribution"
+))]
+mod companion_charts_ergonomics_and_events {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_klinechart::{Color, LineStyle};
+    use gpui_klinechart_charts::{
+        AllocationChart, AllocationEvent, AllocationItem, AllocationStyle, DepthChart, DepthLevel,
+        DepthStyle, EquityCurveChart, EquityCurveStyle, EquityPoint, EquitySeries, HeatmapStyle,
+        OptionPayoffChart, OptionPayoffStyle, PayoffEvalParams, PayoffLeg, ReturnDistributionChart,
+        ReturnDistributionStyle, ReturnsHeatmapChart, ReturnsHeatmapData, SparklineStyle,
+        TermPoint, TermReferenceY, TermSeries, TermStructureChart, TermStructureStyle,
+        TreemapChart, TreemapEvent, TreemapNode, TreemapStyle,
+    };
+
+    #[gpui_kit::test]
+    fn try_new_validates_styles_and_event_emitters_work(cx: &mut TestAppContext) {
+        // Invalid styles fail upfront in try_new across all 8 interactive charts.
+        let mut bad_treemap = TreemapStyle::dark().with_font_family("Inter");
+        bad_treemap.group_header_height = -1.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(TreemapChart::try_new(vec![], bad_treemap.clone(), cx).is_err());
+                TreemapChart::try_new(vec![], TreemapStyle::dark().with_font_family("Inter"), cx)
+                    .expect("valid treemap")
+            });
+        });
+
+        let mut bad_heatmap = HeatmapStyle::dark().with_font_family("Inter");
+        bad_heatmap.cell_gap = -2.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(
+                    ReturnsHeatmapChart::try_new(
+                        ReturnsHeatmapData::Monthly { cells: vec![] },
+                        bad_heatmap.clone(),
+                        cx
+                    )
+                    .is_err()
+                );
+                ReturnsHeatmapChart::try_new(
+                    ReturnsHeatmapData::Monthly { cells: vec![] },
+                    HeatmapStyle::dark().with_font_family("Inter"),
+                    cx,
+                )
+                .expect("valid heatmap")
+            });
+        });
+
+        let mut bad_depth = DepthStyle::dark().with_font_family("Inter");
+        bad_depth.line_width = 0.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(DepthChart::try_new(vec![], vec![], bad_depth.clone(), cx).is_err());
+                DepthChart::try_new(
+                    vec![DepthLevel::new(99.0, 10.0)],
+                    vec![DepthLevel::new(101.0, 10.0)],
+                    DepthStyle::dark().with_font_family("Inter"),
+                    cx,
+                )
+                .expect("valid depth")
+            });
+        });
+
+        let mut bad_equity = EquityCurveStyle::dark().with_font_family("Inter");
+        bad_equity.drawdown_height_ratio = 2.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(EquityCurveChart::try_new(vec![], bad_equity.clone(), cx).is_err());
+                EquityCurveChart::try_new(
+                    vec![EquitySeries::primary(
+                        "s",
+                        "S",
+                        vec![EquityPoint::new(0, 1.0), EquityPoint::new(86_400_000, 1.02)],
+                    )],
+                    EquityCurveStyle::dark().with_font_family("Inter"),
+                    cx,
+                )
+                .expect("valid equity")
+            });
+        });
+
+        let mut bad_term = TermStructureStyle::dark().with_font_family("Inter");
+        bad_term.reference_y = vec![TermReferenceY::new(f64::NAN, "HV", LineStyle::default())];
+        assert!(bad_term.validate().is_err());
+        let good_term = TermStructureStyle::dark()
+            .with_font_family("Inter")
+            .with_reference_y(vec![TermReferenceY::new(
+                0.20,
+                "20D HV",
+                LineStyle::default(),
+            )]);
+        assert!(good_term.validate().is_ok());
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(TermStructureChart::try_new(vec![], bad_term.clone(), cx).is_err());
+                TermStructureChart::try_new(
+                    vec![TermSeries::new(
+                        "iv",
+                        "IV",
+                        vec![TermPoint::new(100.0, "100", 0.22)],
+                        LineStyle::default(),
+                    )],
+                    good_term.clone(),
+                    cx,
+                )
+                .expect("valid term")
+            });
+        });
+
+        let mut bad_payoff = OptionPayoffStyle::dark().with_font_family("Inter");
+        bad_payoff.font_size = 0.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(
+                    OptionPayoffChart::try_new(
+                        vec![PayoffLeg::call(100.0, 2.0, 1.0, 100.0)],
+                        PayoffEvalParams::new(100.0),
+                        bad_payoff.clone(),
+                        cx
+                    )
+                    .is_err()
+                );
+                OptionPayoffChart::try_new(
+                    vec![PayoffLeg::call(100.0, 2.0, 1.0, 100.0)],
+                    PayoffEvalParams::new(100.0),
+                    OptionPayoffStyle::dark().with_font_family("Inter"),
+                    cx,
+                )
+                .expect("valid payoff")
+            });
+        });
+
+        let mut bad_alloc = AllocationStyle::dark();
+        bad_alloc.inner_radius_ratio = 1.5;
+        let alloc_events: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let alloc_events_sub = Rc::clone(&alloc_events);
+        let alloc = cx.update(|cx| {
+            let chart = cx.new(|cx| {
+                assert!(AllocationChart::try_new(vec![], bad_alloc.clone(), cx).is_err());
+                AllocationChart::try_new(
+                    vec![
+                        AllocationItem::new("a", "A", 60.0),
+                        AllocationItem::new("b", "B", 40.0),
+                    ],
+                    AllocationStyle::dark(),
+                    cx,
+                )
+                .expect("valid alloc")
+            });
+            cx.subscribe(&chart, move |_, ev: &AllocationEvent, _| {
+                if let AllocationEvent::SelectionChanged(info) = ev {
+                    alloc_events_sub
+                        .borrow_mut()
+                        .push(info.as_ref().map(|i| i.id.clone()));
+                }
+            })
+            .detach();
+            chart
+        });
+        alloc.update(cx, |chart, cx| {
+            chart.set_selected(Some("a".to_owned()), cx);
+        });
+        assert_eq!(alloc_events.borrow().as_slice(), &[Some("a".to_owned())]);
+
+        let mut bad_dist = ReturnDistributionStyle::dark();
+        bad_dist.font_size = -1.0;
+        cx.update(|cx| {
+            cx.new(|cx| {
+                assert!(ReturnDistributionChart::try_new(vec![], bad_dist.clone(), cx).is_err());
+                ReturnDistributionChart::try_new(
+                    vec![-0.01, 0.0, 0.01, 0.02],
+                    ReturnDistributionStyle::dark(),
+                    cx,
+                )
+                .expect("valid dist")
+            });
+        });
+
+        // Verify TreemapEvent::DrillDownChanged via EventEmitter.
+        let drill_events: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let drill_events_sub = Rc::clone(&drill_events);
+        let treemap = cx.update(|cx| {
+            let chart = cx.new(|cx| {
+                TreemapChart::try_new(
+                    vec![TreemapNode::group(
+                        "tech",
+                        "Tech",
+                        vec![TreemapNode::leaf("aapl", "AAPL", 100.0, 1.5)],
+                    )],
+                    TreemapStyle::dark(),
+                    cx,
+                )
+                .unwrap()
+            });
+            cx.subscribe(&chart, move |_, ev: &TreemapEvent, _| {
+                if let TreemapEvent::DrillDownChanged(path) = ev {
+                    drill_events_sub.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+            chart
+        });
+        treemap.update(cx, |c, cx| {
+            assert!(c.drill_into("tech", cx));
+        });
+        assert_eq!(drill_events.borrow().as_slice(), &[vec!["tech".to_owned()]]);
+
+        // Sparkline show_last_dot builder & validation.
+        let sp = SparklineStyle::area(Color::from_rgb_hex(0x26a69a))
+            .with_show_last_dot(true)
+            .with_reference_line(100.0, LineStyle::default());
+        assert!(sp.show_last_dot);
+        assert!(sp.validate().is_ok());
+    }
+}

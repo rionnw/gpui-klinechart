@@ -40,6 +40,25 @@ impl SuperTrend {
         self.multiplier
     }
 
+    /// Plot identifier for the combined SuperTrend line (`"supertrend"`).
+    pub const PLOT_SUPERTREND: &'static str = "supertrend";
+    /// Plot identifier for the bullish SuperTrend segments (`"up"`).
+    pub const PLOT_UP: &'static str = "up";
+    /// Plot identifier for the bearish SuperTrend segments (`"down"`).
+    pub const PLOT_DOWN: &'static str = "down";
+
+    /// Creates a SuperTrend indicator with `period >= 1` and finite positive
+    /// `multiplier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`, or
+    /// [`IndicatorError::InvalidParameter`] when `multiplier` is non-finite or
+    /// `<= 0.0`.
+    pub fn try_new(period: usize, multiplier: f64) -> Result<Self, IndicatorError> {
+        Self::new(period, multiplier)
+    }
+
     /// Creates a SuperTrend indicator with `period >= 1` and finite positive
     /// `multiplier`.
     ///
@@ -62,9 +81,12 @@ impl SuperTrend {
             period,
             multiplier,
             plots: [
-                IndicatorPlot::line("supertrend", format!("SuperTrend({period},{multiplier})")),
-                IndicatorPlot::line("up", "SuperTrend Up"),
-                IndicatorPlot::line("down", "SuperTrend Down"),
+                IndicatorPlot::line(
+                    Self::PLOT_SUPERTREND,
+                    format!("SuperTrend({period},{multiplier})"),
+                ),
+                IndicatorPlot::line(Self::PLOT_UP, "SuperTrend Up"),
+                IndicatorPlot::line(Self::PLOT_DOWN, "SuperTrend Down"),
             ],
             prev_step: None,
             last_step: None,

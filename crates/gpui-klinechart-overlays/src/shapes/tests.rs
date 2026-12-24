@@ -1400,3 +1400,178 @@ fn review_regression_diagonal_cursors_jitter_toggle_drag_delete_and_measure_tags
     })
     .unwrap();
 }
+
+#[test]
+fn shape_interaction_outcome_reports_all_batch_created_modified_deleted_ids() {
+    use gpui_kit::{KeyDownEvent, Keystroke};
+
+    let mut shapes = ShapesPrimitive::new();
+    let mut helper = ShapesInteractionHelper::new();
+    let id1 = shapes
+        .try_add(ShapeEntity::new(ShapeKind::HorizontalLine { price: 100.0 }))
+        .unwrap();
+    let id2 = shapes
+        .try_add(ShapeEntity::new(ShapeKind::HorizontalLine { price: 110.0 }))
+        .unwrap();
+    let id3 = shapes
+        .try_add(ShapeEntity::new(ShapeKind::HorizontalLine { price: 120.0 }))
+        .unwrap();
+    shapes.set_selected_ids(&[id1, id2, id3]);
+
+    // Multi-select nudge modifies all 3 shapes and reports all 3 in modified_ids.
+    let up_ev = KeyDownEvent {
+        keystroke: Keystroke::parse("up").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let nudge_out = helper.handle_key_down_outcome(&up_ev, &mut shapes);
+    assert_eq!(nudge_out.modified_ids, vec![id1, id2, id3]);
+    assert_eq!(nudge_out.modified, Some(id3));
+
+    // Multi-select delete deletes all 3 shapes and reports all 3 in deleted_ids.
+    let del_ev = KeyDownEvent {
+        keystroke: Keystroke::parse("delete").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let del_out = helper.handle_key_down_outcome(&del_ev, &mut shapes);
+    assert_eq!(del_out.deleted_ids, vec![id1, id2, id3]);
+    assert_eq!(del_out.deleted, Some(id3));
+    assert!(shapes.is_empty());
+
+    // Batch undo restores all 3 shapes and reports all 3 in created_ids.
+    let undo_ev = KeyDownEvent {
+        keystroke: Keystroke::parse("ctrl-z").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let undo_out = helper.handle_key_down_outcome(&undo_ev, &mut shapes);
+    assert_eq!(undo_out.created_ids.len(), 3);
+    assert!(undo_out.created_ids.contains(&id1));
+    assert!(undo_out.created_ids.contains(&id2));
+    assert!(undo_out.created_ids.contains(&id3));
+
+    // Multi-select duplicate creates 3 new shapes and reports all 3 in created_ids.
+    let dup_ev = KeyDownEvent {
+        keystroke: Keystroke::parse("ctrl-d").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let dup_out = helper.handle_key_down_outcome(&dup_ev, &mut shapes);
+    assert_eq!(dup_out.created_ids.len(), 3);
+    assert_eq!(shapes.len(), 6);
+}
+
+#[gpui_kit::test]
+fn shapes_helper_magnet_snaps_via_pointer_event_without_external_bar_store(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use super::MagnetMode;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, IntoElement, ParentElement as _, Render, Styled as _, div, point, px, size,
+    };
+    use gpui_klinechart::core::Bar;
+    use gpui_klinechart::{KLineChart, PointerAction};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Host {
+        chart: gpui_kit::Entity<KLineChart>,
+    }
+    impl Render for Host {
+        fn render(
+            &mut self,
+            _window: &mut gpui_kit::Window,
+            _cx: &mut gpui_kit::Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().child(self.chart.clone())
+        }
+    }
+
+    let bars: Vec<Bar> = (0..25)
+        .map(|i| {
+            let base = 100.0 + i as f64 * 2.0;
+            Bar::new(
+                1_000_000 + i as i64 * 60_000,
+                base,
+                base + 5.0,
+                base - 5.0,
+                base + 1.0,
+                100.0,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let shapes = Rc::new(RefCell::new(ShapesPrimitive::new()));
+    let helper = Rc::new(RefCell::new(ShapesInteractionHelper::new()));
+    helper
+        .borrow_mut()
+        .try_set_magnet_mode(MagnetMode::Strong)
+        .unwrap();
+    helper
+        .borrow_mut()
+        .set_tool(DrawingTool::HorizontalLine, &mut shapes.borrow_mut());
+
+    let chart = cx.update(|cx| {
+        let c = cx.new(|_| KLineChart::new());
+        c.update(cx, |ch, cx| {
+            ch.try_set_bars(&bars, 0.08, cx).unwrap();
+            ch.try_add_primitive(Box::new(shapes.clone()), cx).unwrap();
+        });
+        c
+    });
+
+    let shapes_cb = shapes.clone();
+    let helper_cb = helper.clone();
+    chart.update(cx, |ch, _| {
+        ch.set_on_pointer_event(Some(Rc::new(move |ev| {
+            // Deliberately pass `store = None` to prove magnet snapping works via
+            // `ChartPointerEvent::nearest_bar()` with zero shadow BarStore!
+            let mut s = shapes_cb.borrow_mut();
+            let mut h = helper_cb.borrow_mut();
+            h.handle_pointer_event_outcome(ev, &mut s, None, None)
+                .action
+        })));
+    });
+
+    let win_chart = chart.clone();
+    let win: gpui_kit::AnyWindowHandle = cx
+        .open_window(size(px(640.0), px(360.0)), move |_, _| Host {
+            chart: win_chart,
+        })
+        .into();
+
+    win.update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        let x = chart.read(cx).time_to_x(bars[12].timestamp).unwrap();
+        // Aim slightly off the high price (within the bar's range); strong magnet must snap to exact OHLC.
+        let y = chart
+            .read(cx)
+            .value_to_y(&PaneId::Main, bars[12].high - 0.3)
+            .unwrap();
+        window.pointer_down(
+            point(px(x as f32), px(y as f32)),
+            gpui_kit::MouseButton::Left,
+            cx,
+        );
+    })
+    .unwrap();
+
+    let s = shapes.borrow();
+    assert_eq!(s.len(), 1);
+    let entity = s.get(s.ids()[0]).unwrap();
+    let expected_ohlc = [bars[12].open, bars[12].high, bars[12].low, bars[12].close];
+    match &entity.kind {
+        ShapeKind::HorizontalLine { price } => {
+            assert!(
+                expected_ohlc.iter().any(|&p| (p - *price).abs() <= 1e-9),
+                "expected snapped OHLC price from {:?}, got {price}",
+                expected_ohlc
+            );
+        }
+        other => panic!("expected HorizontalLine, got {other:?}"),
+    }
+    let _ = PointerAction::Propagate;
+}

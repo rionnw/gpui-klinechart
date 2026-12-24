@@ -12,7 +12,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, Corners, DispatchPhase, Edges, FontWeight, HitboxBehavior,
+    App, Bounds, ContentMask, Context, Corners, Edges, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, TextAlign,
     Window, canvas, div, fill, point, px, size,
@@ -274,6 +274,13 @@ impl TreemapStyle {
     #[must_use]
     pub const fn with_show_tooltip(mut self, show: bool) -> Self {
         self.show_tooltip = show;
+        self
+    }
+
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
         self
     }
 
@@ -915,6 +922,18 @@ impl TreemapSharedState {
 type HoverCallback = Box<dyn Fn(Option<&TreemapTile>)>;
 type ClickCallback = Box<dyn Fn(&TreemapTile)>;
 
+/// Native GPUI events emitted by [`TreemapChart`] via [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum TreemapEvent {
+    /// The hovered tile changed (`None` when the pointer leaves or layout resets).
+    HoverChanged(Option<TreemapTile>),
+    /// A leaf tile or group header was clicked.
+    Clicked(TreemapTile),
+    /// The active drill-down group path changed.
+    DrillDownChanged(Vec<String>),
+}
+
 /// Interactive GPUI treemap entity with cached layout, hover tooltips, click
 /// callbacks, and hierarchical drill-down breadcrumbs.
 pub struct TreemapChart {
@@ -927,7 +946,23 @@ pub struct TreemapChart {
     hovered_snapshot: Option<TreemapTile>,
 }
 
+impl EventEmitter<TreemapEvent> for TreemapChart {}
+
 impl TreemapChart {
+    /// Creates a new interactive treemap entity after validating `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`TreemapStyle::validate`] fails.
+    pub fn try_new(
+        nodes: Vec<TreemapNode>,
+        style: TreemapStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(nodes, style, cx))
+    }
+
     /// Creates a new interactive treemap entity from `nodes` and `style`.
     ///
     /// Accepts any `style` without calling [`TreemapStyle::validate`]; if
@@ -969,7 +1004,7 @@ impl TreemapChart {
         };
         if hover_changed {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
     }
@@ -1001,7 +1036,7 @@ impl TreemapChart {
             }
         };
         if hover_cleared && self.hovered_snapshot.take().is_some() {
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
         cx.notify();
         Ok(())
@@ -1053,8 +1088,10 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
         true
     }
@@ -1075,8 +1112,10 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
         true
     }
@@ -1116,33 +1155,26 @@ impl TreemapChart {
         }
         if had_hover {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
         }
+        let path = self.state.borrow().drill_path.clone();
+        cx.emit(TreemapEvent::DrillDownChanged(path));
         cx.notify();
     }
 
-    fn fire_hover(&self, tile: Option<&TreemapTile>) {
+    fn fire_hover(&self, tile: Option<&TreemapTile>, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_hover {
             cb(tile);
         }
+        cx.emit(TreemapEvent::HoverChanged(tile.cloned()));
     }
 
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            let cleared = self.state.borrow_mut().clear_hover();
-            if cleared {
-                self.hovered_snapshot = None;
-                self.fire_hover(None);
-                cx.notify();
-            }
-            return;
-        }
-
         let (index_changed, should_notify, new_tile) = {
             let mut state = self.state.borrow_mut();
             let hit = state.hit_test_window(event.position);
@@ -1170,8 +1202,8 @@ impl TreemapChart {
 
         if index_changed {
             self.hovered_snapshot = new_tile;
-            let snapshot_ref = self.hovered_snapshot.as_ref();
-            self.fire_hover(snapshot_ref);
+            let snapshot_ref = self.hovered_snapshot.clone();
+            self.fire_hover(snapshot_ref.as_ref(), cx);
         }
         if should_notify {
             cx.notify();
@@ -1190,7 +1222,7 @@ impl TreemapChart {
         let cleared = self.state.borrow_mut().clear_hover();
         if cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
             cx.notify();
         }
     }
@@ -1224,14 +1256,17 @@ impl TreemapChart {
         }
         if hover_cleared {
             self.hovered_snapshot = None;
-            self.fire_hover(None);
+            self.fire_hover(None, cx);
+        }
+        if drilled {
+            let path = self.state.borrow().drill_path.clone();
+            cx.emit(TreemapEvent::DrillDownChanged(path));
         }
         if let Some(cb) = &self.on_click {
             cb(&clicked_tile);
         }
-        if drilled || self.on_click.is_some() {
-            cx.notify();
-        }
+        cx.emit(TreemapEvent::Clicked(clicked_tile));
+        cx.notify();
     }
 
     fn render_breadcrumbs(
@@ -1319,8 +1354,7 @@ impl Render for TreemapChart {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache = Rc::clone(&self.text_cache);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         let mut root = div()
             .id(("treemap-chart", cx.entity_id()))
@@ -1351,9 +1385,10 @@ impl Render for TreemapChart {
                 .min_h_0()
                 .on_hover(cx.listener(Self::handle_hover_boundary))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                .on_mouse_move(cx.listener(Self::handle_mouse_move))
                 .child(
                     canvas(
-                        move |bounds, window, cx| {
+                        move |bounds, _window, cx| {
                             let hover_invalidated =
                                 state_prepaint.borrow_mut().ensure_layout(bounds);
                             if hover_invalidated {
@@ -1363,26 +1398,14 @@ impl Render for TreemapChart {
                                         if chart.state.borrow().hovered_index.is_none()
                                             && chart.hovered_snapshot.take().is_some()
                                         {
-                                            chart.fire_hover(None);
+                                            chart.fire_hover(None, cx);
                                             cx.notify();
                                         }
                                     });
                                 });
                             }
-                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
                         },
-                        move |bounds, hitbox, window, cx| {
-                            let weak_for_move = weak_self.clone();
-                            window.on_mouse_event(
-                                move |event: &MouseMoveEvent, phase, window, cx| {
-                                    if phase == DispatchPhase::Bubble {
-                                        let inside = hitbox.is_hovered_at(event.position, window);
-                                        let _ = weak_for_move.update(cx, |chart, cx| {
-                                            chart.handle_mouse_move(event, inside, cx);
-                                        });
-                                    }
-                                },
-                            );
+                        move |bounds, (), window, cx| {
                             let state = state_paint.borrow();
                             if let Some(entry) = &state.cache {
                                 paint_treemap_with_cache(
@@ -1407,7 +1430,8 @@ impl Render for TreemapChart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext as _, Entity, InputEvent as _, TestAppContext};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     fn sample_tree() -> Vec<TreemapNode> {
         vec![
@@ -1752,16 +1776,8 @@ mod tests {
 
         // Hover leaf first.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("draw with tooltip");
         assert_eq!(
@@ -1771,27 +1787,9 @@ mod tests {
 
         // Hover header and click to drill into Technology.
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hdr_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: hdr_pt,
-                    modifiers: gpui_kit::Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hdr_pt, None, cx);
+            window.pointer_down(hdr_pt, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("draw drilled view");
 
@@ -1855,16 +1853,8 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover draw");
         assert!(chart.read_with(cx, |c, _| c.hovered_tile().is_some()));
@@ -1902,16 +1892,8 @@ mod tests {
             )
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: leaf_pt2,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(leaf_pt2, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover before resize");
         hover_events.borrow_mut().clear();
@@ -1954,16 +1936,8 @@ mod tests {
             point(px(hdr.x + 8.0), px(hdr.y + 8.0))
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                gpui_kit::MouseMoveEvent {
-                    position: hdr_pt,
-                    pressed_button: None,
-                    modifiers: gpui_kit::Modifiers::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            let _ = window.draw(cx);
+            window.pointer_move(hdr_pt, None, cx);
+            window.render_frame(cx);
         })
         .expect("hover header");
         assert!(chart.read_with(cx, |c, _| c.hovered_tile().is_some()));

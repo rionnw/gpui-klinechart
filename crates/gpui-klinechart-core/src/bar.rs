@@ -78,6 +78,49 @@ impl Bar {
         Ok(bar)
     }
 
+    /// Creates a bar after sanitizing noisy broker/feed OHLCV fields:
+    /// - Rejects non-finite `open`, `high`, `low`, or `close` with
+    ///   [`BarError::NonFinite`].
+    /// - Expands `high` to `high.max(open).max(close).max(low)` and `low` to
+    ///   `low.min(open).min(close).min(high)` so intrabar glitches never violate
+    ///   `low <= open/close <= high`.
+    /// - Clamps non-finite or negative `volume` to `0.0`.
+    ///
+    /// Prefer strict [`Bar::new`] when inputs are already trusted; use this
+    /// explicit helper when ingesting raw external market feeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BarError::NonFinite`] if any of `open`, `high`, `low`, or
+    /// `close` is `NaN` or infinite.
+    pub fn try_new_clamped(
+        timestamp: i64,
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+        volume: f64,
+    ) -> Result<Self, BarError> {
+        if !open.is_finite() || !high.is_finite() || !low.is_finite() || !close.is_finite() {
+            return Err(BarError::NonFinite);
+        }
+        let clamped_high = high.max(open).max(close).max(low);
+        let clamped_low = low.min(open).min(close).min(high);
+        let clamped_vol = if volume.is_finite() {
+            volume.max(0.0)
+        } else {
+            0.0
+        };
+        Ok(Self {
+            timestamp,
+            open,
+            high: clamped_high,
+            low: clamped_low,
+            close,
+            volume: clamped_vol,
+        })
+    }
+
     /// Validates the OHLCV invariants without allocating.
     ///
     /// # Errors
@@ -230,5 +273,39 @@ mod tests {
             BarError::InvalidRange.to_string(),
             "high must be >= low and open/close must lie within [low, high]"
         );
+    }
+
+    #[test]
+    fn try_new_clamped_sanitizes_bounds_and_volume_and_rejects_non_finite_ohlc() {
+        let clamped = Bar::try_new_clamped(500, 10.0, 9.5, 11.5, 12.0, -42.0).unwrap();
+        assert_eq!(clamped.timestamp, 500);
+        assert_eq!(clamped.open, 10.0);
+        assert_eq!(clamped.high, 12.0);
+        assert_eq!(clamped.low, 9.5);
+        assert_eq!(clamped.close, 12.0);
+        assert_eq!(clamped.volume, 0.0);
+        assert!(clamped.validate().is_ok());
+
+        let nan_vol = Bar::try_new_clamped(501, 10.0, 11.0, 9.0, 10.5, f64::NAN).unwrap();
+        assert_eq!(nan_vol.volume, 0.0);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                Bar::try_new_clamped(1, bad, 11.0, 9.0, 10.0, 10.0).unwrap_err(),
+                BarError::NonFinite
+            );
+            assert_eq!(
+                Bar::try_new_clamped(1, 10.0, bad, 9.0, 10.0, 10.0).unwrap_err(),
+                BarError::NonFinite
+            );
+            assert_eq!(
+                Bar::try_new_clamped(1, 10.0, 11.0, bad, 10.0, 10.0).unwrap_err(),
+                BarError::NonFinite
+            );
+            assert_eq!(
+                Bar::try_new_clamped(1, 10.0, 11.0, 9.0, bad, 10.0).unwrap_err(),
+                BarError::NonFinite
+            );
+        }
     }
 }

@@ -213,7 +213,19 @@ pub struct PriceLinePrimitive {
     entries: Vec<PriceLineEntry>,
 }
 
+impl Default for PriceLinePrimitive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PriceLinePrimitive {
+    /// Creates an empty price line collection targeting [`PaneId::Main`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new(PaneId::Main).expect("main pane is always valid")
+    }
+
     /// Creates a new price line collection targeting `pane`.
     ///
     /// # Errors

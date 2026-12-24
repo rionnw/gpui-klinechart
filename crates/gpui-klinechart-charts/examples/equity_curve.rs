@@ -128,7 +128,7 @@ impl EquityDemoView {
         }
     }
 
-    fn toggle_fill(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_fill(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.fill_mode = match self.fill_mode {
             EquityFillMode::ZeroBaseline => EquityFillMode::Area,
             EquityFillMode::Area => EquityFillMode::None,
@@ -137,17 +137,17 @@ impl EquityDemoView {
         self.sync_chart(false, cx);
     }
 
-    fn toggle_drawdown(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_drawdown(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_drawdown = !self.show_drawdown;
         self.sync_chart(false, cx);
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         self.sync_chart(false, cx);
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         self.sync_chart(false, cx);
     }
@@ -234,7 +234,7 @@ fn toolbar_button(
     label: impl Into<SharedString>,
     active: bool,
     ui: UiPalette,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -248,7 +248,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(if active { ui.active_text } else { ui.text })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label.into())
 }
 
@@ -445,7 +445,7 @@ impl Render for EquityDemoView {
                                 TimeRange::Months3.label(),
                                 self.range == TimeRange::Months3,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.set_range(TimeRange::Months3, cx);
                                 }),
                             ))
@@ -454,7 +454,7 @@ impl Render for EquityDemoView {
                                 TimeRange::Year1.label(),
                                 self.range == TimeRange::Year1,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.set_range(TimeRange::Year1, cx);
                                 }),
                             ))
@@ -463,7 +463,7 @@ impl Render for EquityDemoView {
                                 TimeRange::All.label(),
                                 self.range == TimeRange::All,
                                 ui,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.set_range(TimeRange::All, cx);
                                 }),
                             ))

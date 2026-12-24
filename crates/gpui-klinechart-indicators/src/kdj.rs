@@ -58,6 +58,27 @@ impl Kdj {
         self.d_smooth
     }
 
+    /// Plot identifier for the K line (`"k"`).
+    pub const PLOT_K: &'static str = "k";
+    /// Plot identifier for the D line (`"d"`).
+    pub const PLOT_D: &'static str = "d";
+    /// Plot identifier for the J line (`"j"`).
+    pub const PLOT_J: &'static str = "j";
+
+    /// Creates a KDJ indicator with `period >= 1`, `k_smooth >= 1`, and
+    /// `d_smooth >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] if any period is `0`.
+    pub fn try_new(
+        period: usize,
+        k_smooth: usize,
+        d_smooth: usize,
+    ) -> Result<Self, IndicatorError> {
+        Self::new(period, k_smooth, d_smooth)
+    }
+
     /// Creates a KDJ indicator with `period >= 1`, `k_smooth >= 1`, and
     /// `d_smooth >= 1`.
     ///
@@ -75,9 +96,12 @@ impl Kdj {
             k_smooth,
             d_smooth,
             plots: [
-                IndicatorPlot::line("k", format!("KDJ({period},{k_smooth},{d_smooth}) K")),
-                IndicatorPlot::line("d", "D"),
-                IndicatorPlot::line("j", "J"),
+                IndicatorPlot::line(
+                    Self::PLOT_K,
+                    format!("KDJ({period},{k_smooth},{d_smooth}) K"),
+                ),
+                IndicatorPlot::line(Self::PLOT_D, "D"),
+                IndicatorPlot::line(Self::PLOT_J, "J"),
             ],
             prev_k: None,
             last_k: None,

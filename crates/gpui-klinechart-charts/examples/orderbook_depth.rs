@@ -75,7 +75,7 @@ impl OrderBookDepthView {
         cx.notify();
     }
 
-    fn toggle_mode(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_mode(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.value_mode = match self.value_mode {
             DepthValueMode::Quantity => DepthValueMode::Notional,
             DepthValueMode::Notional => DepthValueMode::Quantity,
@@ -84,17 +84,17 @@ impl OrderBookDepthView {
         self.sync_style(cx);
     }
 
-    fn toggle_mirror(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_mirror(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.mirror_hover = !self.mirror_hover;
         self.sync_style(cx);
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         self.sync_style(cx);
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         self.sync_style(cx);
     }
@@ -151,7 +151,7 @@ fn toolbar_button(
     label: &'static str,
     active: bool,
     ui: UiPalette,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -165,7 +165,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(if active { ui.active_text } else { ui.text })
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label)
 }
 

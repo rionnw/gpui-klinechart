@@ -262,6 +262,20 @@ impl ChartRuntime {
         let view_timestamps = time_projection
             .as_ref()
             .map(|_| self.cached_view_timestamps());
+        let inferred_bar_step_ms = view_timestamps
+            .as_deref()
+            .and_then(|(_, (first_step, last_step))| last_step.or(*first_step));
+        let nearest_bar = if self.model.is_scalar_main() {
+            None
+        } else {
+            let view_len = self.model.view_len();
+            logical_index
+                .filter(|v| v.is_finite() && view_len > 0)
+                .and_then(|logical| {
+                    let clamped = logical.round().clamp(0.0, (view_len - 1) as f64) as usize;
+                    self.model.view_bar(clamped)
+                })
+        };
 
         ChartPointerEvent {
             kind,
@@ -280,6 +294,9 @@ impl ChartRuntime {
             time_projection,
             container_origin_x,
             view_timestamps,
+            nearest_bar,
+            inferred_bar_step_ms,
+            effective_crosshair_mode: effective_mode,
         }
     }
 

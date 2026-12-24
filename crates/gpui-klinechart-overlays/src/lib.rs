@@ -66,9 +66,10 @@ pub use marks::{BarMark, MarkHit, MarkPosition, MarkShape, MarksPrimitive, Times
 pub use price_line::{PriceLineHit, PriceLineLabelAlign, PriceLinePrimitive, PriceLineSpec};
 #[cfg(feature = "shapes")]
 pub use shapes::{
-    DrawingTool, MagnetMode, MarqueeSelection, MeasureOverlay, ShapeAnchor, ShapeEntity, ShapeHit,
-    ShapeInteractionOutcome, ShapeKind, ShapeStyle, ShapesInteractionHelper, ShapesPrimitive,
-    VwapPriceSource, snap_anchor_to_store, snap_anchor_to_store_weak,
+    AnchoredVwapPoint, DrawingTool, MagnetMode, MarqueeSelection, MeasureOverlay, ShapeAnchor,
+    ShapeEntity, ShapeHit, ShapeInteractionOutcome, ShapeKind, ShapeStyle, ShapesInteractionHelper,
+    ShapesPrimitive, VwapPriceSource, compute_anchored_vwap, snap_anchor_to_store,
+    snap_anchor_to_store_weak,
 };
 #[cfg(feature = "trading")]
 pub use trading::{

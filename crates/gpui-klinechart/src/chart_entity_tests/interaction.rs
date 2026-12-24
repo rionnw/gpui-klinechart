@@ -1394,3 +1394,319 @@ fn entity_double_click_runs_after_intercept_and_honors_scale_options(cx: &mut Te
         );
     });
 }
+
+#[gpui_kit::test]
+fn entity_gpui_actions_and_custom_keybindings_work_and_respect_option(cx: &mut TestAppContext) {
+    use crate::actions::{
+        KLINE_CHART_KEY_CONTEXT, PageLeft, PageRight, PanLeft, PanLeftStep, PanRight, PanRightStep,
+        ResetView, ScrollToOldest, ScrollToRealtime, ZoomIn, ZoomOut, bind_default_keybindings,
+    };
+    use crate::{ChartEvent, ViewportChangeSource};
+    use gpui_kit::{KeyBinding, KeyDownEvent, Keystroke};
+
+    let bars = demo_bars();
+    let (chart, view_sources) = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        let sources: Rc<RefCell<Vec<ViewportChangeSource>>> = Rc::new(RefCell::new(Vec::new()));
+        let sources_sub = sources.clone();
+        cx.subscribe(&chart, move |_entity, event: &ChartEvent, _cx| {
+            if let ChartEvent::ViewportChanged { source, .. } = event {
+                sources_sub.borrow_mut().push(*source);
+            }
+        })
+        .detach();
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_set_bar_spacing(12.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+        });
+        (chart, sources)
+    });
+
+    let ro = |cx: &gpui_kit::App| {
+        chart
+            .read(cx)
+            .state
+            .borrow()
+            .model
+            .time_scale()
+            .right_offset()
+    };
+    let bs = |cx: &gpui_kit::App| {
+        chart
+            .read(cx)
+            .state
+            .borrow()
+            .model
+            .time_scale()
+            .bar_spacing()
+    };
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(800.0), px(420.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let fh = chart.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        window.render_frame(cx);
+        view_sources.borrow_mut().clear();
+
+        // 1. Direct GPUI action dispatch works for every chart navigation action.
+        let ro0 = ro(cx);
+        fh.dispatch_action(&PanLeft, window, cx);
+        window.render_frame(cx);
+        let ro_after_left = ro(cx);
+        assert!(ro_after_left < ro0, "PanLeft must pan older");
+
+        fh.dispatch_action(&PanRightStep, window, cx);
+        window.render_frame(cx);
+        assert!((ro(cx) - (ro_after_left + 1.0)).abs() < 1e-6);
+
+        fh.dispatch_action(&PanLeftStep, window, cx);
+        window.render_frame(cx);
+        assert!((ro(cx) - ro_after_left).abs() < 1e-6);
+
+        fh.dispatch_action(&PanRight, window, cx);
+        window.render_frame(cx);
+        assert!((ro(cx) - ro0).abs() < 1e-6);
+
+        fh.dispatch_action(&PageLeft, window, cx);
+        window.render_frame(cx);
+        let ro_after_page_left = ro(cx);
+        assert!(ro_after_page_left < ro0);
+
+        fh.dispatch_action(&PageRight, window, cx);
+        window.render_frame(cx);
+        assert!(ro(cx) > ro_after_page_left);
+
+        let bs0 = bs(cx);
+        fh.dispatch_action(&ZoomIn, window, cx);
+        window.render_frame(cx);
+        let bs_in = bs(cx);
+        assert!(bs_in > bs0);
+
+        fh.dispatch_action(&ZoomOut, window, cx);
+        window.render_frame(cx);
+        assert!((bs(cx) - bs0).abs() < 1e-6);
+
+        fh.dispatch_action(&ScrollToOldest, window, cx);
+        window.render_frame(cx);
+        let ro_oldest = ro(cx);
+        assert!(ro_oldest < ro0);
+
+        fh.dispatch_action(&ScrollToRealtime, window, cx);
+        window.render_frame(cx);
+        assert!(ro(cx) > ro_oldest);
+
+        fh.dispatch_action(&ResetView, window, cx);
+        window.render_frame(cx);
+
+        // 2. Host custom keybinding scoped to KLINE_CHART_KEY_CONTEXT overrides default keys
+        //    without double-triggering fallback on_key_down.
+        bind_default_keybindings(cx);
+        cx.bind_keys([
+            KeyBinding::new("h", PanLeft, Some(KLINE_CHART_KEY_CONTEXT)),
+            KeyBinding::new("left", ZoomOut, Some(KLINE_CHART_KEY_CONTEXT)),
+        ]);
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(14.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+
+        // Pressing "h" invokes custom-bound PanLeft.
+        let before_h = ro(cx);
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke::parse("h").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(ro(cx) < before_h);
+
+        // Pressing "left" invokes custom-bound ZoomOut and does NOT also trigger fallback PanLeft.
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(14.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+        fh.dispatch_action(&ZoomOut, window, cx);
+        window.render_frame(cx);
+        let expected_bs = bs(cx);
+        let expected_ro = ro(cx);
+
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(14.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let bs_before_left = bs(cx);
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke::parse("left").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            bs(cx) < bs_before_left,
+            "rebound 'left' must dispatch ZoomOut"
+        );
+        assert!(
+            (bs(cx) - expected_bs).abs() < 1e-9 && (ro(cx) - expected_ro).abs() < 1e-9,
+            "rebound 'left' must match ZoomOut exactly without double-firing fallback PanLeft"
+        );
+
+        // 3. Disabling enable_keyboard_navigation causes actions to propagate without mutating.
+        chart.update(cx, |c, cx| {
+            let mut opts = c.options();
+            opts.enable_keyboard_navigation = false;
+            c.try_set_options(opts, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let ro_locked = ro(cx);
+        let bs_locked = bs(cx);
+        fh.dispatch_action(&PanLeft, window, cx);
+        fh.dispatch_action(&ZoomIn, window, cx);
+        window.render_frame(cx);
+        assert!((ro(cx) - ro_locked).abs() < 1e-9);
+        assert!((bs(cx) - bs_locked).abs() < 1e-9);
+    })
+    .expect("gpui actions test");
+
+    assert!(
+        view_sources.borrow().contains(&ViewportChangeSource::User),
+        "dispatched GPUI navigation actions must emit ViewportChangeSource::User"
+    );
+}
+
+#[gpui_kit::test]
+fn entity_trackpad_ongoing_scroll_locks_axis_across_frames(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase};
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.try_set_bar_spacing(12.0, cx).unwrap();
+            c.try_set_right_offset(0.0, cx).unwrap();
+            let mut opts = c.options();
+            opts.handle_scroll.dominant_axis_lock = true;
+            opts.handle_scale.wheel_zoom_requires_modifier = false;
+            c.try_set_options(opts, cx).unwrap();
+        });
+        chart
+    });
+
+    let ro = |cx: &gpui_kit::App| {
+        chart
+            .read(cx)
+            .state
+            .borrow()
+            .model
+            .time_scale()
+            .right_offset()
+    };
+    let bs = |cx: &gpui_kit::App| {
+        chart
+            .read(cx)
+            .state
+            .borrow()
+            .model
+            .time_scale()
+            .bar_spacing()
+    };
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(800.0), px(420.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let plot_pos = point(px(360.0), px(200.0));
+        let bs0 = bs(cx);
+        let ro0 = ro(cx);
+
+        // Frame 1 (Started): horizontal-dominant gesture locks axis to Horizontal.
+        window.dispatch_event(
+            ScrollEvent {
+                position: plot_pos,
+                delta: ScrollDelta::Pixels(point(px(24.0), px(2.0))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: TouchPhase::Started,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        let ro1 = ro(cx);
+        assert!(ro1 < ro0, "horizontal trackpad start must pan");
+        assert!((bs(cx) - bs0).abs() < 1e-9);
+
+        // Frame 2 (Moved): slight vertical drift (dx=3, dy=4) within OngoingScroll
+        // hysteresis must stay locked to Horizontal pan rather than flipping into zoom.
+        window.dispatch_event(
+            ScrollEvent {
+                position: plot_pos,
+                delta: ScrollDelta::Pixels(point(px(3.0), px(4.0))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            ro(cx) < ro1,
+            "locked horizontal gesture must continue panning"
+        );
+        assert!(
+            (bs(cx) - bs0).abs() < 1e-9,
+            "slight vertical drift inside locked horizontal gesture must not zoom"
+        );
+
+        // Frame 3 (Ended) unlocks; new vertical gesture zooms cleanly.
+        window.dispatch_event(
+            ScrollEvent {
+                position: plot_pos,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: TouchPhase::Ended,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            ScrollEvent {
+                position: plot_pos,
+                delta: ScrollDelta::Pixels(point(px(1.0), px(18.0))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: TouchPhase::Started,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            (bs(cx) - bs0).abs() > 1e-6,
+            "new vertical gesture after TouchPhase::Ended must zoom"
+        );
+    })
+    .expect("ongoing scroll axis lock test");
+}

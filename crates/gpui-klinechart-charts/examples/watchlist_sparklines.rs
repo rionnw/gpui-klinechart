@@ -84,27 +84,27 @@ impl WatchlistView {
         }
     }
 
-    fn toggle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         cx.notify();
     }
 
-    fn toggle_trend(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trend(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.red_up = !self.red_up;
         cx.notify();
     }
 
-    fn toggle_ref(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_ref(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_ref_line = !self.show_ref_line;
         cx.notify();
     }
 
-    fn toggle_intraday(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_intraday(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_intraday_slots = !self.show_intraday_slots;
         cx.notify();
     }
 
-    fn toggle_sample(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sample(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.sample_mode = self.sample_mode.next();
         cx.notify();
     }
@@ -129,7 +129,7 @@ fn toolbar_button(
     border: Hsla,
     bg: Hsla,
     text: Hsla,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -143,7 +143,7 @@ fn toolbar_button(
         .text_size(px(12.0))
         .text_color(text)
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_click(handler)
         .child(label)
 }
 
@@ -256,113 +256,111 @@ impl Render for WatchlistView {
                 spark_style = spark_style.with_total_slots(slots);
             }
 
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(px(18.0))
-                    .h(px(58.0))
-                    .bg(row_bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text)
-                                            .child(row.symbol),
-                                    )
-                                    .when(row.highlighted, |this| {
-                                        this.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(badge_bg)
-                                                .text_size(px(9.5))
-                                                .text_color(badge_fg)
-                                                .child("GAP UP"),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_size(px(11.5)).text_color(muted).child(row.name)),
-                    )
-                    .child(
-                        div()
-                            .w(px(124.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(108.0))
-                                    .h(px(38.0))
-                                    .child(sparkline(row.prices.clone(), spark_style)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(118.0))
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(text)
-                                    .child(row.price_text),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(muted)
-                                    .child(row.subtitle),
-                            ),
-                    )
-                    .child(
-                        div().w(px(96.0)).flex().justify_end().child(
+            list =
+                list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(18.0))
+                        .h(px(58.0))
+                        .bg(row_bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
                             div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(badge_bg)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(text)
+                                                .child(row.symbol),
+                                        )
+                                        .when(row.highlighted, |this| {
+                                            this.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(badge_bg)
+                                                    .text_size(px(9.5))
+                                                    .text_color(badge_fg)
+                                                    .child("GAP UP"),
+                                            )
+                                        }),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(muted).child(row.name)),
+                        )
+                        .child(
+                            div()
+                                .w(px(124.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().w(px(108.0)).h(px(38.0)).child(
+                                    sparkline(row.prices.clone(), spark_style).id(row.symbol),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(118.0))
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text)
+                                        .child(row.price_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(muted)
+                                        .child(row.subtitle),
+                                ),
+                        )
+                        .child(
+                            div().w(px(96.0)).flex().justify_end().child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(badge_bg)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(badge_fg)
+                                    .child(row.change_pct_text),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.0))
+                                .text_right()
+                                .text_size(px(12.5))
                                 .text_color(badge_fg)
-                                .child(row.change_pct_text),
+                                .child(row.change_text),
+                        )
+                        .child(
+                            div()
+                                .w(px(92.0))
+                                .text_right()
+                                .text_size(px(12.5))
+                                .text_color(period_color)
+                                .child(row.period_text),
                         ),
-                    )
-                    .child(
-                        div()
-                            .w(px(88.0))
-                            .text_right()
-                            .text_size(px(12.5))
-                            .text_color(badge_fg)
-                            .child(row.change_text),
-                    )
-                    .child(
-                        div()
-                            .w(px(92.0))
-                            .text_right()
-                            .text_size(px(12.5))
-                            .text_color(period_color)
-                            .child(row.period_text),
-                    ),
-            );
+                );
         }
 
         div()

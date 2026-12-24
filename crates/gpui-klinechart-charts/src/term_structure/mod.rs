@@ -13,15 +13,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div,
+    App, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 use gpui_klinechart::{ChartRenderCache, Color, LineStyle, TrendPalette, ValueFormatter};
 
 use self::paint::{
     CanonicalSlot, LegendChipHit, TermLayout, TermRenderCache, collect_canonical_slots,
-    paint_term_structure_cached, slot_index_for_x,
+    ensure_term_frame, paint_term_structure_cached, paint_term_structure_from_cache,
+    slot_index_for_x,
 };
 use crate::ChartsError;
 use crate::render_util::opt_arc_eq;
@@ -152,6 +153,32 @@ impl TermReferenceX {
     pub fn new(x: f64, label: impl Into<String>, line: LineStyle) -> Self {
         Self {
             x,
+            label: label.into(),
+            line,
+        }
+    }
+}
+
+/// Horizontal reference line rendered across the plot (e.g. 20D realized
+/// historical volatility on an IV skew chart or policy rate on a yield curve).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct TermReferenceY {
+    /// Vertical value in the series' Y domain.
+    pub y: f64,
+    /// Optional pill caption displayed near the right edge of the line (e.g. `"20D HV 18.4%"`).
+    pub label: String,
+    /// Stroke styling for the horizontal guide line and badge border.
+    pub line: LineStyle,
+}
+
+impl TermReferenceY {
+    /// Creates a new [`TermReferenceY`].
+    #[must_use]
+    pub fn new(y: f64, label: impl Into<String>, line: LineStyle) -> Self {
+        Self {
+            y,
             label: label.into(),
             line,
         }
@@ -430,6 +457,8 @@ pub struct TermStructureStyle {
     pub interpolation: CurveInterpolation,
     /// Optional vertical reference line (e.g. ATM strike or spot tenor).
     pub reference_x: Option<TermReferenceX>,
+    /// Optional horizontal reference lines (e.g. 20D HV or policy target rate).
+    pub reference_y: Vec<TermReferenceY>,
     /// Optional `(primary_idx, compare_idx)` pair filled with crossing-split spread shading.
     pub spread_fill: Option<(usize, usize)>,
     /// Optional translucent envelope bands shaded between pairs of series
@@ -479,6 +508,7 @@ impl std::fmt::Debug for TermStructureStyle {
             .field("x_axis_mode", &self.x_axis_mode)
             .field("interpolation", &self.interpolation)
             .field("reference_x", &self.reference_x)
+            .field("reference_y", &self.reference_y)
             .field("spread_fill", &self.spread_fill)
             .field("band_fills", &self.band_fills)
             .field("background", &self.background)
@@ -511,6 +541,7 @@ impl PartialEq for TermStructureStyle {
             && self.x_axis_mode == other.x_axis_mode
             && self.interpolation == other.interpolation
             && self.reference_x == other.reference_x
+            && self.reference_y == other.reference_y
             && self.spread_fill == other.spread_fill
             && self.band_fills == other.band_fills
             && self.background == other.background
@@ -548,6 +579,7 @@ impl TermStructureStyle {
             x_axis_mode: TermXAxisMode::Categorical,
             interpolation: CurveInterpolation::MonotoneCubic,
             reference_x: None,
+            reference_y: Vec::new(),
             spread_fill: None,
             band_fills: Vec::new(),
             background: Color::from_rgb_hex(0x0d1117),
@@ -578,6 +610,7 @@ impl TermStructureStyle {
             x_axis_mode: TermXAxisMode::Categorical,
             interpolation: CurveInterpolation::MonotoneCubic,
             reference_x: None,
+            reference_y: Vec::new(),
             spread_fill: None,
             band_fills: Vec::new(),
             background: Color::from_rgb_hex(0xffffff),
@@ -625,6 +658,13 @@ impl TermStructureStyle {
     #[must_use]
     pub fn with_reference_x(mut self, reference_x: Option<TermReferenceX>) -> Self {
         self.reference_x = reference_x;
+        self
+    }
+
+    /// Sets [`Self::reference_y`].
+    #[must_use]
+    pub fn with_reference_y(mut self, reference_y: Vec<TermReferenceY>) -> Self {
+        self.reference_y = reference_y;
         self
     }
 
@@ -700,6 +740,13 @@ impl TermStructureStyle {
         self
     }
 
+    /// Sets [`Self::font_family`].
+    #[must_use]
+    pub fn with_font_family(mut self, font_family: impl Into<String>) -> Self {
+        self.font_family = font_family.into();
+        self
+    }
+
     /// Validates numeric layout, scaling, and reference line styling parameters.
     ///
     /// # Errors
@@ -748,6 +795,15 @@ impl TermStructureStyle {
             }
             rx.line.validate()?;
         }
+        for ry in &self.reference_y {
+            if !ry.y.is_finite() {
+                return Err(ChartsError::InvalidFiniteValue {
+                    field: "reference_y.y",
+                    value: ry.y,
+                });
+            }
+            ry.line.validate()?;
+        }
         Ok(())
     }
 }
@@ -765,7 +821,7 @@ pub fn paint_term_structure(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let _ = paint_term_structure_cached(
+    paint_term_structure_cached(
         series,
         style,
         hover,
@@ -801,7 +857,35 @@ pub struct TermStructureChart {
     legend_hits: Rc<RefCell<Vec<LegendChipHit>>>,
 }
 
+/// Native GPUI events emitted by [`TermStructureChart`] via
+/// [`gpui_kit::EventEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum TermStructureEvent {
+    /// The hovered canonical X slot changed (`None` when leaving the plot).
+    HoverChanged(Option<TermHoverInfo>),
+    /// A canonical X slot inside the plot was clicked.
+    Clicked(TermHoverInfo),
+}
+
+impl EventEmitter<TermStructureEvent> for TermStructureChart {}
+
 impl TermStructureChart {
+    /// Creates a new interactive [`TermStructureChart`] entity after validating
+    /// `style`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartsError`] if [`TermStructureStyle::validate`] fails.
+    pub fn try_new(
+        series: Vec<TermSeries>,
+        style: TermStructureStyle,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, ChartsError> {
+        style.validate()?;
+        Ok(Self::new(series, style, cx))
+    }
+
     /// Creates a new interactive [`TermStructureChart`] entity.
     ///
     /// Accepts any `style` without calling [`TermStructureStyle::validate`];
@@ -841,10 +925,11 @@ impl TermStructureChart {
         self.data_revision = self.data_revision.wrapping_add(1);
         self.render_cache.borrow_mut().take();
         self.rebuild_slots();
-        if self.hover.take().is_some()
-            && let Some(cb) = &self.on_hover
-        {
-            cb(None);
+        if self.hover.take().is_some() {
+            if let Some(cb) = &self.on_hover {
+                cb(None);
+            }
+            cx.emit(TermStructureEvent::HoverChanged(None));
         }
         cx.notify();
     }
@@ -869,11 +954,11 @@ impl TermStructureChart {
         self.style = Rc::new(style);
         self.style_revision = self.style_revision.wrapping_add(1);
         self.render_cache.borrow_mut().take();
-        if layout_changed
-            && self.hover.take().is_some()
-            && let Some(cb) = &self.on_hover
-        {
-            cb(None);
+        if layout_changed && self.hover.take().is_some() {
+            if let Some(cb) = &self.on_hover {
+                cb(None);
+            }
+            cx.emit(TermStructureEvent::HoverChanged(None));
         }
         cx.notify();
         Ok(())
@@ -909,14 +994,18 @@ impl TermStructureChart {
                 h.slot_index = new_idx;
                 h.x = slot.x;
                 h.label = slot.label.clone();
-                if changed && let Some(cb) = &self.on_hover {
-                    cb(self.hover.as_ref());
+                if changed {
+                    if let Some(cb) = &self.on_hover {
+                        cb(self.hover.as_ref());
+                    }
+                    cx.emit(TermStructureEvent::HoverChanged(self.hover.clone()));
                 }
             } else {
                 self.hover = None;
                 if let Some(cb) = &self.on_hover {
                     cb(None);
                 }
+                cx.emit(TermStructureEvent::HoverChanged(None));
             }
         }
         cx.notify();
@@ -955,14 +1044,11 @@ impl TermStructureChart {
     }
 
     fn hit_test_legend(&self, abs_x: f32, abs_y: f32) -> Option<String> {
-        let hits = self.legend_hits.borrow().clone();
-        for chip in hits {
-            let x0 = f32::from(chip.bounds.origin.x);
-            let y0 = f32::from(chip.bounds.origin.y);
-            let x1 = x0 + f32::from(chip.bounds.size.width);
-            let y1 = y0 + f32::from(chip.bounds.size.height);
-            if abs_x >= x0 && abs_x <= x1 && abs_y >= y0 && abs_y <= y1 {
-                return Some(chip.series_id);
+        let pt = point(px(abs_x), px(abs_y));
+        let hits = self.legend_hits.borrow();
+        for chip in hits.iter() {
+            if chip.bounds.contains(&pt) {
+                return Some(chip.series_id.clone());
             }
         }
         None
@@ -989,14 +1075,16 @@ impl TermStructureChart {
         if let Some(info) = self.resolve_hover(layout, abs_x, abs_y) {
             let prev_slot = self.hover.as_ref().map(|h| h.slot_index);
             self.hover = Some(info.clone());
-            if prev_slot != Some(info.slot_index)
-                && let Some(cb) = &self.on_hover
-            {
-                cb(self.hover.as_ref());
+            if prev_slot != Some(info.slot_index) {
+                if let Some(cb) = &self.on_hover {
+                    cb(self.hover.as_ref());
+                }
+                cx.emit(TermStructureEvent::HoverChanged(self.hover.clone()));
             }
             if let Some(cb) = &self.on_click {
                 cb(&info);
             }
+            cx.emit(TermStructureEvent::Clicked(info));
             cx.notify();
         }
     }
@@ -1017,6 +1105,7 @@ impl TermStructureChart {
                 if let Some(cb) = &self.on_hover {
                     cb(None);
                 }
+                cx.emit(TermStructureEvent::HoverChanged(None));
                 cx.notify();
             }
             return;
@@ -1026,10 +1115,11 @@ impl TermStructureChart {
             let prev_slot = self.hover.as_ref().map(|h| h.slot_index);
             let next_slot = next_hover.as_ref().map(|h| h.slot_index);
             self.hover = next_hover;
-            if prev_slot != next_slot
-                && let Some(cb) = &self.on_hover
-            {
-                cb(self.hover.as_ref());
+            if prev_slot != next_slot {
+                if let Some(cb) = &self.on_hover {
+                    cb(self.hover.as_ref());
+                }
+                cx.emit(TermStructureEvent::HoverChanged(self.hover.clone()));
             }
             cx.notify();
         }
@@ -1045,6 +1135,7 @@ impl TermStructureChart {
             if let Some(cb) = &self.on_hover {
                 cb(None);
             }
+            cx.emit(TermStructureEvent::HoverChanged(None));
             cx.notify();
         }
     }
@@ -1052,18 +1143,24 @@ impl TermStructureChart {
 
 impl Render for TermStructureChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let series = Rc::clone(&self.series);
-        let style = Rc::clone(&self.style);
+        let series_prepaint = Rc::clone(&self.series);
+        let series_paint = Rc::clone(&self.series);
+        let style_prepaint = Rc::clone(&self.style);
+        let style_paint = Rc::clone(&self.style);
         let hover = self.hover.clone();
-        let slots = Rc::clone(&self.slots);
+        let slots_prepaint = Rc::clone(&self.slots);
+        let slots_paint = Rc::clone(&self.slots);
         let data_revision = self.data_revision;
         let style_revision = self.style_revision;
         let last_layout = Rc::clone(&self.last_layout);
-        let render_cache = Rc::clone(&self.render_cache);
-        let text_cache = Rc::clone(&self.text_cache);
+        let render_cache_prepaint = Rc::clone(&self.render_cache);
+        let render_cache_paint = Rc::clone(&self.render_cache);
+        let text_cache_prepaint = Rc::clone(&self.text_cache);
+        let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
+        let weak_for_sync = cx.entity().downgrade();
 
         div()
             .id(("term-structure-chart", cx.entity_id()))
@@ -1074,23 +1171,55 @@ impl Render for TermStructureChart {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        let (layout, hits) = paint_term_structure_cached(
-                            &series,
-                            &style,
-                            hover.as_ref(),
-                            Some(&slots),
-                            Some((&render_cache, data_revision, style_revision)),
-                            Some(text_cache.as_ref()),
+                    move |bounds, window, cx| {
+                        let prev = last_layout.get();
+                        let (layout, hits) = ensure_term_frame(
+                            &series_prepaint,
+                            &style_prepaint,
+                            &slots_prepaint,
+                            render_cache_prepaint.as_ref(),
+                            data_revision,
+                            style_revision,
+                            Some(text_cache_prepaint.as_ref()),
                             #[cfg(test)]
                             Some(&rebuild_counter),
                             bounds,
                             window,
-                            cx,
                         );
                         last_layout.set(layout);
                         *legend_hits.borrow_mut() = hits;
+                        let geom_changed = match (prev, layout) {
+                            (Some(a), Some(b)) => a.container != b.container || a.plot != b.plot,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if geom_changed {
+                            let weak = weak_for_sync.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |chart, cx| {
+                                    if chart.hover.take().is_some() {
+                                        if let Some(cb) = &chart.on_hover {
+                                            cb(None);
+                                        }
+                                        cx.emit(TermStructureEvent::HoverChanged(None));
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    move |bounds, (), window, cx| {
+                        paint_term_structure_from_cache(
+                            &series_paint,
+                            &style_paint,
+                            hover.as_ref(),
+                            &slots_paint,
+                            render_cache_paint.as_ref(),
+                            Some(text_cache_paint.as_ref()),
+                            bounds,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),

@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use gpui_kit::{CursorStyle, KeyDownEvent, MouseButton};
-use gpui_klinechart::core::BarStore;
+use gpui_klinechart::core::{Bar, BarStore};
 use gpui_klinechart::{ChartHitRegion, ChartPointerEvent, PointerAction, PointerEventKind};
 
 use crate::error::{OverlayError, ShapeId, validate_finite};
@@ -58,12 +58,27 @@ pub struct ShapeInteractionOutcome {
     pub action: PointerAction,
     /// New active drawing tool if this event changed the tool.
     pub tool_changed_to: Option<DrawingTool>,
-    /// Committed shape ID created or restored by this event.
+    /// Primary/last committed shape ID created or restored by this event.
+    ///
+    /// For multi-shape operations (batch duplicate, clone-on-drag, batch undo/redo),
+    /// inspect [`Self::created_ids`] to receive every affected ID.
     pub created: Option<ShapeId>,
-    /// Committed shape ID modified by this event.
+    /// Primary/last committed shape ID modified by this event.
+    ///
+    /// For multi-shape operations (multi-select drag, nudge, batch undo/redo),
+    /// inspect [`Self::modified_ids`] to receive every affected ID.
     pub modified: Option<ShapeId>,
-    /// Shape ID deleted or undone-from-add by this event.
+    /// Primary/last shape ID deleted or undone-from-add by this event.
+    ///
+    /// For multi-shape operations (multi-select delete, batch undo/redo),
+    /// inspect [`Self::deleted_ids`] to receive every affected ID.
     pub deleted: Option<ShapeId>,
+    /// All committed shape IDs created or restored by this event in operation order.
+    pub created_ids: Vec<ShapeId>,
+    /// All committed shape IDs modified by this event in operation order.
+    pub modified_ids: Vec<ShapeId>,
+    /// All shape IDs deleted or undone-from-add by this event in operation order.
+    pub deleted_ids: Vec<ShapeId>,
     /// New primary selection state if `shapes.selected()` changed.
     pub selection_changed: Option<Option<ShapeId>>,
     /// Shape ID requesting inline text/price editing.
@@ -368,26 +383,96 @@ fn snap_anchor_to_store_weak_with_series(
     }
 }
 
+fn snap_anchor_to_bar(anchor: ShapeAnchor, bar: Bar) -> ShapeAnchor {
+    if !anchor.price.is_finite() {
+        return anchor;
+    }
+    let mut best_price = anchor.price;
+    let mut best_dist = f64::INFINITY;
+    for price in [bar.open, bar.high, bar.low, bar.close] {
+        if price.is_finite() {
+            let dist = (price - anchor.price).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_price = price;
+            }
+        }
+    }
+    ShapeAnchor::new(bar.timestamp, best_price)
+}
+
+fn snap_anchor_to_bar_weak(
+    anchor: ShapeAnchor,
+    bar: Bar,
+    max_distance_px: f64,
+    price_to_y: &dyn Fn(f64) -> Option<f64>,
+) -> ShapeAnchor {
+    if !anchor.price.is_finite() || !max_distance_px.is_finite() || max_distance_px <= 0.0 {
+        return anchor;
+    }
+    let Some(cursor_y) = price_to_y(anchor.price).filter(|y| y.is_finite()) else {
+        return anchor;
+    };
+    let mut best_price = None;
+    let mut best_px_dist = f64::INFINITY;
+    for price in [bar.open, bar.high, bar.low, bar.close] {
+        if !price.is_finite() {
+            continue;
+        }
+        let Some(cand_y) = price_to_y(price).filter(|y| y.is_finite()) else {
+            continue;
+        };
+        let dist = (cand_y - cursor_y).abs();
+        if dist <= max_distance_px && dist < best_px_dist {
+            best_px_dist = dist;
+            best_price = Some(price);
+        }
+    }
+    match best_price {
+        Some(price) => ShapeAnchor::new(bar.timestamp, price),
+        None => anchor,
+    }
+}
+
 fn maybe_snap_anchor(
     ts: i64,
     price: f64,
     store: Option<&BarStore>,
+    fallback_bar: Option<Bar>,
     magnet_mode: MagnetMode,
     price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
     snap_series: &[&[Option<f64>]],
 ) -> ShapeAnchor {
     let raw = ShapeAnchor::new(ts, price);
-    let Some(store) = store else {
+    if let Some(store) = store {
+        return match magnet_mode {
+            MagnetMode::Off => raw,
+            MagnetMode::Strong => snap_anchor_to_store_with_series(raw, store, snap_series),
+            MagnetMode::Weak { max_distance_px } => {
+                let Some(to_y) = price_to_y else {
+                    return raw;
+                };
+                snap_anchor_to_store_weak_with_series(
+                    raw,
+                    store,
+                    max_distance_px,
+                    to_y,
+                    snap_series,
+                )
+            }
+        };
+    }
+    let Some(bar) = fallback_bar else {
         return raw;
     };
     match magnet_mode {
         MagnetMode::Off => raw,
-        MagnetMode::Strong => snap_anchor_to_store_with_series(raw, store, snap_series),
+        MagnetMode::Strong => snap_anchor_to_bar(raw, bar),
         MagnetMode::Weak { max_distance_px } => {
             let Some(to_y) = price_to_y else {
                 return raw;
             };
-            snap_anchor_to_store_weak_with_series(raw, store, max_distance_px, to_y, snap_series)
+            snap_anchor_to_bar_weak(raw, bar, max_distance_px, to_y)
         }
     }
 }
@@ -926,12 +1011,14 @@ impl ShapesInteractionHelper {
                 }
                 if shapes.remove(*id).is_some() {
                     outcome.deleted = Some(*id);
+                    outcome.deleted_ids.push(*id);
                 }
             }
             ShapeCommand::Remove { id, index, entity } => {
                 shapes.restore_with_id_at(*id, *index, entity.clone());
                 shapes.set_selected(Some(*id));
                 outcome.created = Some(*id);
+                outcome.created_ids.push(*id);
             }
             ShapeCommand::Modify { id, before, .. } => {
                 if self.drag.as_ref().is_some_and(|d| d.targets_id(*id)) {
@@ -939,11 +1026,13 @@ impl ShapesInteractionHelper {
                 }
                 if shapes.try_update(*id, before.clone()).is_ok() {
                     outcome.modified = Some(*id);
+                    outcome.modified_ids.push(*id);
                 }
             }
             ShapeCommand::Reorder { id, from_index, .. } => {
                 if shapes.move_to_index(*id, *from_index) {
                     outcome.modified = Some(*id);
+                    outcome.modified_ids.push(*id);
                 }
             }
             ShapeCommand::Batch(cmds) => {
@@ -973,6 +1062,7 @@ impl ShapesInteractionHelper {
                 shapes.restore_with_id_at(*id, *index, entity.clone());
                 shapes.set_selected(Some(*id));
                 outcome.created = Some(*id);
+                outcome.created_ids.push(*id);
             }
             ShapeCommand::Remove { id, .. } => {
                 if self.drag.as_ref().is_some_and(|d| d.targets_id(*id)) {
@@ -980,6 +1070,7 @@ impl ShapesInteractionHelper {
                 }
                 if shapes.remove(*id).is_some() {
                     outcome.deleted = Some(*id);
+                    outcome.deleted_ids.push(*id);
                 }
             }
             ShapeCommand::Modify { id, after, .. } => {
@@ -988,11 +1079,13 @@ impl ShapesInteractionHelper {
                 }
                 if shapes.try_update(*id, after.clone()).is_ok() {
                     outcome.modified = Some(*id);
+                    outcome.modified_ids.push(*id);
                 }
             }
             ShapeCommand::Reorder { id, to_index, .. } => {
                 if shapes.move_to_index(*id, *to_index) {
                     outcome.modified = Some(*id);
+                    outcome.modified_ids.push(*id);
                 }
             }
             ShapeCommand::Batch(cmds) => {
@@ -1273,7 +1366,7 @@ impl ShapesInteractionHelper {
             None
         };
         let mut cmds = Vec::with_capacity(ids.len());
-        let mut last_deleted = None;
+        let mut deleted_ids = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(index) = shapes.index_of(id) else {
                 continue;
@@ -1286,7 +1379,7 @@ impl ShapesInteractionHelper {
                     index,
                     entity: recorded,
                 });
-                last_deleted = Some(id);
+                deleted_ids.push(id);
             }
         }
         if !cmds.is_empty() {
@@ -1296,7 +1389,8 @@ impl ShapesInteractionHelper {
                 ShapeCommand::Batch(cmds)
             };
             self.record_command(cmd);
-            out.deleted = last_deleted;
+            out.deleted = deleted_ids.last().copied();
+            out.deleted_ids = deleted_ids;
             out.action = PointerAction::Consume;
         }
         out
@@ -1351,6 +1445,7 @@ impl ShapesInteractionHelper {
         if !cmds.is_empty() {
             shapes.set_selected_ids(&new_ids);
             out.created = new_ids.last().copied();
+            out.created_ids = new_ids;
             let cmd = if cmds.len() == 1 {
                 cmds.pop().expect("len == 1")
             } else {
@@ -1390,7 +1485,7 @@ impl ShapesInteractionHelper {
         );
         let dp = (price_dir as f64) * self.nudge_price_step.unwrap_or(DEFAULT_NUDGE_PRICE_STEP);
         let mut cmds = Vec::with_capacity(ids.len());
-        let mut last_mod = None;
+        let mut modified_ids = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(before) = shapes.get(id).cloned() else {
                 continue;
@@ -1399,7 +1494,7 @@ impl ShapesInteractionHelper {
             apply_body_shift(&mut after.kind, dt, dp);
             if after != before && shapes.try_update(id, after.clone()).is_ok() {
                 cmds.push(ShapeCommand::Modify { id, before, after });
-                last_mod = Some(id);
+                modified_ids.push(id);
             }
         }
         if !cmds.is_empty() {
@@ -1409,7 +1504,8 @@ impl ShapesInteractionHelper {
                 ShapeCommand::Batch(cmds)
             };
             self.record_command(cmd);
-            out.modified = last_mod;
+            out.modified = modified_ids.last().copied();
+            out.modified_ids = modified_ids;
             out.action = PointerAction::Consume;
         }
         out
@@ -1422,6 +1518,21 @@ impl ShapesInteractionHelper {
         shapes: &ShapesPrimitive,
         outcome: &mut ShapeInteractionOutcome,
     ) {
+        if outcome.created_ids.is_empty()
+            && let Some(id) = outcome.created
+        {
+            outcome.created_ids.push(id);
+        }
+        if outcome.modified_ids.is_empty()
+            && let Some(id) = outcome.modified
+        {
+            outcome.modified_ids.push(id);
+        }
+        if outcome.deleted_ids.is_empty()
+            && let Some(id) = outcome.deleted
+        {
+            outcome.deleted_ids.push(id);
+        }
         if self.tool != prev_tool {
             outcome.tool_changed_to = Some(self.tool);
         }
@@ -1563,17 +1674,20 @@ impl ShapesInteractionHelper {
         price_to_y: Option<&dyn Fn(f64) -> Option<f64>>,
         snap_series: &[&[Option<f64>]],
     ) -> ShapeInteractionOutcome {
-        if let Some(st) = store
-            && let Some(step) = infer_bar_step_ms(st)
+        if let Some(step) = store
+            .and_then(infer_bar_step_ms)
+            .or_else(|| event.inferred_bar_step_ms())
         {
             self.last_inferred_bar_step_ms = Some(step);
         }
         let prev_tool = self.tool;
         let prev_selected = shapes.selected();
 
-        // Cmd/Ctrl temporarily toggles magnet directly inside the helper when a store is supplied.
+        // Cmd/Ctrl temporarily toggles magnet directly inside the helper whenever
+        // OHLC bar data is available (either via explicit `store` or `event.nearest_bar()`).
         let cmd_ctrl = event.modifiers.control || event.modifiers.platform;
-        let effective_magnet = if cmd_ctrl && store.is_some() {
+        let has_ohlc = store.is_some() || event.nearest_bar().is_some();
+        let effective_magnet = if cmd_ctrl && has_ohlc {
             match self.magnet_mode {
                 MagnetMode::Off => MagnetMode::Strong,
                 MagnetMode::Weak { .. } | MagnetMode::Strong => MagnetMode::Off,
@@ -1688,6 +1802,7 @@ impl ShapesInteractionHelper {
                             ts,
                             price,
                             store,
+                            event.nearest_bar(),
                             magnet_mode,
                             price_to_y,
                             snap_series,
@@ -1717,8 +1832,15 @@ impl ShapesInteractionHelper {
                     && let (Some(ts), Some(price)) =
                         (event.timestamp, event.value.filter(|v| v.is_finite()))
                 {
-                    let anchor =
-                        maybe_snap_anchor(ts, price, store, magnet_mode, price_to_y, snap_series);
+                    let anchor = maybe_snap_anchor(
+                        ts,
+                        price,
+                        store,
+                        event.nearest_bar(),
+                        magnet_mode,
+                        price_to_y,
+                        snap_series,
+                    );
                     shapes.set_measure_overlay(Some(MeasureOverlay::new(anchor, anchor, false)));
                     outcome.action = PointerAction::Consume;
                     return outcome;
@@ -1855,6 +1977,7 @@ impl ShapesInteractionHelper {
                             ts,
                             price,
                             store,
+                            event.nearest_bar(),
                             magnet_mode,
                             price_to_y,
                             snap_series,
@@ -1915,6 +2038,7 @@ impl ShapesInteractionHelper {
                             ts,
                             price,
                             store,
+                            event.nearest_bar(),
                             magnet_mode,
                             price_to_y,
                             snap_series,
@@ -2056,14 +2180,14 @@ impl ShapesInteractionHelper {
                                 shapes.toggle_selected(tid);
                             } else if cloned_active {
                                 let mut cmds = Vec::with_capacity(initial_items.len());
-                                let mut last_created = None;
+                                let mut created_ids = Vec::with_capacity(initial_items.len());
                                 for (id, _) in initial_items {
                                     if let Some(entity) = shapes.get(id).cloned() {
                                         let index = shapes
                                             .index_of(id)
                                             .unwrap_or(shapes.len().saturating_sub(1));
                                         cmds.push(ShapeCommand::Add { id, index, entity });
-                                        last_created = Some(id);
+                                        created_ids.push(id);
                                     }
                                 }
                                 if !cmds.is_empty() {
@@ -2073,17 +2197,18 @@ impl ShapesInteractionHelper {
                                         ShapeCommand::Batch(cmds)
                                     };
                                     self.record_command(cmd);
-                                    outcome.created = last_created;
+                                    outcome.created = created_ids.last().copied();
+                                    outcome.created_ids = created_ids;
                                 }
                             } else {
                                 let mut cmds = Vec::with_capacity(initial_items.len());
-                                let mut last_mod = None;
+                                let mut modified_ids = Vec::with_capacity(initial_items.len());
                                 for (id, before) in initial_items {
                                     if let Some(after) = shapes.get(id).cloned()
                                         && after != before
                                     {
                                         cmds.push(ShapeCommand::Modify { id, before, after });
-                                        last_mod = Some(id);
+                                        modified_ids.push(id);
                                     }
                                 }
                                 if !cmds.is_empty() {
@@ -2093,7 +2218,8 @@ impl ShapesInteractionHelper {
                                         ShapeCommand::Batch(cmds)
                                     };
                                     self.record_command(cmd);
-                                    outcome.modified = last_mod;
+                                    outcome.modified = modified_ids.last().copied();
+                                    outcome.modified_ids = modified_ids;
                                 }
                             }
                             outcome.action = PointerAction::Consume;
@@ -2223,6 +2349,7 @@ impl ShapesInteractionHelper {
                                         ts,
                                         price,
                                         store,
+                                        event.nearest_bar(),
                                         magnet_mode,
                                         price_to_y,
                                         snap_series,
@@ -2237,10 +2364,14 @@ impl ShapesInteractionHelper {
                                 let Some(timestamp) = event.timestamp else {
                                     return outcome;
                                 };
-                                let final_ts = if magnet_mode == MagnetMode::Strong
-                                    && let Some(store) = store
-                                {
-                                    snap_timestamp_to_store(timestamp, store)
+                                let final_ts = if magnet_mode == MagnetMode::Strong {
+                                    if let Some(store) = store {
+                                        snap_timestamp_to_store(timestamp, store)
+                                    } else if let Some(bar) = event.nearest_bar() {
+                                        bar.timestamp
+                                    } else {
+                                        timestamp
+                                    }
                                 } else {
                                     timestamp
                                 };
@@ -2254,6 +2385,8 @@ impl ShapesInteractionHelper {
                                 };
                                 let final_ts = if let Some(store) = store {
                                     snap_timestamp_to_store(timestamp, store)
+                                } else if let Some(bar) = event.nearest_bar() {
+                                    bar.timestamp
                                 } else {
                                     timestamp
                                 };
@@ -2268,6 +2401,7 @@ impl ShapesInteractionHelper {
                                         ts,
                                         price,
                                         store,
+                                        event.nearest_bar(),
                                         magnet_mode,
                                         price_to_y,
                                         snap_series,
@@ -2283,6 +2417,7 @@ impl ShapesInteractionHelper {
                                         ts,
                                         price,
                                         store,
+                                        event.nearest_bar(),
                                         magnet_mode,
                                         price_to_y,
                                         snap_series,
@@ -2298,6 +2433,7 @@ impl ShapesInteractionHelper {
                                         ts,
                                         price,
                                         store,
+                                        event.nearest_bar(),
                                         magnet_mode,
                                         price_to_y,
                                         snap_series,
@@ -2318,8 +2454,15 @@ impl ShapesInteractionHelper {
                     let Some((ts, price)) = valid_coords else {
                         return outcome;
                     };
-                    let start =
-                        maybe_snap_anchor(ts, price, store, magnet_mode, price_to_y, snap_series);
+                    let start = maybe_snap_anchor(
+                        ts,
+                        price,
+                        store,
+                        event.nearest_bar(),
+                        magnet_mode,
+                        price_to_y,
+                        snap_series,
+                    );
                     let mut entity = ShapeEntity::new(draft_kind(tool, start, start, 0.0, start));
                     entity.style = self.default_style.clone();
                     if let Ok(shape_id) = shapes.try_add_selected(entity) {
@@ -2355,8 +2498,15 @@ impl ShapesInteractionHelper {
                     outcome.action = PointerAction::Consume;
                     return outcome;
                 };
-                let snapped =
-                    maybe_snap_anchor(ts, price, store, magnet_mode, price_to_y, snap_series);
+                let snapped = maybe_snap_anchor(
+                    ts,
+                    price,
+                    store,
+                    event.nearest_bar(),
+                    magnet_mode,
+                    price_to_y,
+                    snap_series,
+                );
                 match stage {
                     PlacementStage::SecondAnchor {
                         shape_id,
@@ -2528,8 +2678,15 @@ impl ShapesInteractionHelper {
                 else {
                     return outcome;
                 };
-                let snapped =
-                    maybe_snap_anchor(ts, price, store, magnet_mode, price_to_y, snap_series);
+                let snapped = maybe_snap_anchor(
+                    ts,
+                    price,
+                    store,
+                    event.nearest_bar(),
+                    magnet_mode,
+                    price_to_y,
+                    snap_series,
+                );
                 let update_res = match stage {
                     PlacementStage::SecondAnchor {
                         shape_id,

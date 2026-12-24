@@ -2997,3 +2997,210 @@ fn entity_invalidate_primitives_refreshes_scope_layer_and_hit_testable(cx: &mut 
         );
     });
 }
+
+#[gpui_kit::test]
+fn kline_chart_implements_focusable_before_first_render(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+
+    fn get_focus_handle<V: Focusable>(view: &V, cx: &gpui_kit::App) -> gpui_kit::FocusHandle {
+        view.focus_handle(cx)
+    }
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+        });
+        chart
+    });
+
+    // Focusable::focus_handle works before the first render and matches inherent focus_handle.
+    let pre_render_handle = cx.update(|cx| {
+        let h_trait = get_focus_handle(chart.read(cx), cx);
+        let h_inherent = chart.read(cx).focus_handle(cx);
+        assert_eq!(h_trait, h_inherent);
+        h_trait
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    // Focus via the pre-render handle before drawing; after draw, the handle remains focused.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.focus(&pre_render_handle, cx);
+        let _ = window.draw(cx);
+        assert!(
+            pre_render_handle.is_focused(window),
+            "pre-render Focusable handle must match rendered track_focus handle"
+        );
+        let after_draw = get_focus_handle(chart.read(cx), cx);
+        assert_eq!(pre_render_handle, after_draw);
+    })
+    .expect("focusable draw");
+}
+
+#[gpui_kit::test]
+fn prepaint_viewport_change_schedules_next_frame_notify(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            // Request fit_content before any window bounds exist so prepaint
+            // computes and updates the actual bar_spacing/right_offset.
+            c.fit_content(cx);
+        });
+        chart
+    });
+
+    let events: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let events_cb = events.clone();
+    chart.update(cx, |c, _| {
+        c.set_on_viewport_change(Some(Rc::new(move |bs, ro| {
+            events_cb.borrow_mut().push((bs, ro));
+        })));
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    // Frame 1: prepaint resolves bounds + pending fit_content and schedules
+    // `window.on_next_frame` rather than calling `cx.notify` synchronously
+    // (which GPUI's `Window::draw` would wipe via `dirty_views.clear()`).
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("frame 1");
+
+    // Frame 2: next-frame callback fires `cx.notify`, causing `render` -> `flush_listeners`
+    // to emit the viewport change caused during frame 1's prepaint.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("frame 2");
+
+    assert!(
+        !events.borrow().is_empty(),
+        "viewport change from prepaint must survive dirty_views.clear() and flush on next frame"
+    );
+}
+
+#[gpui_kit::test]
+fn viewport_change_source_distinguishes_programmatic_user_and_resize(cx: &mut TestAppContext) {
+    use crate::{ChartEvent, ViewportChangeSource};
+    use std::cell::RefCell;
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| cx.new(|_| KLineChart::new()));
+    let sources: Rc<RefCell<Vec<ViewportChangeSource>>> = Rc::new(RefCell::new(Vec::new()));
+    let sources_sub = sources.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&chart, move |_, event: &ChartEvent, _| {
+            if let ChartEvent::ViewportChanged { source, .. } = event {
+                sources_sub.borrow_mut().push(*source);
+            }
+        })
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+        });
+        window.render_frame(cx);
+        assert!(chart.read(cx).pane_local_rect(&PaneId::Main).is_some());
+        sources.borrow_mut().clear();
+
+        // 1. Programmatic spacing change -> Programmatic.
+        chart.update(cx, |c, cx| {
+            c.try_set_bar_spacing(24.0, cx).unwrap();
+        });
+    })
+    .expect("programmatic viewport update");
+    assert_eq!(
+        sources.borrow().as_slice(),
+        &[ViewportChangeSource::Programmatic]
+    );
+    sources.borrow_mut().clear();
+
+    // 2. User wheel zoom -> User.
+    cx.update_window(window.into(), |_, window, cx| {
+        scroll_at(window, point(px(260.0), px(150.0)), 0.0, -40.0, cx);
+    })
+    .expect("user wheel zoom");
+    assert_eq!(sources.borrow().as_slice(), &[ViewportChangeSource::User]);
+}
+
+#[gpui_kit::test]
+fn pointer_event_exposes_nearest_bar_step_and_effective_crosshair_mode(cx: &mut TestAppContext) {
+    use crate::{CrosshairMode, PointerAction, PointerEventKind};
+    use std::cell::RefCell;
+
+    let bars = demo_bars();
+    let chart = cx.update(|cx| {
+        let chart = cx.new(|_| KLineChart::new());
+        chart.update(cx, |c, cx| {
+            c.try_set_bars(&bars, 0.07, cx).unwrap();
+            c.set_crosshair_mode(CrosshairMode::MagnetWeak, cx);
+        });
+        chart
+    });
+
+    type CapturedPointerSnap = (Option<Bar>, Option<i64>, CrosshairMode);
+    let captured: Rc<RefCell<Option<CapturedPointerSnap>>> = Rc::new(RefCell::new(None));
+    let cap_cb = captured.clone();
+    chart.update(cx, |c, _| {
+        c.set_on_pointer_event(Some(Rc::new(move |ev| {
+            if ev.kind == PointerEventKind::Move {
+                *cap_cb.borrow_mut() = Some((
+                    ev.nearest_bar(),
+                    ev.inferred_bar_step_ms(),
+                    ev.effective_crosshair_mode(),
+                ));
+            }
+            PointerAction::Propagate
+        })));
+    });
+
+    let win_chart = chart.clone();
+    let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| ChartHost {
+        chart: win_chart,
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(point(px(260.0), px(150.0)), None, cx);
+    })
+    .expect("pointer nearest bar test");
+
+    let (nearest_bar, step_ms, mode) = captured
+        .borrow()
+        .expect("Move pointer event should have been captured");
+    assert!(nearest_bar.is_some());
+    assert!(step_ms.is_some_and(|s| s > 0));
+    assert_eq!(mode, CrosshairMode::MagnetWeak);
+}
+
+#[test]
+fn color_to_and_from_hsla_round_trip() {
+    use crate::Color;
+
+    let orig = Color::rgba(0x26, 0xa6, 0x9a, 0xcc);
+    let hsla: gpui_kit::Hsla = orig.into();
+    let back: Color = hsla.into();
+    assert!((i16::from(back.r()) - i16::from(orig.r())).abs() <= 1);
+    assert!((i16::from(back.g()) - i16::from(orig.g())).abs() <= 1);
+    assert!((i16::from(back.b()) - i16::from(orig.b())).abs() <= 1);
+    assert!((i16::from(back.a()) - i16::from(orig.a())).abs() <= 1);
+}

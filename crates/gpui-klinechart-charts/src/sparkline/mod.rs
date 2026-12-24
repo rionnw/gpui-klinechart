@@ -6,9 +6,10 @@
 
 use std::ops::Range;
 
+use gpui_kit::base::plot::{PathCaches, ShapeKey};
 use gpui_kit::{
-    Bounds, ContentMask, Corners, IntoElement, PathBuilder, Pixels, Styled as _, Window, canvas,
-    fill, linear_color_stop, linear_gradient, point, px, size,
+    Bounds, ContentMask, Corners, ElementId, IntoElement, Path, PathBuilder, Pixels, Styled as _,
+    Window, canvas, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use gpui_klinechart::core::{ValueConstraint, fitted_value_range};
 use gpui_klinechart::{Color, LinePattern, LineStyle, LineType, TrendPalette};
@@ -90,6 +91,8 @@ pub struct SparklineStyle {
     pub total_slots: Option<usize>,
     /// Visual downsampling strategy applied per contiguous finite run.
     pub downsample: SparklineDownsample,
+    /// When `true`, draws a crisp circular marker at the final finite sample.
+    pub show_last_dot: bool,
 }
 
 impl Default for SparklineStyle {
@@ -112,6 +115,7 @@ impl SparklineStyle {
             reference_line: None,
             total_slots: None,
             downsample: SparklineDownsample::default(),
+            show_last_dot: false,
         }
     }
 
@@ -133,6 +137,7 @@ impl SparklineStyle {
             reference_line: None,
             total_slots: None,
             downsample: SparklineDownsample::default(),
+            show_last_dot: false,
         }
     }
 
@@ -208,6 +213,13 @@ impl SparklineStyle {
     #[must_use]
     pub const fn with_downsample(mut self, downsample: SparklineDownsample) -> Self {
         self.downsample = downsample;
+        self
+    }
+
+    /// Sets [`Self::show_last_dot`] to render a terminal dot at the last finite sample.
+    #[must_use]
+    pub const fn with_show_last_dot(mut self, show: bool) -> Self {
+        self.show_last_dot = show;
         self
     }
 
@@ -470,6 +482,76 @@ fn estimate_curve_span(
     total
 }
 
+#[inline]
+fn norm_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn sparkline_shape_key(
+    kind_tag: u8,
+    values: &[f64],
+    style: &SparklineStyle,
+    bounds: Bounds<Pixels>,
+) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    kind_tag.hash(&mut h);
+    f32::from(bounds.size.width).to_bits().hash(&mut h);
+    f32::from(bounds.size.height).to_bits().hash(&mut h);
+    values.len().hash(&mut h);
+    for &v in values {
+        norm_f64_bits(v).hash(&mut h);
+    }
+    style.line.width.to_bits().hash(&mut h);
+    match style.line.line_type {
+        LineType::Simple => 0u8.hash(&mut h),
+        LineType::Step => 1u8.hash(&mut h),
+        _ => 2u8.hash(&mut h),
+    }
+    match style.line.pattern {
+        LinePattern::Solid => 0u8.hash(&mut h),
+        LinePattern::Dashed { dash, gap } => {
+            1u8.hash(&mut h);
+            dash.to_bits().hash(&mut h);
+            gap.to_bits().hash(&mut h);
+        }
+        _ => 2u8.hash(&mut h),
+    }
+    norm_f64_bits(style.padding_fraction).hash(&mut h);
+    style
+        .value_range
+        .map(|(lo, hi)| (norm_f64_bits(lo), norm_f64_bits(hi)))
+        .hash(&mut h);
+    style
+        .reference_line
+        .as_ref()
+        .map(|(v, _)| norm_f64_bits(*v))
+        .hash(&mut h);
+    style.total_slots.hash(&mut h);
+    match style.downsample {
+        SparklineDownsample::None => 0u8.hash(&mut h),
+        SparklineDownsample::Lttb { min_spacing_px } => {
+            1u8.hash(&mut h);
+            min_spacing_px.to_bits().hash(&mut h);
+        }
+        SparklineDownsample::MinMax { bucket_px } => {
+            2u8.hash(&mut h);
+            bucket_px.to_bits().hash(&mut h);
+        }
+    }
+    ShapeKey::new(h.finish())
+        .f32(f32::from(bounds.size.width))
+        .f32(f32::from(bounds.size.height))
+        .finish()
+}
+
 /// Paints a transparent sparkline directly into `bounds` using GPUI's window
 /// canvas primitives.
 ///
@@ -480,6 +562,124 @@ pub fn paint_sparkline(
     values: &[f64],
     style: &SparklineStyle,
     bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    paint_sparkline_inner(values, style, bounds, None, window);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fill_path(
+    values: &[f64],
+    style: &SparklineStyle,
+    denom: f64,
+    width: f64,
+    bottom_y: f64,
+    is_step: bool,
+    map_x: impl Fn(usize) -> f64,
+    map_y: impl Fn(f64) -> f64,
+) -> Option<Path> {
+    let mut fill_builder = PathBuilder::fill();
+    let mut has_polygon = false;
+    for_each_finite_run(values, |run| {
+        if run.len() < 2 {
+            return;
+        }
+        let mut run_points = 0usize;
+        let mut prev_y = 0.0_f64;
+        let mut last_x = 0.0_f64;
+        let mut first_pt: Option<(f64, f64)> = None;
+        for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
+            let x = map_x(idx);
+            let y = map_y(value);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            if run_points == 0 {
+                first_pt = Some((x, y));
+            } else {
+                if run_points == 1
+                    && let Some((fx, fy)) = first_pt
+                {
+                    fill_builder.move_to(point(px(fx as f32), px(bottom_y as f32)));
+                    fill_builder.line_to(point(px(fx as f32), px(fy as f32)));
+                }
+                if is_step {
+                    fill_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                }
+                fill_builder.line_to(point(px(x as f32), px(y as f32)));
+            }
+            prev_y = y;
+            last_x = x;
+            run_points += 1;
+        });
+        if run_points >= 2 {
+            fill_builder.line_to(point(px(last_x as f32), px(bottom_y as f32)));
+            fill_builder.close();
+            has_polygon = true;
+        }
+    });
+    has_polygon.then(|| fill_builder.build().ok()).flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stroke_path(
+    values: &[f64],
+    style: &SparklineStyle,
+    denom: f64,
+    width: f64,
+    is_step: bool,
+    map_x: impl Fn(usize) -> f64,
+    map_y: impl Fn(f64) -> f64,
+) -> Option<Path> {
+    let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
+    if matches!(style.line.pattern, LinePattern::Dashed { .. }) {
+        let curve_span = estimate_curve_span(
+            values,
+            denom,
+            width,
+            style.downsample,
+            &map_x,
+            &map_y,
+            is_step,
+        );
+        if let Some((dash, gap)) = resolve_dash_array(style.line.pattern, curve_span) {
+            stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
+        }
+    }
+    let mut has_stroke = false;
+    for_each_finite_run(values, |run| {
+        if run.len() < 2 {
+            return;
+        }
+        let mut run_points = 0usize;
+        let mut prev_y = 0.0_f64;
+        for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
+            let x = map_x(idx);
+            let y = map_y(value);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            if run_points == 0 {
+                stroke_builder.move_to(point(px(x as f32), px(y as f32)));
+            } else {
+                if is_step {
+                    stroke_builder.line_to(point(px(x as f32), px(prev_y as f32)));
+                }
+                stroke_builder.line_to(point(px(x as f32), px(y as f32)));
+                has_stroke = true;
+            }
+            prev_y = y;
+            run_points += 1;
+        });
+    });
+    has_stroke.then(|| stroke_builder.build().ok()).flatten()
+}
+
+fn paint_sparkline_inner(
+    values: &[f64],
+    style: &SparklineStyle,
+    bounds: Bounds<Pixels>,
+    mut path_caches: Option<&mut PathCaches>,
     window: &mut Window,
 ) {
     if style.validate().is_err() {
@@ -527,47 +727,16 @@ pub fn paint_sparkline(
             && (top.a() > 0 || bottom.a() > 0)
             && values.len() >= 2
         {
-            let mut fill_builder = PathBuilder::fill();
-            let mut has_polygon = false;
-            for_each_finite_run(values, |run| {
-                if run.len() < 2 {
-                    return;
-                }
-                let mut run_points = 0usize;
-                let mut prev_y = 0.0_f64;
-                let mut last_x = 0.0_f64;
-                let mut first_pt: Option<(f64, f64)> = None;
-                for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
-                    let x = map_x(idx);
-                    let y = map_y(value);
-                    if !x.is_finite() || !y.is_finite() {
-                        return;
-                    }
-                    if run_points == 0 {
-                        first_pt = Some((x, y));
-                    } else {
-                        if run_points == 1
-                            && let Some((fx, fy)) = first_pt
-                        {
-                            fill_builder.move_to(point(px(fx as f32), px(bottom_y as f32)));
-                            fill_builder.line_to(point(px(fx as f32), px(fy as f32)));
-                        }
-                        if is_step {
-                            fill_builder.line_to(point(px(x as f32), px(prev_y as f32)));
-                        }
-                        fill_builder.line_to(point(px(x as f32), px(y as f32)));
-                    }
-                    prev_y = y;
-                    last_x = x;
-                    run_points += 1;
-                });
-                if run_points >= 2 {
-                    fill_builder.line_to(point(px(last_x as f32), px(bottom_y as f32)));
-                    fill_builder.close();
-                    has_polygon = true;
-                }
-            });
-            if has_polygon && let Ok(path) = fill_builder.build() {
+            let fill_path = if let Some(caches) = path_caches.as_deref_mut() {
+                let (fill_cache, _) = caches.slot_pair(0);
+                let key = sparkline_shape_key(0, values, style, bounds);
+                fill_cache.get(key, bounds.origin, || {
+                    build_fill_path(values, style, denom, width, bottom_y, is_step, map_x, map_y)
+                })
+            } else {
+                build_fill_path(values, style, denom, width, bottom_y, is_step, map_x, map_y)
+            };
+            if let Some(path) = fill_path {
                 let gradient = linear_gradient(
                     180.0,
                     linear_color_stop(color_to_hsla(top), 0.0),
@@ -591,22 +760,6 @@ pub fn paint_sparkline(
 
         // 3. Curve stroke and crisp dots for isolated single-point runs.
         let stroke_color = color_to_hsla(style.line.color);
-        let mut stroke_builder = PathBuilder::stroke(px(style.line.width));
-        if matches!(style.line.pattern, LinePattern::Dashed { .. }) {
-            let curve_span = estimate_curve_span(
-                values,
-                denom,
-                width,
-                style.downsample,
-                map_x,
-                map_y,
-                is_step,
-            );
-            if let Some((dash, gap)) = resolve_dash_array(style.line.pattern, curve_span) {
-                stroke_builder = stroke_builder.dash_array(&[px(dash), px(gap)]);
-            }
-        }
-        let mut has_stroke = false;
         let dot_diameter = (style.line.width * 2.0)
             .max(3.0)
             .min(width as f32)
@@ -630,32 +783,46 @@ pub fn paint_sparkline(
                         .corner_radii(Corners::all(px(dot_diameter * 0.5))),
                     );
                 }
-                return;
             }
-            let mut run_points = 0usize;
-            let mut prev_y = 0.0_f64;
-            for_each_run_point(values, run, denom, width, style.downsample, |idx, value| {
-                let x = map_x(idx);
-                let y = map_y(value);
-                if !x.is_finite() || !y.is_finite() {
-                    return;
-                }
-                if run_points == 0 {
-                    stroke_builder.move_to(point(px(x as f32), px(y as f32)));
-                } else {
-                    if is_step {
-                        stroke_builder.line_to(point(px(x as f32), px(prev_y as f32)));
-                    }
-                    stroke_builder.line_to(point(px(x as f32), px(y as f32)));
-                    has_stroke = true;
-                }
-                prev_y = y;
-                run_points += 1;
-            });
         });
 
-        if has_stroke && let Ok(path) = stroke_builder.build() {
+        let stroke_path = if let Some(caches) = path_caches {
+            let (_, stroke_cache) = caches.slot_pair(0);
+            let key = sparkline_shape_key(1, values, style, bounds);
+            stroke_cache.get(key, bounds.origin, || {
+                build_stroke_path(values, style, denom, width, is_step, map_x, map_y)
+            })
+        } else {
+            build_stroke_path(values, style, denom, width, is_step, map_x, map_y)
+        };
+
+        if let Some(path) = stroke_path {
             window.paint_path(path, stroke_color);
+        }
+
+        if style.show_last_dot
+            && let Some((last_idx, &last_val)) =
+                values.iter().enumerate().rev().find(|(_, v)| v.is_finite())
+        {
+            let x = map_x(last_idx);
+            let y = map_y(last_val);
+            let last_dot_d = (style.line.width * 2.5)
+                .max(4.0)
+                .min(width as f32)
+                .min(height as f32);
+            if x.is_finite() && y.is_finite() && last_dot_d > 0.0 {
+                let half = f64::from(last_dot_d) * 0.5;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px((x - half) as f32), px((y - half) as f32)),
+                            size(px(last_dot_d), px(last_dot_d)),
+                        ),
+                        stroke_color,
+                    )
+                    .corner_radii(Corners::all(px(last_dot_d * 0.5))),
+                );
+            }
         }
     });
 }
@@ -665,17 +832,42 @@ pub fn paint_sparkline(
 pub struct Sparkline<T: AsRef<[f64]> + 'static> {
     values: T,
     style: SparklineStyle,
+    id: Option<ElementId>,
+}
+
+impl<T: AsRef<[f64]> + 'static> Sparkline<T> {
+    /// Assigns a stable GPUI [`ElementId`] so the tessellated fill and stroke
+    /// paths are cached across frames in the window's element state via
+    /// [`gpui_kit::base::plot::PathCaches`].
+    #[must_use]
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
 }
 
 impl<T: AsRef<[f64]> + 'static> IntoElement for Sparkline<T> {
     type Element = gpui_kit::Canvas<()>;
 
     fn into_element(self) -> Self::Element {
-        let Self { values, style } = self;
+        let Self { values, style, id } = self;
         canvas(
             |_, _, _| (),
-            move |bounds, (), window, _cx| {
-                paint_sparkline(values.as_ref(), &style, bounds, window);
+            move |bounds, (), window, cx| {
+                if let Some(id) = id {
+                    let caches = PathCaches::for_paint(id, window, cx);
+                    caches.update(cx, |caches, _| {
+                        paint_sparkline_inner(
+                            values.as_ref(),
+                            &style,
+                            bounds,
+                            Some(caches),
+                            window,
+                        );
+                    });
+                } else {
+                    paint_sparkline_inner(values.as_ref(), &style, bounds, None, window);
+                }
             },
         )
         .size_full()
@@ -686,7 +878,11 @@ impl<T: AsRef<[f64]> + 'static> IntoElement for Sparkline<T> {
 /// (e.g. `Arc<[f64]>`, `Vec<f64>`, `[f64; N]`, or `&'static [f64]`).
 #[must_use]
 pub fn sparkline<T: AsRef<[f64]> + 'static>(values: T, style: SparklineStyle) -> Sparkline<T> {
-    Sparkline { values, style }
+    Sparkline {
+        values,
+        style,
+        id: None,
+    }
 }
 
 #[cfg(test)]
@@ -1223,5 +1419,125 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("draw smoke window");
+    }
+
+    #[gpui_kit::test]
+    fn keyed_sparkline_caches_paths_across_frames_and_invalidates_on_change(
+        cx: &mut TestAppContext,
+    ) {
+        struct KeyedSparkView {
+            values: Vec<f64>,
+            style: SparklineStyle,
+        }
+
+        impl Render for KeyedSparkView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(160.0))
+                    .h(px(48.0))
+                    .child(sparkline(self.values.clone(), self.style).id("cached-sparkline-row"))
+            }
+        }
+
+        let vals_a = vec![10.0, 12.0, 11.5, 14.0, 13.5, 15.0];
+        let vals_b = vec![10.0, 12.0, 11.5, 14.0, 13.5, 16.0];
+        let style = SparklineStyle::area(Color::from_rgb_hex(0x26a69a));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(160.0), px(48.0)));
+        let bounds_wider = Bounds::new(point(px(0.0), px(0.0)), size(px(180.0), px(48.0)));
+
+        // Shape key is stable for identical inputs and distinct across data/style/bounds changes.
+        assert_eq!(
+            sparkline_shape_key(1, &vals_a, &style, bounds),
+            sparkline_shape_key(1, &vals_a, &style, bounds),
+        );
+        assert_ne!(
+            sparkline_shape_key(1, &vals_a, &style, bounds),
+            sparkline_shape_key(1, &vals_b, &style, bounds),
+        );
+        assert_ne!(
+            sparkline_shape_key(1, &vals_a, &style, bounds),
+            sparkline_shape_key(1, &vals_a, &style, bounds_wider),
+        );
+        assert_ne!(
+            sparkline_shape_key(1, &vals_a, &style, bounds),
+            sparkline_shape_key(1, &vals_a, &style.with_line_width(2.5), bounds),
+        );
+
+        let window = cx.open_window(size(px(200.0), px(100.0)), |_w, _cx| KeyedSparkView {
+            values: vals_a.clone(),
+            style,
+        });
+
+        // Two consecutive identical draws exercise the cached PathCaches hit path cleanly.
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        })
+        .expect("draw keyed sparkline twice");
+
+        // Verify PathCaches warms inside a real canvas paint pass and stays warm across frames.
+        let caches = std::rc::Rc::new(std::cell::RefCell::new(PathCaches::default()));
+        let caches_for_view = std::rc::Rc::clone(&caches);
+        let vals_for_direct = vals_a.clone();
+        struct DirectCacheView {
+            values: Vec<f64>,
+            style: SparklineStyle,
+            caches: std::rc::Rc<std::cell::RefCell<PathCaches>>,
+        }
+        impl Render for DirectCacheView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let values = self.values.clone();
+                let style = self.style;
+                let caches = std::rc::Rc::clone(&self.caches);
+                div().w(px(160.0)).h(px(48.0)).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _cx| {
+                            paint_sparkline_inner(
+                                &values,
+                                &style,
+                                bounds,
+                                Some(&mut caches.borrow_mut()),
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+        let direct_win =
+            cx.open_window(size(px(200.0), px(100.0)), move |_w, _cx| DirectCacheView {
+                values: vals_for_direct,
+                style,
+                caches: caches_for_view,
+            });
+        cx.update_window(direct_win.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            assert!(caches.borrow_mut().slot_pair(0).0.is_warm());
+            assert!(caches.borrow_mut().slot_pair(0).1.is_warm());
+            let _ = window.draw(cx);
+        })
+        .expect("direct path cache warmup");
+
+        // Mutating values invalidates key and renders cleanly.
+        window
+            .update(cx, |v, _window, cx| {
+                v.values = vals_b;
+                cx.notify();
+            })
+            .expect("update values");
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("redraw after value update");
     }
 }

@@ -39,6 +39,13 @@ impl Adx {
         self.period
     }
 
+    /// Plot identifier for the ADX line (`"adx"`).
+    pub const PLOT_ADX: &'static str = "adx";
+    /// Plot identifier for the `+DI` line (`"plus_di"`).
+    pub const PLOT_PLUS_DI: &'static str = "plus_di";
+    /// Plot identifier for the `-DI` line (`"minus_di"`).
+    pub const PLOT_MINUS_DI: &'static str = "minus_di";
+
     /// Creates an ADX indicator with `period >= 1`.
     ///
     /// # Errors
@@ -51,9 +58,9 @@ impl Adx {
         Ok(Self {
             period,
             plots: [
-                IndicatorPlot::line("adx", format!("ADX({period})")),
-                IndicatorPlot::line("plus_di", "+DI"),
-                IndicatorPlot::line("minus_di", "-DI"),
+                IndicatorPlot::line(Self::PLOT_ADX, format!("ADX({period})")),
+                IndicatorPlot::line(Self::PLOT_PLUS_DI, "+DI"),
+                IndicatorPlot::line(Self::PLOT_MINUS_DI, "-DI"),
             ],
             prev_state: AdxStepState::default(),
             last_state: AdxStepState::default(),

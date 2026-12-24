@@ -26,6 +26,18 @@ impl Cci {
         self.period
     }
 
+    /// Plot identifier for the CCI line (`"cci"`).
+    pub const PLOT_CCI: &'static str = "cci";
+
+    /// Creates a CCI indicator with `period >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates a CCI indicator with `period >= 1`.
     ///
     /// # Errors
@@ -37,7 +49,7 @@ impl Cci {
         }
         Ok(Self {
             period,
-            plot: IndicatorPlot::line("cci", format!("CCI({period})"))
+            plot: IndicatorPlot::line(Self::PLOT_CCI, format!("CCI({period})"))
                 .with_value_constraint(ValueConstraint::Any),
             tp_buf: Vec::new(),
             state: SyncState::new(),

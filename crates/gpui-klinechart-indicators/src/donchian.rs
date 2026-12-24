@@ -28,6 +28,22 @@ impl Donchian {
         self.period
     }
 
+    /// Plot identifier for the Donchian upper band (`"upper"`).
+    pub const PLOT_UPPER: &'static str = "upper";
+    /// Plot identifier for the Donchian middle band (`"middle"`).
+    pub const PLOT_MIDDLE: &'static str = "middle";
+    /// Plot identifier for the Donchian lower band (`"lower"`).
+    pub const PLOT_LOWER: &'static str = "lower";
+
+    /// Creates a Donchian Channel indicator with `period >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorError::InvalidPeriod`] when `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, IndicatorError> {
+        Self::new(period)
+    }
+
     /// Creates a Donchian Channel indicator with `period >= 1`.
     ///
     /// # Errors
@@ -40,11 +56,11 @@ impl Donchian {
         Ok(Self {
             period,
             plots: [
-                IndicatorPlot::line("upper", format!("DC({period}) Upper"))
+                IndicatorPlot::line(Self::PLOT_UPPER, format!("DC({period}) Upper"))
                     .with_value_constraint(ValueConstraint::Any),
-                IndicatorPlot::line("middle", format!("DC({period}) Mid"))
+                IndicatorPlot::line(Self::PLOT_MIDDLE, format!("DC({period}) Mid"))
                     .with_value_constraint(ValueConstraint::Any),
-                IndicatorPlot::line("lower", format!("DC({period}) Lower"))
+                IndicatorPlot::line(Self::PLOT_LOWER, format!("DC({period}) Lower"))
                     .with_value_constraint(ValueConstraint::Any),
             ],
             deque: VecDeque::new(),
