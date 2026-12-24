@@ -5,13 +5,13 @@ mod api_panes;
 mod api_viewport;
 mod events;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
-    Context, DispatchPhase, EventEmitter, FocusHandle, HitboxBehavior, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Window, canvas, div,
+    App, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, HitboxBehavior,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 
 use crate::callbacks::{
@@ -40,7 +40,7 @@ pub struct KLineChart {
     on_key_down: Option<KeyCallback>,
     last_viewport: Option<(f64, f64)>,
     last_crosshair: Option<Option<(PaneId, i64, f64)>>,
-    focus_handle: Option<FocusHandle>,
+    focus_handle: OnceCell<FocusHandle>,
     render_cache: Rc<ChartRenderCache>,
     batch_depth: u32,
     batch_dirty: bool,
@@ -48,6 +48,12 @@ pub struct KLineChart {
 }
 
 impl EventEmitter<ChartEvent> for KLineChart {}
+
+impl Focusable for KLineChart {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.focus_handle.get_or_init(|| cx.focus_handle()).clone()
+    }
+}
 
 /// Construction, options & batching.
 impl KLineChart {
@@ -66,7 +72,7 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
-            focus_handle: None,
+            focus_handle: OnceCell::new(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -94,7 +100,7 @@ impl KLineChart {
             on_key_down: None,
             last_viewport,
             last_crosshair: Some(None),
-            focus_handle: None,
+            focus_handle: OnceCell::new(),
             render_cache: Rc::new(ChartRenderCache::new()),
             batch_depth: 0,
             batch_dirty: false,
@@ -131,10 +137,11 @@ impl KLineChart {
 
     /// Returns the focus handle tracked by this chart's root element, creating
     /// it lazily if needed.
-    pub fn focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
-        self.focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone()
+    ///
+    /// Also implemented via [`gpui_kit::Focusable`].
+    #[must_use]
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.focus_handle.get_or_init(|| cx.focus_handle()).clone()
     }
 
     /// Groups multiple chart mutations into a single listener-flush and repaint
@@ -235,15 +242,9 @@ impl Render for KLineChart {
         let state_paint = self.state.clone();
         let render_cache_prepaint = self.render_cache.clone();
         let render_cache_paint = self.render_cache.clone();
-        let viewport_dirty = Rc::new(Cell::new(false));
-        let viewport_dirty_prepaint = viewport_dirty.clone();
-        let viewport_dirty_paint = viewport_dirty;
         let entity_id = cx.entity_id();
         let weak_chart = cx.entity().downgrade();
-        let focus_handle = self
-            .focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone();
+        let focus_handle = self.focus_handle(cx);
         div()
             .id(("kline-chart", cx.entity_id()))
             .track_focus(&focus_handle)
@@ -317,15 +318,15 @@ impl Render for KLineChart {
                             }
                         }
                         if state.viewport_snapshot() != before {
-                            viewport_dirty_prepaint.set(true);
+                            // `cx.notify()` invoked synchronously during draw/prepaint is wiped by
+                            // GPUI's `Window::draw` (`dirty_views.clear()`), so schedule on the
+                            // next frame to flush viewport listeners and repaint cleanly.
+                            window.on_next_frame(move |_, cx| cx.notify(entity_id));
                         }
                         drop(state);
                         window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
                     move |bounds, hitbox, window, cx| {
-                        if viewport_dirty_paint.take() {
-                            cx.notify(entity_id);
-                        }
                         let weak_for_move = weak_chart.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble {

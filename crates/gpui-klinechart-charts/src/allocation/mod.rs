@@ -15,9 +15,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _,
+    Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -917,19 +917,9 @@ impl AllocationChart {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            let cleared = self.state.borrow_mut().clear_hover();
-            if cleared {
-                self.hovered_snapshot = None;
-                self.fire_hover(None);
-                cx.notify();
-            }
-            return;
-        }
-
         let (index_changed, should_notify, new_info) = {
             let mut state = self.state.borrow_mut();
             match state.hit_test_window(event.position) {
@@ -1021,15 +1011,15 @@ impl Render for AllocationChart {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache = Rc::clone(&self.text_cache);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         let mut root = div()
             .id(("allocation-chart", cx.entity_id()))
             .size_full()
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_boundary))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down));
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move));
 
         if style_valid {
             root = root.bg(color_to_hsla(bg));
@@ -1037,7 +1027,7 @@ impl Render for AllocationChart {
 
         root.child(
             canvas(
-                move |bounds, window, cx| {
+                move |bounds, _window, cx| {
                     let hover_invalidated = state_prepaint.borrow_mut().ensure_layout(bounds);
                     if hover_invalidated {
                         let weak = weak_for_sync.clone();
@@ -1052,18 +1042,8 @@ impl Render for AllocationChart {
                             });
                         });
                     }
-                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
                 },
-                move |bounds, hitbox, window, cx| {
-                    let weak_for_move = weak_self.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let inside = hitbox.is_hovered_at(event.position, window);
-                            let _ = weak_for_move.update(cx, |chart, cx| {
-                                chart.handle_mouse_move(event, inside, cx);
-                            });
-                        }
-                    });
+                move |bounds, (), window, cx| {
                     let state = state_paint.borrow();
                     if let Some(entry) = &state.cache {
                         let selected_slice = state.selected_slice_index();

@@ -15,13 +15,14 @@ use std::rc::Rc;
 use gpui_kit::{
     App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div,
+    Styled as _, Window, canvas, div, point, px,
 };
 use gpui_klinechart::{ChartRenderCache, Color, LineStyle, TrendPalette, ValueFormatter};
 
 use self::paint::{
     CanonicalSlot, LegendChipHit, TermLayout, TermRenderCache, collect_canonical_slots,
-    paint_term_structure_cached, slot_index_for_x,
+    ensure_term_frame, paint_term_structure_cached, paint_term_structure_from_cache,
+    slot_index_for_x,
 };
 use crate::ChartsError;
 use crate::render_util::opt_arc_eq;
@@ -765,7 +766,7 @@ pub fn paint_term_structure(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let _ = paint_term_structure_cached(
+    paint_term_structure_cached(
         series,
         style,
         hover,
@@ -955,14 +956,11 @@ impl TermStructureChart {
     }
 
     fn hit_test_legend(&self, abs_x: f32, abs_y: f32) -> Option<String> {
-        let hits = self.legend_hits.borrow().clone();
-        for chip in hits {
-            let x0 = f32::from(chip.bounds.origin.x);
-            let y0 = f32::from(chip.bounds.origin.y);
-            let x1 = x0 + f32::from(chip.bounds.size.width);
-            let y1 = y0 + f32::from(chip.bounds.size.height);
-            if abs_x >= x0 && abs_x <= x1 && abs_y >= y0 && abs_y <= y1 {
-                return Some(chip.series_id);
+        let pt = point(px(abs_x), px(abs_y));
+        let hits = self.legend_hits.borrow();
+        for chip in hits.iter() {
+            if chip.bounds.contains(&pt) {
+                return Some(chip.series_id.clone());
             }
         }
         None
@@ -1052,18 +1050,24 @@ impl TermStructureChart {
 
 impl Render for TermStructureChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let series = Rc::clone(&self.series);
-        let style = Rc::clone(&self.style);
+        let series_prepaint = Rc::clone(&self.series);
+        let series_paint = Rc::clone(&self.series);
+        let style_prepaint = Rc::clone(&self.style);
+        let style_paint = Rc::clone(&self.style);
         let hover = self.hover.clone();
-        let slots = Rc::clone(&self.slots);
+        let slots_prepaint = Rc::clone(&self.slots);
+        let slots_paint = Rc::clone(&self.slots);
         let data_revision = self.data_revision;
         let style_revision = self.style_revision;
         let last_layout = Rc::clone(&self.last_layout);
-        let render_cache = Rc::clone(&self.render_cache);
-        let text_cache = Rc::clone(&self.text_cache);
+        let render_cache_prepaint = Rc::clone(&self.render_cache);
+        let render_cache_paint = Rc::clone(&self.render_cache);
+        let text_cache_prepaint = Rc::clone(&self.text_cache);
+        let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
+        let weak_for_sync = cx.entity().downgrade();
 
         div()
             .id(("term-structure-chart", cx.entity_id()))
@@ -1074,23 +1078,54 @@ impl Render for TermStructureChart {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        let (layout, hits) = paint_term_structure_cached(
-                            &series,
-                            &style,
-                            hover.as_ref(),
-                            Some(&slots),
-                            Some((&render_cache, data_revision, style_revision)),
-                            Some(text_cache.as_ref()),
+                    move |bounds, window, cx| {
+                        let prev = last_layout.get();
+                        let (layout, hits) = ensure_term_frame(
+                            &series_prepaint,
+                            &style_prepaint,
+                            &slots_prepaint,
+                            render_cache_prepaint.as_ref(),
+                            data_revision,
+                            style_revision,
+                            Some(text_cache_prepaint.as_ref()),
                             #[cfg(test)]
                             Some(&rebuild_counter),
                             bounds,
                             window,
-                            cx,
                         );
                         last_layout.set(layout);
                         *legend_hits.borrow_mut() = hits;
+                        let geom_changed = match (prev, layout) {
+                            (Some(a), Some(b)) => a.container != b.container || a.plot != b.plot,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if geom_changed {
+                            let weak = weak_for_sync.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |chart, cx| {
+                                    if chart.hover.take().is_some() {
+                                        if let Some(cb) = &chart.on_hover {
+                                            cb(None);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    move |bounds, (), window, cx| {
+                        paint_term_structure_from_cache(
+                            &series_paint,
+                            &style_paint,
+                            hover.as_ref(),
+                            &slots_paint,
+                            render_cache_paint.as_ref(),
+                            Some(text_cache_paint.as_ref()),
+                            bounds,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),

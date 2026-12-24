@@ -967,6 +967,50 @@ fn paint_series_stroke(
     }
 }
 
+fn compute_legend_hits(
+    window: &mut Window,
+    rect: Bounds<Pixels>,
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    text_cache: Option<&ChartRenderCache>,
+) -> Vec<LegendChipHit> {
+    let mut hits = Vec::with_capacity(series.len());
+    let mut cursor_x = f32::from(rect.origin.x);
+    let max_x = cursor_x + f32::from(rect.size.width);
+    let y0 = f32::from(rect.origin.y);
+    let font_size = (style.label_font_size - 0.5).max(9.5);
+    let chip_h = (font_size * 1.65).max(20.0);
+    let cy = y0 + (f32::from(rect.size.height) - chip_h) * 0.5;
+
+    for s in series {
+        let fg = if s.visible {
+            style.legend_text_color
+        } else {
+            style.axis_text_color.with_alpha(150)
+        };
+        let shaped = shape_text(
+            window,
+            &s.name,
+            font_size,
+            color_to_hsla(fg),
+            FontWeight::MEDIUM,
+            &style.font_family,
+            text_cache,
+        );
+        let chip_w = 10.0 + 12.0 + 6.0 + f32::from(shaped.width) + 8.0;
+        if cursor_x + chip_w > max_x && !hits.is_empty() {
+            break;
+        }
+        let chip_bounds = Bounds::new(point(px(cursor_x), px(cy)), size(px(chip_w), px(chip_h)));
+        hits.push(LegendChipHit {
+            series_id: s.id.clone(),
+            bounds: chip_bounds,
+        });
+        cursor_x += chip_w + 6.0;
+    }
+    hits
+}
+
 fn paint_legend_strip(
     window: &mut Window,
     cx: &mut App,
@@ -974,8 +1018,8 @@ fn paint_legend_strip(
     series: &[TermSeries],
     style: &TermStructureStyle,
     text_cache: Option<&ChartRenderCache>,
-) -> Vec<LegendChipHit> {
-    let mut hits = Vec::with_capacity(series.len());
+) {
+    let mut painted = 0usize;
     let mut cursor_x = f32::from(rect.origin.x);
     let max_x = cursor_x + f32::from(rect.size.width);
     let y0 = f32::from(rect.origin.y);
@@ -1005,7 +1049,7 @@ fn paint_legend_strip(
                 text_cache,
             );
             let chip_w = 10.0 + 12.0 + 6.0 + f32::from(shaped.width) + 8.0;
-            if cursor_x + chip_w > max_x && !hits.is_empty() {
+            if cursor_x + chip_w > max_x && painted > 0 {
                 break;
             }
             let chip_bounds =
@@ -1044,14 +1088,10 @@ fn paint_legend_strip(
                 window,
                 cx,
             );
-            hits.push(LegendChipHit {
-                series_id: s.id.clone(),
-                bounds: chip_bounds,
-            });
+            painted += 1;
             cursor_x += chip_w + 6.0;
         }
     });
-    hits
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1066,6 +1106,7 @@ pub(super) struct TermPreparedFrame {
     pub(super) marker_pts: Vec<Option<Polyline>>,
     pub(super) y_range: Option<(f64, f64)>,
     pub(super) layout: Option<TermLayout>,
+    pub(super) legend_hits: Vec<LegendChipHit>,
 }
 
 pub(super) struct TermRenderCache {
@@ -1104,12 +1145,100 @@ fn prepare_term_frame(
     let y_range = compute_y_bounds(&sampled_runs, style.padding_fraction);
     let y_axis_w = estimate_y_axis_width(y_range, style, text_cache, window);
     let layout = TermLayout::compute(bounds, series, style, u_min, u_max, y_axis_w);
+    let legend_hits = layout
+        .and_then(|l| l.legend_rect)
+        .map(|rect| compute_legend_hits(window, rect, series, style, text_cache))
+        .unwrap_or_default();
     TermPreparedFrame {
         sampled_runs,
         marker_pts,
         y_range,
         layout,
+        legend_hits,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_term_frame(
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    slots: &[CanonicalSlot],
+    cache_cell: &std::cell::RefCell<Option<TermRenderCache>>,
+    data_revision: u64,
+    style_revision: u64,
+    text_cache: Option<&ChartRenderCache>,
+    #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> (Option<TermLayout>, Vec<LegendChipHit>) {
+    if style.validate().is_err() {
+        *cache_cell.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+    let bx0 = f32::from(bounds.origin.x) as f64;
+    let by0 = f32::from(bounds.origin.y) as f64;
+    let bw = f32::from(bounds.size.width) as f64;
+    let bh = f32::from(bounds.size.height) as f64;
+    if !bx0.is_finite()
+        || !by0.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || bw <= 0.0
+        || bh <= 0.0
+    {
+        *cache_cell.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+
+    let key = TermRenderCacheKey {
+        data_revision,
+        style_revision,
+        bounds_key: bounds_cache_key(bounds),
+    };
+    let is_hit = {
+        let borrow = cache_cell.borrow();
+        borrow.as_ref().is_some_and(|entry| entry.key == key)
+    };
+    if !is_hit {
+        #[cfg(test)]
+        if let Some(counter) = rebuild_counter {
+            counter.set(counter.get() + 1);
+        }
+        let frame = prepare_term_frame(series, style, slots, bounds, text_cache, window);
+        *cache_cell.borrow_mut() = Some(TermRenderCache { key, frame });
+    }
+    let borrow = cache_cell.borrow();
+    let entry = borrow.as_ref().expect("cache populated above");
+    (entry.frame.layout, entry.frame.legend_hits.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_term_structure_from_cache(
+    series: &[TermSeries],
+    style: &TermStructureStyle,
+    hover: Option<&TermHoverInfo>,
+    slots: &[CanonicalSlot],
+    cache_cell: &std::cell::RefCell<Option<TermRenderCache>>,
+    text_cache: Option<&ChartRenderCache>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let borrow = cache_cell.borrow();
+    let Some(entry) = borrow.as_ref() else {
+        return;
+    };
+    paint_term_structure_prepared(
+        series,
+        style,
+        hover,
+        slots,
+        &entry.frame,
+        bounds,
+        text_cache,
+        window,
+        cx,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,9 +1253,37 @@ pub(super) fn paint_term_structure_cached(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<TermLayout>, Vec<LegendChipHit>) {
+) {
+    let owned_slots;
+    let slots = if let Some(s) = cached_slots {
+        s
+    } else {
+        owned_slots = collect_canonical_slots(series);
+        &owned_slots
+    };
+
+    if let Some((cache_cell, data_revision, style_revision)) = render_cache {
+        let _ = ensure_term_frame(
+            series,
+            style,
+            slots,
+            cache_cell,
+            data_revision,
+            style_revision,
+            text_cache,
+            #[cfg(test)]
+            rebuild_counter,
+            bounds,
+            window,
+        );
+        paint_term_structure_from_cache(
+            series, style, hover, slots, cache_cell, text_cache, bounds, window, cx,
+        );
+        return;
+    }
+
     if style.validate().is_err() {
-        return (None, Vec::new());
+        return;
     }
     let bx0 = f32::from(bounds.origin.x) as f64;
     let by0 = f32::from(bounds.origin.y) as f64;
@@ -1139,54 +1296,13 @@ pub(super) fn paint_term_structure_cached(
         || bw <= 0.0
         || bh <= 0.0
     {
-        return (None, Vec::new());
-    }
-
-    let owned_slots;
-    let slots = if let Some(s) = cached_slots {
-        s
-    } else {
-        owned_slots = collect_canonical_slots(series);
-        &owned_slots
-    };
-
-    if let Some((cache_cell, data_revision, style_revision)) = render_cache {
-        let key = TermRenderCacheKey {
-            data_revision,
-            style_revision,
-            bounds_key: bounds_cache_key(bounds),
-        };
-        let is_hit = {
-            let borrow = cache_cell.borrow();
-            borrow.as_ref().is_some_and(|entry| entry.key == key)
-        };
-        if !is_hit {
-            #[cfg(test)]
-            if let Some(counter) = rebuild_counter {
-                counter.set(counter.get() + 1);
-            }
-            let frame = prepare_term_frame(series, style, slots, bounds, text_cache, window);
-            *cache_cell.borrow_mut() = Some(TermRenderCache { key, frame });
-        }
-        let borrow = cache_cell.borrow();
-        let entry = borrow.as_ref().expect("cache populated above");
-        return paint_term_structure_prepared(
-            series,
-            style,
-            hover,
-            slots,
-            &entry.frame,
-            bounds,
-            text_cache,
-            window,
-            cx,
-        );
+        return;
     }
 
     let frame = prepare_term_frame(series, style, slots, bounds, text_cache, window);
     paint_term_structure_prepared(
         series, style, hover, slots, &frame, bounds, text_cache, window, cx,
-    )
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,9 +1316,9 @@ fn paint_term_structure_prepared(
     text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<TermLayout>, Vec<LegendChipHit>) {
+) {
     let Some(layout) = prepared.layout else {
-        return (None, Vec::new());
+        return;
     };
     let sampled_runs = &prepared.sampled_runs;
     let marker_pts = &prepared.marker_pts;
@@ -1210,7 +1326,6 @@ fn paint_term_structure_prepared(
     let u_min = layout.u_min;
     let u_max = layout.u_max;
 
-    let mut legend_hits = Vec::new();
     let grid_line = make_line(style.grid_color, 1.0, LinePattern::Solid);
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1219,7 +1334,7 @@ fn paint_term_structure_prepared(
 
         // Optional clickable legend strip.
         if let Some(legend_rect) = layout.legend_rect {
-            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
+            paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
         }
 
         let plot = layout.plot;
@@ -1655,6 +1770,4 @@ fn paint_term_structure_prepared(
             }
         }
     });
-
-    (Some(layout), legend_hits)
 }

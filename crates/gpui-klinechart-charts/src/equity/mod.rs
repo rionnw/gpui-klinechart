@@ -15,7 +15,7 @@ use std::rc::Rc;
 use gpui_kit::{
     App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 use gpui_klinechart::core::align_timestamps_to_base;
 use gpui_klinechart::{
@@ -23,8 +23,9 @@ use gpui_klinechart::{
 };
 
 use self::paint::{
-    EquityCacheRef, EquityLayout, EquityRenderCache, LegendChipHit, find_benchmark_index,
-    find_primary_index, find_visible_ref_index, nearest_point_index, paint_equity_curve_cached,
+    EquityCacheRef, EquityLayout, EquityRenderCache, LegendChipHit, ensure_equity_frame,
+    find_benchmark_index, find_primary_index, find_visible_ref_index, nearest_point_index,
+    paint_equity_curve_cached, paint_equity_from_cache,
 };
 use crate::ChartsError;
 use crate::render_util::opt_arc_eq;
@@ -924,7 +925,7 @@ pub fn paint_equity_curve(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let _ = paint_equity_curve_cached(
+    paint_equity_curve_cached(
         series,
         style,
         hover,
@@ -1294,13 +1295,10 @@ impl EquityCurveChart {
         if !self.style.show_legend {
             return None;
         }
+        let pt = point(px(abs_x), px(abs_y));
         let hits = self.legend_hits.borrow();
         for chip in hits.iter() {
-            let x0 = f32::from(chip.bounds.origin.x);
-            let y0 = f32::from(chip.bounds.origin.y);
-            let x1 = x0 + f32::from(chip.bounds.size.width);
-            let y1 = y0 + f32::from(chip.bounds.size.height);
-            if abs_x >= x0 && abs_x <= x1 && abs_y >= y0 && abs_y <= y1 {
+            if chip.bounds.contains(&pt) {
                 return Some(chip.series_id.clone());
             }
         }
@@ -1347,6 +1345,9 @@ impl EquityCurveChart {
         let abs_x = f32::from(event.position.x);
         let abs_y = f32::from(event.position.y);
         let in_plot = hitbox_hovered && layout.contains_plot_x_y(abs_x, abs_y);
+        if self.drag_anchor_index.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(cx);
+        }
         let dragging = self.drag_anchor_index.is_some();
 
         if !in_plot && !dragging {
@@ -1428,33 +1429,84 @@ impl EquityCurveChart {
 
 impl Render for EquityCurveChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let series = Rc::clone(&self.series);
+        let series_prepaint = Rc::clone(&self.series);
+        let series_paint = Rc::clone(&self.series);
         let visibility_mask = Rc::clone(&self.visibility_mask);
-        let style = Rc::clone(&self.style);
+        let style_prepaint = Rc::clone(&self.style);
+        let style_paint = Rc::clone(&self.style);
         let data_revision = self.data_revision;
         let style_revision = self.style_revision;
         let hover = self.hover;
         let selection = self.selection;
-        let dd_points = Rc::clone(&self.drawdown_points);
+        let dd_points_prepaint = Rc::clone(&self.drawdown_points);
+        let dd_points_paint = Rc::clone(&self.drawdown_points);
         let dd_summary = self.drawdown_summary;
         let sel_metrics = self.selected_metrics;
         let last_layout = Rc::clone(&self.last_layout);
-        let render_cache = Rc::clone(&self.render_cache);
-        let text_cache = Rc::clone(&self.text_cache);
+        let render_cache_prepaint = Rc::clone(&self.render_cache);
+        let render_cache_paint = Rc::clone(&self.render_cache);
+        let text_cache_prepaint = Rc::clone(&self.text_cache);
+        let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.render_rebuild_count);
         let legend_hits = Rc::clone(&self.legend_hits);
         let weak_self = cx.entity().downgrade();
-        let id = format!("equity-curve-chart-{}", cx.entity_id());
+        let weak_for_sync = weak_self.clone();
 
         div()
-            .id(id)
+            .id(("equity-curve-chart", cx.entity_id()))
             .size_full()
             .on_hover(cx.listener(Self::handle_hover_change))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .child(
                 canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, window, cx| {
+                        let prev = last_layout.get();
+                        let (layout, hits) = ensure_equity_frame(
+                            &series_prepaint,
+                            &style_prepaint,
+                            Some(&dd_points_prepaint),
+                            dd_summary.as_ref(),
+                            EquityCacheRef {
+                                cache: &render_cache_prepaint,
+                                data_revision,
+                                style_revision,
+                                visibility_mask: &visibility_mask,
+                            },
+                            Some(text_cache_prepaint.as_ref()),
+                            #[cfg(test)]
+                            Some(&rebuild_counter),
+                            bounds,
+                            window,
+                        );
+                        last_layout.set(layout);
+                        *legend_hits.borrow_mut() = hits;
+                        let geom_changed = match (prev, layout) {
+                            (Some(a), Some(b)) => {
+                                a.container != b.container
+                                    || a.upper_plot != b.upper_plot
+                                    || a.lower_plot != b.lower_plot
+                            }
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if geom_changed {
+                            let weak = weak_for_sync.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |chart, cx| {
+                                    if chart.drag_anchor_index.is_none()
+                                        && chart.hover.take().is_some()
+                                    {
+                                        if let Some(cb) = &chart.on_hover {
+                                            cb(None);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                    },
                     move |bounds, hitbox, window, cx| {
                         let weak_for_move = weak_self.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -1473,29 +1525,20 @@ impl Render for EquityCurveChart {
                                 });
                             }
                         });
-                        let (layout, hits) = paint_equity_curve_cached(
-                            &series,
-                            &style,
+                        paint_equity_from_cache(
+                            &series_paint,
+                            &style_paint,
                             hover.as_ref(),
                             selection,
-                            Some(&dd_points),
+                            Some(&dd_points_paint),
                             dd_summary.as_ref(),
                             sel_metrics.as_ref(),
-                            Some(EquityCacheRef {
-                                cache: &render_cache,
-                                data_revision,
-                                style_revision,
-                                visibility_mask: &visibility_mask,
-                            }),
-                            Some(text_cache.as_ref()),
-                            #[cfg(test)]
-                            Some(&rebuild_counter),
+                            render_cache_paint.as_ref(),
+                            Some(text_cache_paint.as_ref()),
                             bounds,
                             window,
                             cx,
                         );
-                        last_layout.set(layout);
-                        *legend_hits.borrow_mut() = hits;
                     },
                 )
                 .size_full(),
@@ -2024,7 +2067,15 @@ mod tests {
             assert!(c.selected_metrics().is_some());
         });
 
-        // set_series when hovered AND selected emits both None callbacks exactly once.
+        // Re-hover inside the plot after layout-shifting style changes cleared stale hover,
+        // then verify set_series when hovered AND selected emits both None callbacks once.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.pointer_move(point(px(220.0), px(120.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .expect("re-hover inside plot");
+        assert!(chart.read_with(cx, |c, _| c.hover.is_some()));
+
         hover_calls.borrow_mut().clear();
         sel_calls.borrow_mut().clear();
         chart.update(cx, |c, cx| {

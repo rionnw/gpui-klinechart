@@ -230,16 +230,6 @@ pub(crate) fn build_pane_primitive_context<'a>(
     )
 }
 
-fn bounds_contains(bounds: Bounds<Pixels>, pt: Point<Pixels>) -> bool {
-    let x = f32::from(pt.x);
-    let y = f32::from(pt.y);
-    let x0 = f32::from(bounds.origin.x);
-    let y0 = f32::from(bounds.origin.y);
-    let x1 = x0 + f32::from(bounds.size.width);
-    let y1 = y0 + f32::from(bounds.size.height);
-    x >= x0 && x <= x1 && y >= y0 && y <= y1
-}
-
 fn pane_slot_in(panes: &[crate::pane::PaneAxis], main_slot: usize, pane: &PaneId) -> Option<usize> {
     if pane.is_main() {
         Some(main_slot)
@@ -725,7 +715,7 @@ impl ChartRuntime {
         }
 
         // Stage 10 reverse: TimeAxis hit-testing (Pane slot N..0 → FullStack N..0).
-        if time_h > 0.0 && bounds_contains(time_axis_bounds, window_pos) {
+        if time_h > 0.0 && time_axis_bounds.contains(&window_pos) {
             for pane_slot in (0..rects.len()).rev() {
                 if let Some(hit) = hit_pane(pane_slot, PrimitiveHitPass::TimeAxis, None) {
                     return Some(hit);

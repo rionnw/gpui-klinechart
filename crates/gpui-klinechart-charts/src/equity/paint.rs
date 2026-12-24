@@ -765,6 +765,66 @@ fn paint_runs_stroke(
     }
 }
 
+fn compute_legend_hits(
+    window: &mut Window,
+    legend_rect: Bounds<Pixels>,
+    series: &[EquitySeries],
+    style: &EquityCurveStyle,
+    text_cache: Option<&ChartRenderCache>,
+) -> Vec<LegendChipHit> {
+    let mut hits = Vec::with_capacity(series.len());
+    let mut x = f32::from(legend_rect.origin.x);
+    let y = f32::from(legend_rect.origin.y);
+    let max_x = x + f32::from(legend_rect.size.width);
+    let h = f32::from(legend_rect.size.height);
+    let fs = (style.label_font_size).max(9.5);
+
+    for s in series {
+        let latest_val = s
+            .points
+            .iter()
+            .rev()
+            .find(|p| p.value.is_finite())
+            .map(|p| p.value);
+        let label_text = match latest_val {
+            Some(v) => format!("{}  {}", s.name, format_equity_value(v, style, 2)),
+            None => s.name.clone(),
+        };
+        let text_color = if s.visible {
+            style.legend_text_color
+        } else {
+            style.legend_text_color.with_alpha(96)
+        };
+        let shaped = shape_text(
+            window,
+            &label_text,
+            fs,
+            color_to_hsla(text_color),
+            FontWeight::MEDIUM,
+            &style.font_family,
+            text_cache,
+        );
+        let chip_w = 18.0 + f32::from(shaped.width) + 12.0;
+        if x + chip_w > max_x && !hits.is_empty() {
+            break;
+        }
+        let clamped_chip_w = chip_w.min((max_x - x).max(0.0));
+        if clamped_chip_w <= 0.0 {
+            break;
+        }
+        let chip_bounds = Bounds::new(
+            point(px(x), px(y + 1.0)),
+            size(px(clamped_chip_w), px(h - 2.0)),
+        );
+        hits.push(LegendChipHit {
+            series_id: s.id.clone(),
+            bounds: chip_bounds,
+        });
+        x += chip_w + 6.0;
+    }
+    hits
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_legend_strip(
     window: &mut Window,
@@ -773,8 +833,8 @@ fn paint_legend_strip(
     series: &[EquitySeries],
     style: &EquityCurveStyle,
     text_cache: Option<&ChartRenderCache>,
-) -> Vec<LegendChipHit> {
-    let mut hits = Vec::with_capacity(series.len());
+) {
+    let mut painted = 0usize;
     window.with_content_mask(
         Some(ContentMask {
             bounds: legend_rect,
@@ -817,7 +877,7 @@ fn paint_legend_strip(
                     text_cache,
                 );
                 let chip_w = 18.0 + f32::from(shaped.width) + 12.0;
-                if x + chip_w > max_x && !hits.is_empty() {
+                if x + chip_w > max_x && painted > 0 {
                     break;
                 }
                 let clamped_chip_w = chip_w.min((max_x - x).max(0.0));
@@ -863,15 +923,11 @@ fn paint_legend_strip(
                     window,
                     cx,
                 );
-                hits.push(LegendChipHit {
-                    series_id: s.id.clone(),
-                    bounds: chip_bounds,
-                });
+                painted += 1;
                 x += chip_w + 6.0;
             }
         },
     );
-    hits
 }
 
 fn choose_time_ticks(
@@ -1051,6 +1107,7 @@ pub(super) struct EquityRenderCacheKey {
 
 pub(super) struct EquityPreparedFrame {
     pub(super) layout: Option<EquityLayout>,
+    pub(super) legend_hits: Vec<LegendChipHit>,
     pub(super) primary_idx: Option<usize>,
     pub(super) benchmark_idx: Option<usize>,
     pub(super) ref_series_idx: Option<usize>,
@@ -1127,8 +1184,14 @@ fn prepare_equity_frame(
         (Vec::new(), Vec::new())
     };
 
+    let legend_hits = layout
+        .and_then(|l| l.legend_rect)
+        .map(|rect| compute_legend_hits(window, rect, series, style, text_cache))
+        .unwrap_or_default();
+
     EquityPreparedFrame {
         layout,
+        legend_hits,
         primary_idx,
         benchmark_idx,
         ref_series_idx,
@@ -1140,6 +1203,120 @@ fn prepare_equity_frame(
         series_runs,
         dd_runs,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_equity_frame(
+    series: &[EquitySeries],
+    style: &EquityCurveStyle,
+    cached_dd: Option<&[EquityPoint]>,
+    cached_summary: Option<&DrawdownSummary>,
+    cache_ref: EquityCacheRef<'_>,
+    text_cache: Option<&ChartRenderCache>,
+    #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> (Option<EquityLayout>, Vec<LegendChipHit>) {
+    if style.validate().is_err() {
+        *cache_ref.cache.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+    let bx0 = f32::from(bounds.origin.x) as f64;
+    let by0 = f32::from(bounds.origin.y) as f64;
+    let bw = f32::from(bounds.size.width) as f64;
+    let bh = f32::from(bounds.size.height) as f64;
+    if !bx0.is_finite()
+        || !by0.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || bw <= 0.0
+        || bh <= 0.0
+    {
+        *cache_ref.cache.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+
+    let key = EquityRenderCacheKey {
+        data_revision: cache_ref.data_revision,
+        style_revision: cache_ref.style_revision,
+        visibility_mask: Rc::clone(cache_ref.visibility_mask),
+        bounds_key: bounds_cache_key(bounds),
+    };
+    let is_hit = {
+        let borrow = cache_ref.cache.borrow();
+        borrow.as_ref().is_some_and(|entry| entry.key == key)
+    };
+    if !is_hit {
+        #[cfg(test)]
+        if let Some(counter) = rebuild_counter {
+            counter.set(counter.get() + 1);
+        }
+        let primary_idx = find_primary_index(series);
+        let primary_visible = primary_idx.is_some_and(|i| series[i].visible);
+        let owned_dd;
+        let (dd_points, dd_summary) = if !primary_visible {
+            (&[][..], None)
+        } else if let Some(dd) = cached_dd {
+            (dd, cached_summary)
+        } else if let Some(p_idx) = primary_idx {
+            owned_dd = underwater_drawdown(&series[p_idx].points, style.input_is_return);
+            (owned_dd.0.as_slice(), owned_dd.1.as_ref())
+        } else {
+            (&[][..], None)
+        };
+        let frame = prepare_equity_frame(
+            series, style, dd_points, dd_summary, bounds, text_cache, window,
+        );
+        *cache_ref.cache.borrow_mut() = Some(EquityRenderCache { key, frame });
+    }
+    let borrow = cache_ref.cache.borrow();
+    let entry = borrow.as_ref().expect("cache populated above");
+    (entry.frame.layout, entry.frame.legend_hits.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_equity_from_cache(
+    series: &[EquitySeries],
+    style: &EquityCurveStyle,
+    hover: Option<&EquityHoverState>,
+    selection: Option<EquitySelection>,
+    cached_dd: Option<&[EquityPoint]>,
+    cached_summary: Option<&DrawdownSummary>,
+    cached_metrics: Option<&PeriodMetrics>,
+    cache: &std::cell::RefCell<Option<EquityRenderCache>>,
+    text_cache: Option<&ChartRenderCache>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let borrow = cache.borrow();
+    let Some(entry) = borrow.as_ref() else {
+        return;
+    };
+    let dd_points = if entry.frame.primary_visible {
+        cached_dd.unwrap_or(&[][..])
+    } else {
+        &[][..]
+    };
+    let dd_summary = if entry.frame.primary_visible {
+        cached_summary
+    } else {
+        None
+    };
+    paint_equity_prepared(
+        series,
+        style,
+        hover,
+        selection,
+        dd_points,
+        dd_summary,
+        cached_metrics,
+        &entry.frame,
+        bounds,
+        text_cache,
+        window,
+        cx,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1157,9 +1334,40 @@ pub(super) fn paint_equity_curve_cached(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<EquityLayout>, Vec<LegendChipHit>) {
+) {
+    if let Some(cache_ref) = render_cache {
+        let cache = cache_ref.cache;
+        let _ = ensure_equity_frame(
+            series,
+            style,
+            cached_dd,
+            cached_summary,
+            cache_ref,
+            text_cache,
+            #[cfg(test)]
+            rebuild_counter,
+            bounds,
+            window,
+        );
+        paint_equity_from_cache(
+            series,
+            style,
+            hover,
+            selection,
+            cached_dd,
+            cached_summary,
+            cached_metrics,
+            cache,
+            text_cache,
+            bounds,
+            window,
+            cx,
+        );
+        return;
+    }
+
     if style.validate().is_err() {
-        return (None, Vec::new());
+        return;
     }
     let bx0 = f32::from(bounds.origin.x) as f64;
     let by0 = f32::from(bounds.origin.y) as f64;
@@ -1172,7 +1380,7 @@ pub(super) fn paint_equity_curve_cached(
         || bw <= 0.0
         || bh <= 0.0
     {
-        return (None, Vec::new());
+        return;
     }
 
     let primary_idx = find_primary_index(series);
@@ -1188,45 +1396,6 @@ pub(super) fn paint_equity_curve_cached(
     } else {
         (&[][..], None)
     };
-
-    if let Some(cache_ref) = render_cache {
-        let key = EquityRenderCacheKey {
-            data_revision: cache_ref.data_revision,
-            style_revision: cache_ref.style_revision,
-            visibility_mask: Rc::clone(cache_ref.visibility_mask),
-            bounds_key: bounds_cache_key(bounds),
-        };
-        let is_hit = {
-            let borrow = cache_ref.cache.borrow();
-            borrow.as_ref().is_some_and(|entry| entry.key == key)
-        };
-        if !is_hit {
-            #[cfg(test)]
-            if let Some(counter) = rebuild_counter {
-                counter.set(counter.get() + 1);
-            }
-            let frame = prepare_equity_frame(
-                series, style, dd_points, dd_summary, bounds, text_cache, window,
-            );
-            *cache_ref.cache.borrow_mut() = Some(EquityRenderCache { key, frame });
-        }
-        let borrow = cache_ref.cache.borrow();
-        let entry = borrow.as_ref().expect("cache populated above");
-        return paint_equity_prepared(
-            series,
-            style,
-            hover,
-            selection,
-            dd_points,
-            dd_summary,
-            cached_metrics,
-            &entry.frame,
-            bounds,
-            text_cache,
-            window,
-            cx,
-        );
-    }
 
     let frame = prepare_equity_frame(
         series, style, dd_points, dd_summary, bounds, text_cache, window,
@@ -1244,7 +1413,7 @@ pub(super) fn paint_equity_curve_cached(
         text_cache,
         window,
         cx,
-    )
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,9 +1430,9 @@ fn paint_equity_prepared(
     text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<EquityLayout>, Vec<LegendChipHit>) {
+) {
     let Some(layout) = prepared.layout else {
-        return (None, Vec::new());
+        return;
     };
 
     let primary_idx = prepared.primary_idx;
@@ -1294,7 +1463,6 @@ fn paint_equity_prepared(
         LinePattern::Solid,
     );
 
-    let mut legend_hits = Vec::new();
     let span_ms = i128::from(layout.t_max) - i128::from(layout.t_min);
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1303,7 +1471,7 @@ fn paint_equity_prepared(
 
         // Optional top legend strip with clickable series chips.
         if let Some(legend_rect) = layout.legend_rect {
-            legend_hits = paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
+            paint_legend_strip(window, cx, legend_rect, series, style, text_cache);
         }
 
         let time_ticks = choose_time_ticks(&layout, ref_series, style, text_cache, window);
@@ -1917,8 +2085,6 @@ fn paint_equity_prepared(
             }
         }
     });
-
-    (Some(layout), legend_hits)
 }
 
 #[cfg(test)]

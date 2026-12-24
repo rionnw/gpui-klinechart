@@ -231,6 +231,7 @@ pub(super) struct PayoffRenderCacheKey {
 
 pub(super) struct PayoffPreparedFrame {
     pub(super) layout: Option<PayoffLayout>,
+    pub(super) legend_hits: Vec<PayoffLegendHit>,
     pub(super) summary: Option<PayoffSummary>,
     pub(super) exp_vertices: Vec<(f64, f64)>,
     pub(super) theo_label: Option<String>,
@@ -660,8 +661,25 @@ fn prepare_payoff_frame(
         y_max,
     );
 
+    let legend_hits = layout
+        .and_then(|l| l.legend_rect)
+        .map(|rect| {
+            compute_legend_hits(
+                window,
+                rect,
+                style,
+                show_expiration,
+                theo_label.as_deref(),
+                show_theoretical,
+                custom_curves,
+                text_cache,
+            )
+        })
+        .unwrap_or_default();
+
     PayoffPreparedFrame {
         layout,
+        legend_hits,
         summary,
         exp_vertices,
         theo_label,
@@ -935,19 +953,13 @@ fn paint_summary_bar(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_legend_bar(
-    window: &mut Window,
-    cx: &mut App,
-    rect: Bounds<Pixels>,
+fn build_legend_entries(
     style: &OptionPayoffStyle,
     show_expiration: bool,
     theo_label: Option<&str>,
     show_theoretical: bool,
     custom_curves: &[PayoffCurve],
-    text_cache: Option<&ChartRenderCache>,
-) -> Vec<PayoffLegendHit> {
-    let mut hits = Vec::new();
+) -> Vec<(String, LineStyle, bool)> {
     let mut entries: Vec<(String, LineStyle, bool)> = Vec::with_capacity(custom_curves.len() + 2);
     if style.plot_metric == PayoffPlotMetric::Pnl {
         entries.push((
@@ -970,6 +982,87 @@ fn paint_legend_bar(
         };
         entries.push((lbl, line, true));
     }
+    entries
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_legend_hits(
+    window: &mut Window,
+    rect: Bounds<Pixels>,
+    style: &OptionPayoffStyle,
+    show_expiration: bool,
+    theo_label: Option<&str>,
+    show_theoretical: bool,
+    custom_curves: &[PayoffCurve],
+    text_cache: Option<&ChartRenderCache>,
+) -> Vec<PayoffLegendHit> {
+    let mut hits = Vec::new();
+    let entries = build_legend_entries(
+        style,
+        show_expiration,
+        theo_label,
+        show_theoretical,
+        custom_curves,
+    );
+    let mut x = f32::from(rect.origin.x);
+    let y = f32::from(rect.origin.y);
+    let max_x = x + f32::from(rect.size.width);
+    let h = f32::from(rect.size.height);
+    let fs = style.small_font_size.max(9.0);
+
+    for (label, _line, visible) in entries {
+        let fg = if visible {
+            style.text
+        } else {
+            style.muted_text.with_alpha(120)
+        };
+        let shaped = shape_text(
+            window,
+            &label,
+            fs,
+            color_to_hsla(fg),
+            FontWeight::MEDIUM,
+            &style.font_family,
+            text_cache,
+        );
+        let chip_w = 22.0 + f32::from(shaped.width) + 8.0;
+        if x + chip_w > max_x && !hits.is_empty() {
+            break;
+        }
+        let clamped_w = chip_w.min((max_x - x).max(0.0));
+        if clamped_w <= 2.0 {
+            break;
+        }
+        let chip = Bounds::new(point(px(x), px(y + 2.0)), size(px(clamped_w), px(h - 4.0)));
+        hits.push(PayoffLegendHit {
+            label,
+            bounds: chip,
+        });
+        x += clamped_w + 6.0;
+    }
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_legend_bar(
+    window: &mut Window,
+    cx: &mut App,
+    rect: Bounds<Pixels>,
+    style: &OptionPayoffStyle,
+    show_expiration: bool,
+    theo_label: Option<&str>,
+    show_theoretical: bool,
+    custom_curves: &[PayoffCurve],
+    text_cache: Option<&ChartRenderCache>,
+) {
+    let entries = build_legend_entries(
+        style,
+        show_expiration,
+        theo_label,
+        show_theoretical,
+        custom_curves,
+    );
+    let mut painted = 0usize;
 
     window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
         let mut x = f32::from(rect.origin.x);
@@ -999,7 +1092,7 @@ fn paint_legend_bar(
                 text_cache,
             );
             let chip_w = 22.0 + f32::from(shaped.width) + 8.0;
-            if x + chip_w > max_x && !hits.is_empty() {
+            if x + chip_w > max_x && painted > 0 {
                 break;
             }
             let clamped_w = chip_w.min((max_x - x).max(0.0));
@@ -1041,14 +1134,10 @@ fn paint_legend_bar(
                 window,
                 cx,
             );
-            hits.push(PayoffLegendHit {
-                label,
-                bounds: chip,
-            });
+            painted += 1;
             x += clamped_w + 6.0;
         }
     });
-    hits
 }
 
 /// Resolves horizontal breakeven badge positions with greedy left-to-right
@@ -1125,6 +1214,116 @@ pub(super) fn build_hover_info(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_payoff_frame(
+    legs: &[PayoffLeg],
+    params: &PayoffEvalParams,
+    custom_curves: &[PayoffCurve],
+    style: &OptionPayoffStyle,
+    view_range: Option<(f64, f64)>,
+    show_expiration: bool,
+    show_theoretical: bool,
+    precomputed_summary: Option<&PayoffSummary>,
+    cache_ref: PayoffCacheRef<'_>,
+    text_cache: Option<&ChartRenderCache>,
+    #[cfg(test)] rebuild_counter: Option<&std::cell::Cell<usize>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> (Option<PayoffLayout>, Vec<PayoffLegendHit>) {
+    if style.validate().is_err()
+        || params.validate().is_err()
+        || legs.iter().any(|leg| leg.validate().is_err())
+    {
+        *cache_ref.cache.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+    let bx0 = f32::from(bounds.origin.x) as f64;
+    let by0 = f32::from(bounds.origin.y) as f64;
+    let bw = f32::from(bounds.size.width) as f64;
+    let bh = f32::from(bounds.size.height) as f64;
+    if !bx0.is_finite()
+        || !by0.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || bw <= 2.0
+        || bh <= 2.0
+    {
+        *cache_ref.cache.borrow_mut() = None;
+        return (None, Vec::new());
+    }
+
+    let key = PayoffRenderCacheKey {
+        data_revision: cache_ref.data_revision,
+        style_revision: cache_ref.style_revision,
+        view_range_key: cache_ref.view_range_key,
+        visibility_key: Rc::clone(&cache_ref.visibility_key),
+        bounds_key: bounds_cache_key(bounds),
+    };
+    let is_hit = cache_ref
+        .cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|entry| entry.key == key);
+    if !is_hit {
+        #[cfg(test)]
+        if let Some(counter) = rebuild_counter {
+            counter.set(counter.get() + 1);
+        }
+        let frame = prepare_payoff_frame(
+            legs,
+            params,
+            custom_curves,
+            style,
+            view_range,
+            show_expiration,
+            show_theoretical,
+            precomputed_summary,
+            bounds,
+            text_cache,
+            window,
+        );
+        *cache_ref.cache.borrow_mut() = Some(PayoffRenderCache { key, frame });
+    }
+    let borrow = cache_ref.cache.borrow();
+    let entry = borrow.as_ref().expect("cache populated above");
+    (entry.frame.layout, entry.frame.legend_hits.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_option_payoff_from_cache(
+    params: &PayoffEvalParams,
+    custom_curves: &[PayoffCurve],
+    reference_lines: &[PayoffReferenceLine],
+    style: &OptionPayoffStyle,
+    show_expiration: bool,
+    show_theoretical: bool,
+    hover: Option<&PayoffHoverInfo>,
+    cache: &std::cell::RefCell<Option<PayoffRenderCache>>,
+    text_cache: Option<&ChartRenderCache>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let borrow = cache.borrow();
+    let Some(entry) = borrow.as_ref() else {
+        return;
+    };
+    paint_prepared(
+        params,
+        custom_curves,
+        reference_lines,
+        style,
+        show_expiration,
+        show_theoretical,
+        hover,
+        &entry.frame,
+        bounds,
+        text_cache,
+        window,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_option_payoff_cached(
     legs: &[PayoffLeg],
     params: &PayoffEvalParams,
@@ -1142,14 +1341,49 @@ pub(super) fn paint_option_payoff_cached(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<PayoffLayout>, Vec<PayoffLegendHit>) {
+) {
+    if let Some(cache_ref) = render_cache {
+        let cache = cache_ref.cache;
+        let _ = ensure_payoff_frame(
+            legs,
+            params,
+            custom_curves,
+            style,
+            view_range,
+            show_expiration,
+            show_theoretical,
+            precomputed_summary,
+            cache_ref,
+            text_cache,
+            #[cfg(test)]
+            rebuild_counter,
+            bounds,
+            window,
+        );
+        paint_option_payoff_from_cache(
+            params,
+            custom_curves,
+            reference_lines,
+            style,
+            show_expiration,
+            show_theoretical,
+            hover,
+            cache,
+            text_cache,
+            bounds,
+            window,
+            cx,
+        );
+        return;
+    }
+
     // Validate style, params, and legs FIRST so invalid inputs paint zero quads
     // (not even background), matching stateless `paint_option_payoff`.
     if style.validate().is_err()
         || params.validate().is_err()
         || legs.iter().any(|leg| leg.validate().is_err())
     {
-        return (None, Vec::new());
+        return;
     }
     let bx0 = f32::from(bounds.origin.x) as f64;
     let by0 = f32::from(bounds.origin.y) as f64;
@@ -1162,58 +1396,7 @@ pub(super) fn paint_option_payoff_cached(
         || bw <= 2.0
         || bh <= 2.0
     {
-        return (None, Vec::new());
-    }
-
-    if let Some(cache_ref) = render_cache {
-        let key = PayoffRenderCacheKey {
-            data_revision: cache_ref.data_revision,
-            style_revision: cache_ref.style_revision,
-            view_range_key: cache_ref.view_range_key,
-            visibility_key: Rc::clone(&cache_ref.visibility_key),
-            bounds_key: bounds_cache_key(bounds),
-        };
-        let is_hit = cache_ref
-            .cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|entry| entry.key == key);
-        if !is_hit {
-            #[cfg(test)]
-            if let Some(counter) = rebuild_counter {
-                counter.set(counter.get() + 1);
-            }
-            let frame = prepare_payoff_frame(
-                legs,
-                params,
-                custom_curves,
-                style,
-                view_range,
-                show_expiration,
-                show_theoretical,
-                precomputed_summary,
-                bounds,
-                text_cache,
-                window,
-            );
-            *cache_ref.cache.borrow_mut() = Some(PayoffRenderCache { key, frame });
-        }
-        let borrow = cache_ref.cache.borrow();
-        let entry = borrow.as_ref().expect("cache populated above");
-        return paint_prepared(
-            params,
-            custom_curves,
-            reference_lines,
-            style,
-            show_expiration,
-            show_theoretical,
-            hover,
-            &entry.frame,
-            bounds,
-            text_cache,
-            window,
-            cx,
-        );
+        return;
     }
 
     let frame = prepare_payoff_frame(
@@ -1242,7 +1425,7 @@ pub(super) fn paint_option_payoff_cached(
         text_cache,
         window,
         cx,
-    )
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1259,11 +1442,10 @@ fn paint_prepared(
     text_cache: Option<&ChartRenderCache>,
     window: &mut Window,
     cx: &mut App,
-) -> (Option<PayoffLayout>, Vec<PayoffLegendHit>) {
+) {
     let Some(layout) = prepared.layout else {
-        return (None, Vec::new());
+        return;
     };
-    let mut legend_hits = Vec::new();
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(fill(bounds, color_to_hsla(style.background)));
@@ -1275,7 +1457,7 @@ fn paint_prepared(
         }
 
         if let Some(legend_rect) = layout.legend_rect {
-            legend_hits = paint_legend_bar(
+            paint_legend_bar(
                 window,
                 cx,
                 legend_rect,
@@ -1831,6 +2013,4 @@ fn paint_prepared(
             );
         }
     });
-
-    (Some(layout), legend_hits)
 }

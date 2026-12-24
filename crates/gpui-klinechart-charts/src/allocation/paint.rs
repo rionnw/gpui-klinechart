@@ -1,7 +1,7 @@
 //! Stateless canvas painter for [`super::AllocationChart`],
 //! [`super::paint_allocation`], and [`super::paint_allocation_with_cache`].
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
 
 use gpui_kit::{
     App, Bounds, ContentMask, Corners, Edges, FontWeight, PathBuilder, Pixels, Point, TextAlign,
@@ -22,8 +22,6 @@ const SELECTED_EXPLODE_FACTOR: f32 = 0.55;
 const MIN_INLINE_LABEL_SWEEP_RAD: f32 = 0.35;
 const MIN_INLINE_LABEL_THICKNESS_PX: f32 = 22.0;
 const MIN_CENTER_KPI_INNER_RADIUS_PX: f32 = 24.0;
-const MAX_CIRCLE_SEGMENTS: usize = 72;
-const MIN_SLICE_SEGMENTS: usize = 4;
 
 /// Paints a stateless portfolio allocation chart (`Donut` or `ExposureBar`)
 /// inside `bounds`.
@@ -792,43 +790,56 @@ fn paint_single_wedge(
     window: &mut Window,
 ) {
     let sweep = end_angle - start_angle;
-    if sweep <= 0.0 {
+    if sweep <= 0.0 || !outer_r.is_finite() || outer_r <= 0.0 {
         return;
     }
-    let segs = ((sweep / TAU) * MAX_CIRCLE_SEGMENTS as f32).ceil() as usize;
-    let segs = segs.clamp(MIN_SLICE_SEGMENTS, MAX_CIRCLE_SEGMENTS);
+    let outer_start = point(
+        px(cx + outer_r * start_angle.cos()),
+        px(cy + outer_r * start_angle.sin()),
+    );
+    let outer_end = point(
+        px(cx + outer_r * end_angle.cos()),
+        px(cy + outer_r * end_angle.sin()),
+    );
+    let large_arc = sweep > PI;
     let mut builder = PathBuilder::fill();
 
     let solid_pie = !inner_r.is_finite() || inner_r <= 0.5;
     if solid_pie {
         builder.move_to(point(px(cx), px(cy)));
-        for i in 0..=segs {
-            let t = i as f32 / segs as f32;
-            let a = start_angle + sweep * t;
-            builder.line_to(point(
-                px(cx + outer_r * a.cos()),
-                px(cy + outer_r * a.sin()),
-            ));
-        }
+        builder.line_to(outer_start);
+        builder.arc_to(
+            point(px(outer_r), px(outer_r)),
+            px(0.0),
+            large_arc,
+            true,
+            outer_end,
+        );
     } else {
-        for i in 0..=segs {
-            let t = i as f32 / segs as f32;
-            let a = start_angle + sweep * t;
-            let p = point(px(cx + outer_r * a.cos()), px(cy + outer_r * a.sin()));
-            if i == 0 {
-                builder.move_to(p);
-            } else {
-                builder.line_to(p);
-            }
-        }
-        for i in (0..=segs).rev() {
-            let t = i as f32 / segs as f32;
-            let a = start_angle + sweep * t;
-            builder.line_to(point(
-                px(cx + inner_r * a.cos()),
-                px(cy + inner_r * a.sin()),
-            ));
-        }
+        let inner_end = point(
+            px(cx + inner_r * end_angle.cos()),
+            px(cy + inner_r * end_angle.sin()),
+        );
+        let inner_start = point(
+            px(cx + inner_r * start_angle.cos()),
+            px(cy + inner_r * start_angle.sin()),
+        );
+        builder.move_to(outer_start);
+        builder.arc_to(
+            point(px(outer_r), px(outer_r)),
+            px(0.0),
+            large_arc,
+            true,
+            outer_end,
+        );
+        builder.line_to(inner_end);
+        builder.arc_to(
+            point(px(inner_r), px(inner_r)),
+            px(0.0),
+            large_arc,
+            false,
+            inner_start,
+        );
     }
     builder.close();
     if let Ok(path) = builder.build() {

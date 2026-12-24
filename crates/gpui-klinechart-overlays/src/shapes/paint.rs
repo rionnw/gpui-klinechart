@@ -8,7 +8,9 @@ use gpui_kit::{
 use gpui_klinechart::{Color, LinePattern, PrimitivePaintContext};
 
 use crate::color::contrasting_text_color_over;
-use crate::stroke::{paint_horizontal_line, paint_pill_label, paint_polyline, paint_segment};
+use crate::stroke::{
+    paint_horizontal_line, paint_pill_label, paint_polyline, paint_segment, stroke_builder,
+};
 
 use super::geometry::{
     RangeLines, StackBuf, callout_box_bounds, callout_multiline_dimensions, compute_anchored_vwap,
@@ -22,6 +24,30 @@ use super::types::{
     PRICE_DATE_RANGE_DEFAULT_FILL_ALPHA, RECT_DEFAULT_FILL_ALPHA, RISK_REWARD_DEFAULT_FILL_ALPHA,
     ShapeEntity, ShapeKind, ShapeStyle, TIME_AXIS_TAG_GAP,
 };
+
+const MAX_ANALYTIC_ELLIPSE_RADIUS: f64 = 1e5;
+
+fn build_ellipse_path(
+    mut builder: PathBuilder,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+) -> Option<gpui_kit::Path> {
+    let radii = point(px(rx as f32), px(ry as f32));
+    let left = point(px((cx - rx) as f32), px(cy as f32));
+    let right = point(px((cx + rx) as f32), px(cy as f32));
+    builder.move_to(left);
+    builder.arc_to(radii, px(0.0), false, true, right);
+    builder.arc_to(radii, px(0.0), false, true, left);
+    builder.close();
+    builder.build().ok()
+}
+
+fn approx_ellipse_perimeter(rx: f64, ry: f64) -> f64 {
+    let h = ((rx - ry) / (rx + ry)).powi(2);
+    std::f64::consts::PI * (rx + ry) * (1.0 + (3.0 * h) / (10.0 + (4.0 - 3.0 * h).sqrt()))
+}
 
 fn resolved_label_font_size(style: &ShapeStyle, ctx: &PrimitivePaintContext<'_>) -> f32 {
     style
@@ -520,15 +546,21 @@ pub(super) fn paint_hover_halo(
                 ctx.timestamp_to_x(end.timestamp),
                 ctx.value_to_y(end.price),
             ) {
-                let mut ring = [(0.0, 0.0); ELLIPSE_SEGMENTS + 1];
-                sample_ellipse_points(
-                    0.5 * (x0 + x1),
-                    0.5 * (y0 + y1),
-                    0.5 * (x1 - x0).abs().max(1.0),
-                    0.5 * (y1 - y0).abs().max(1.0),
-                    &mut ring,
-                );
-                paint_polyline(window, &ring, halo_w, LinePattern::Solid, halo, plot);
+                let cx_pt = 0.5 * (x0 + x1);
+                let cy_pt = 0.5 * (y0 + y1);
+                let rx = 0.5 * (x1 - x0).abs().max(1.0);
+                let ry = 0.5 * (y1 - y0).abs().max(1.0);
+                if rx <= MAX_ANALYTIC_ELLIPSE_RADIUS && ry <= MAX_ANALYTIC_ELLIPSE_RADIUS {
+                    if let Some(path) =
+                        build_ellipse_path(PathBuilder::stroke(px(halo_w)), cx_pt, cy_pt, rx, ry)
+                    {
+                        window.paint_path(path, halo);
+                    }
+                } else {
+                    let mut ring = [(0.0, 0.0); ELLIPSE_SEGMENTS + 1];
+                    sample_ellipse_points(cx_pt, cy_pt, rx, ry, &mut ring);
+                    paint_polyline(window, &ring, halo_w, LinePattern::Solid, halo, plot);
+                }
             }
         }
         ShapeKind::Triangle { a, b, c, .. } => {
@@ -864,8 +896,6 @@ pub(super) fn paint_shape(
                 let cy_pt = 0.5 * (y0 + y1);
                 let rx = 0.5 * (x1 - x0).abs().max(1.0);
                 let ry = 0.5 * (y1 - y0).abs().max(1.0);
-                let mut ring = [(0.0, 0.0); ELLIPSE_SEGMENTS + 1];
-                sample_ellipse_points(cx_pt, cy_pt, rx, ry, &mut ring);
                 let fill_hsla = resolve_zone_fill(
                     *fill_color,
                     stroke_color,
@@ -877,23 +907,40 @@ pub(super) fn paint_shape(
                 let border_hsla = border_color
                     .map(|c| ctx.resolve_color(c))
                     .unwrap_or(stroke_color);
-                let mut builder = PathBuilder::fill();
-                builder.move_to(point(px(ring[0].0 as f32), px(ring[0].1 as f32)));
-                for &(px_i, py_i) in &ring[1..ELLIPSE_SEGMENTS] {
-                    builder.line_to(point(px(px_i as f32), px(py_i as f32)));
+                if rx <= MAX_ANALYTIC_ELLIPSE_RADIUS && ry <= MAX_ANALYTIC_ELLIPSE_RADIUS {
+                    if let Some(path) =
+                        build_ellipse_path(PathBuilder::fill(), cx_pt, cy_pt, rx, ry)
+                    {
+                        window.paint_path(path, fill_hsla);
+                    }
+                    let perimeter = approx_ellipse_perimeter(rx, ry);
+                    if let Some(builder) =
+                        stroke_builder(*border_width, entity.style.pattern, perimeter)
+                        && let Some(path) = build_ellipse_path(builder, cx_pt, cy_pt, rx, ry)
+                    {
+                        window.paint_path(path, border_hsla);
+                    }
+                } else {
+                    let mut ring = [(0.0, 0.0); ELLIPSE_SEGMENTS + 1];
+                    sample_ellipse_points(cx_pt, cy_pt, rx, ry, &mut ring);
+                    let mut builder = PathBuilder::fill();
+                    builder.move_to(point(px(ring[0].0 as f32), px(ring[0].1 as f32)));
+                    for &(px_i, py_i) in &ring[1..ELLIPSE_SEGMENTS] {
+                        builder.line_to(point(px(px_i as f32), px(py_i as f32)));
+                    }
+                    builder.close();
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, fill_hsla);
+                    }
+                    paint_polyline(
+                        window,
+                        &ring,
+                        *border_width,
+                        entity.style.pattern,
+                        border_hsla,
+                        plot,
+                    );
                 }
-                builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, fill_hsla);
-                }
-                paint_polyline(
-                    window,
-                    &ring,
-                    *border_width,
-                    entity.style.pattern,
-                    border_hsla,
-                    plot,
-                );
                 if let Some(ref label) = entity.style.label
                     && !label.is_empty()
                 {

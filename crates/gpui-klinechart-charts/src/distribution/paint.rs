@@ -345,7 +345,7 @@ fn collect_reference_lines(
     refs
 }
 
-struct PlacedPill {
+pub(super) struct PlacedPill {
     x_left: f32,
     y_top: f32,
     width: f32,
@@ -795,17 +795,18 @@ pub fn paint_distribution_data(
     let _ = paint_distribution_internal(data, style, None, None, None, bounds, window, cx);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_distribution_internal(
+pub(super) struct PreparedDistribution {
+    pub(super) layout: DistributionLayout,
+    pub(super) placed_pills: Vec<PlacedPill>,
+}
+
+pub(super) fn prepare_distribution_layout(
     data: &DistributionData,
     style: &ReturnDistributionStyle,
-    hovered_bin: Option<usize>,
-    hover_cursor: Option<(f32, f32)>,
     text_cache: Option<&ChartRenderCache>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-    cx: &mut App,
-) -> Option<DistributionLayout> {
+) -> Option<PreparedDistribution> {
     // Always validate style first so invalid styles paint zero quads.
     if style.validate().is_err() {
         return None;
@@ -848,6 +849,54 @@ pub(super) fn paint_distribution_internal(
         (max_row + 1).min(MAX_PILL_ROWS)
     };
     let layout = DistributionLayout::compute(bounds, style, data, y_axis_w, pill_rows)?;
+    Some(PreparedDistribution {
+        layout,
+        placed_pills,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_distribution_internal(
+    data: &DistributionData,
+    style: &ReturnDistributionStyle,
+    hovered_bin: Option<usize>,
+    hover_cursor: Option<(f32, f32)>,
+    text_cache: Option<&ChartRenderCache>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<DistributionLayout> {
+    let prepared = prepare_distribution_layout(data, style, text_cache, bounds, window)?;
+    let layout = prepared.layout;
+    paint_distribution_with_layout(
+        data,
+        style,
+        hovered_bin,
+        hover_cursor,
+        &prepared,
+        text_cache,
+        bounds,
+        window,
+        cx,
+    );
+    Some(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_distribution_with_layout(
+    data: &DistributionData,
+    style: &ReturnDistributionStyle,
+    hovered_bin: Option<usize>,
+    hover_cursor: Option<(f32, f32)>,
+    prepared: &PreparedDistribution,
+    text_cache: Option<&ChartRenderCache>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let layout = &prepared.layout;
+    let placed_pills = &prepared.placed_pills;
+    let refs = collect_reference_lines(data, style);
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(fill(bounds, color_to_hsla(style.background)));
@@ -1020,7 +1069,7 @@ pub(super) fn paint_distribution_internal(
             // Collision-free top pills for vertical reference lines.
             if ph >= 96.0 {
                 let pill_fs = (style.small_font_size - 0.5).max(8.5);
-                for pill in &placed_pills {
+                for pill in placed_pills {
                     paint_pill_badge(
                         window,
                         cx,
@@ -1191,8 +1240,6 @@ pub(super) fn paint_distribution_internal(
             );
         }
     });
-
-    Some(layout)
 }
 
 #[cfg(test)]

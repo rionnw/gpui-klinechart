@@ -27,7 +27,11 @@ fn resolve_dash_array(pattern: LinePattern, estimated_span: f64) -> Option<(f32,
     Some((dash_clamped, gap_clamped))
 }
 
-fn stroke_builder(width: f32, pattern: LinePattern, estimated_span: f64) -> Option<PathBuilder> {
+pub(crate) fn stroke_builder(
+    width: f32,
+    pattern: LinePattern,
+    estimated_span: f64,
+) -> Option<PathBuilder> {
     let stroke_w = px(width.max(0.5));
     match pattern {
         LinePattern::Solid => Some(PathBuilder::stroke(stroke_w)),
@@ -293,11 +297,7 @@ pub(crate) fn paint_pill_label(
 /// Returns `true` when `point` falls inside `bounds`.
 #[must_use]
 pub(crate) fn bounds_contains(bounds: Bounds<Pixels>, pt: (f64, f64)) -> bool {
-    let x0 = f32::from(bounds.origin.x) as f64;
-    let y0 = f32::from(bounds.origin.y) as f64;
-    let x1 = x0 + f32::from(bounds.size.width) as f64;
-    let y1 = y0 + f32::from(bounds.size.height) as f64;
-    pt.0 >= x0 && pt.0 <= x1 && pt.1 >= y0 && pt.1 <= y1
+    bounds.contains(&point(px(pt.0 as f32), px(pt.1 as f32)))
 }
 
 /// Returns the continuous visible timestamp window `[lo, hi]` matching

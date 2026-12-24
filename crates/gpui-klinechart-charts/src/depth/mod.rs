@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
+    Styled as _, Window, canvas, div,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -820,17 +820,9 @@ impl DepthChart {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            self.last_abs_pos = None;
-            if self.hovered.take().is_some() {
-                self.fire_hover();
-                cx.notify();
-            }
-            return;
-        }
         let Some(layout) = self.last_layout.get() else {
             return;
         };
@@ -907,8 +899,7 @@ impl Render for DepthChart {
         let text_cache_paint = Rc::clone(&self.text_cache);
         #[cfg(test)]
         let rebuild_counter = Rc::clone(&self.layout_rebuild_count);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         div()
             .id(("depth-chart", cx.entity_id()))
@@ -916,6 +907,7 @@ impl Render for DepthChart {
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_boundary))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -979,19 +971,9 @@ impl Render for DepthChart {
                                 });
                             });
                         }
-                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                        (layout, hitbox)
+                        layout
                     },
-                    move |bounds, (layout, hitbox), window, cx| {
-                        let weak_for_move = weak_self.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Bubble {
-                                let inside = hitbox.is_hovered_at(event.position, window);
-                                let _ = weak_for_move.update(cx, |chart, cx| {
-                                    chart.handle_mouse_move(event, inside, cx);
-                                });
-                            }
-                        });
+                    move |bounds, layout, window, cx| {
                         paint_depth_with_layout(
                             &curve_paint,
                             &style_paint,
@@ -1477,5 +1459,85 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("draw notional mode");
+    }
+
+    #[gpui_kit::test]
+    fn occluded_overlay_clears_hover_and_suppresses_mouse_move(cx: &mut TestAppContext) {
+        struct OccludeHost {
+            chart: Entity<DepthChart>,
+        }
+
+        impl Render for OccludeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(self.chart.clone())
+                    .child(
+                        div()
+                            .id("occlude-cover")
+                            .occlude()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(320.0))
+                            .h_full(),
+                    )
+            }
+        }
+
+        let hover_log = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let hover_cb = Rc::clone(&hover_log);
+        let chart = cx.new(|cx| {
+            let (bids, asks) = sample_book();
+            let mut c = DepthChart::new(bids, asks, DepthStyle::dark(), cx);
+            c.on_hover(move |info| hover_cb.borrow_mut().push(info.is_some()));
+            c
+        });
+        let win_chart = chart.clone();
+        let window = cx.open_window(size(px(640.0), px(360.0)), move |_, _| OccludeHost {
+            chart: win_chart,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            // Move into unoccluded left half (bid side).
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: point(px(140.0), px(180.0)),
+                    pressed_button: None,
+                    modifiers: gpui_kit::Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let _ = window.draw(cx);
+        })
+        .expect("hover unoccluded left");
+        assert!(chart.read_with(cx, |c, _| c.hovered().is_some()));
+
+        // Move onto occluded right sibling -> on_hover(&false) clears hover.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: point(px(480.0), px(180.0)),
+                    pressed_button: None,
+                    modifiers: gpui_kit::Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let _ = window.draw(cx);
+        })
+        .expect("hover occluded right");
+        assert!(
+            chart.read_with(cx, |c, _| c.hovered().is_none()),
+            "hover must clear when cursor moves onto an .occlude() sibling"
+        );
+        assert_eq!(hover_log.borrow().last().copied(), Some(false));
     }
 }

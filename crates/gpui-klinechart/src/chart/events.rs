@@ -307,10 +307,7 @@ impl KLineChart {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fh = self
-            .focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone();
+        let fh = self.focus_handle(cx);
         window.focus(&fh, cx);
         let shift_changed = self
             .state

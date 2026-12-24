@@ -18,9 +18,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
+    App, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 use gpui_klinechart::{
     ChartRenderCache, Color, LinePattern, LineStyle, TrendPalette, ValueFormatter,
@@ -31,7 +31,8 @@ use crate::render_util::opt_arc_eq;
 
 use self::paint::{
     PayoffCacheRef, PayoffLayout, PayoffLegendHit, PayoffRenderCache, build_hover_info,
-    has_remaining_time, paint_option_payoff_cached, theoretical_curve_label, view_range_cache_key,
+    ensure_payoff_frame, has_remaining_time, paint_option_payoff_cached,
+    paint_option_payoff_from_cache, theoretical_curve_label, view_range_cache_key,
 };
 
 pub use math::{
@@ -1164,7 +1165,7 @@ pub fn paint_option_payoff_with_cache(
         return;
     }
     let summary = compute_payoff_summary(legs, params).ok();
-    let _ = paint_option_payoff_cached(
+    paint_option_payoff_cached(
         legs,
         params,
         custom_curves,
@@ -1599,7 +1600,7 @@ impl OptionPayoffChart {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hovered {
+        if !hovered && self.drag.is_none() {
             self.clear_hover(cx);
         }
     }
@@ -1637,49 +1638,47 @@ impl OptionPayoffChart {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        hitbox_hovered: bool,
         cx: &mut Context<Self>,
     ) {
         let abs_x = f32::from(event.position.x);
         let abs_y = f32::from(event.position.y);
-        if event.pressed_button == Some(MouseButton::Left)
-            && let (Some(mut drag), Some(layout)) = (self.drag, self.last_layout.get())
-        {
-            if (abs_x - drag.start_abs_x).abs() > DRAG_THRESHOLD_PX {
-                let prev_range = self.view_range;
-                self.pan_range(
-                    drag.start_range,
-                    abs_x - drag.start_abs_x,
-                    layout.plot_w() as f32,
-                );
-                drag.last_abs_x = abs_x;
-                self.drag = Some(drag);
-                if self.view_range != prev_range {
-                    self.clear_hover_without_notify();
-                    cx.notify();
+        if let (Some(mut drag), Some(layout)) = (self.drag, self.last_layout.get()) {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if (abs_x - drag.start_abs_x).abs() > DRAG_THRESHOLD_PX {
+                    let prev_range = self.view_range;
+                    self.pan_range(
+                        drag.start_range,
+                        abs_x - drag.start_abs_x,
+                        layout.plot_w() as f32,
+                    );
+                    drag.last_abs_x = abs_x;
+                    self.drag = Some(drag);
+                    if self.view_range != prev_range {
+                        self.clear_hover_without_notify();
+                        cx.notify();
+                    }
                 }
+                return;
             }
+            // Left button is no longer held (e.g., missed mouse-up): release drag defensively.
+            self.drag = None;
+        }
+        if !hitbox_hovered {
+            self.clear_hover(cx);
             return;
         }
         self.update_hover_at(abs_x, abs_y, cx);
     }
 
-    fn handle_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    fn finish_drag(&mut self) {
         self.drag = None;
     }
 
     fn hit_test_legend(&self, abs_x: f32, abs_y: f32) -> Option<String> {
+        let pt = point(px(abs_x), px(abs_y));
         for hit in self.legend_hits.borrow().iter() {
-            let x0 = f32::from(hit.bounds.origin.x);
-            let y0 = f32::from(hit.bounds.origin.y);
-            let x1 = x0 + f32::from(hit.bounds.size.width);
-            let y1 = y0 + f32::from(hit.bounds.size.height);
-            if abs_x >= x0 && abs_x <= x1 && abs_y >= y0 && abs_y <= y1 {
+            if hit.bounds.contains(&pt) {
                 return Some(hit.label.clone());
             }
         }
@@ -1689,11 +1688,14 @@ impl OptionPayoffChart {
 
 impl Render for OptionPayoffChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let legs = Rc::clone(&self.legs);
-        let params = Rc::clone(&self.params);
-        let custom_curves = Rc::clone(&self.custom_curves);
+        let legs_prepaint = Rc::clone(&self.legs);
+        let params_prepaint = Rc::clone(&self.params);
+        let params_paint = Rc::clone(&self.params);
+        let custom_curves_prepaint = Rc::clone(&self.custom_curves);
+        let custom_curves_paint = Rc::clone(&self.custom_curves);
         let reference_lines = Rc::clone(&self.reference_lines);
-        let style = Rc::clone(&self.style);
+        let style_prepaint = Rc::clone(&self.style);
+        let style_paint = Rc::clone(&self.style);
         let summary = self.summary.clone();
         let show_expiration = self.show_expiration;
         let show_theoretical = self.show_theoretical;
@@ -1703,12 +1705,16 @@ impl Render for OptionPayoffChart {
         let hover = self.hover.clone();
         let last_layout = Rc::clone(&self.last_layout);
         let legend_hits = Rc::clone(&self.legend_hits);
-        let render_cache = Rc::clone(&self.render_cache);
-        let text_cache = Rc::clone(&self.text_cache);
+        let render_cache_prepaint = Rc::clone(&self.render_cache);
+        let render_cache_paint = Rc::clone(&self.render_cache);
+        let text_cache_prepaint = Rc::clone(&self.text_cache);
+        let text_cache_paint = Rc::clone(&self.text_cache);
+        let weak_self = cx.entity().downgrade();
+        let weak_for_sync = weak_self.clone();
         let visibility_key: Rc<[bool]> = Rc::from(
             std::iter::once(show_expiration)
                 .chain(std::iter::once(show_theoretical))
-                .chain(custom_curves.iter().map(|c| c.visible))
+                .chain(self.custom_curves.iter().map(|c| c.visible))
                 .collect::<Vec<_>>(),
         );
         #[cfg(test)]
@@ -1720,8 +1726,6 @@ impl Render for OptionPayoffChart {
             .overflow_hidden()
             .on_hover(cx.listener(Self::handle_hover_change))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let dy = f64::from(event.delta.pixel_delta(px(16.0)).y);
                 let abs_x = f32::from(event.position.x);
@@ -1732,36 +1736,82 @@ impl Render for OptionPayoffChart {
             }))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
+                    move |bounds, window, cx| {
+                        let prev = last_layout.get();
                         let cache_ref = PayoffCacheRef {
-                            cache: render_cache.as_ref(),
+                            cache: render_cache_prepaint.as_ref(),
                             data_revision,
                             style_revision,
                             view_range_key: view_range_cache_key(view_range),
                             visibility_key,
                         };
-                        let (layout, hits) = paint_option_payoff_cached(
-                            &legs,
-                            &params,
-                            &custom_curves,
-                            &reference_lines,
-                            &style,
+                        let (layout, hits) = ensure_payoff_frame(
+                            &legs_prepaint,
+                            &params_prepaint,
+                            &custom_curves_prepaint,
+                            &style_prepaint,
                             view_range,
                             show_expiration,
                             show_theoretical,
-                            hover.as_ref(),
                             summary.as_deref(),
-                            Some(cache_ref),
-                            Some(text_cache.as_ref()),
+                            cache_ref,
+                            Some(text_cache_prepaint.as_ref()),
                             #[cfg(test)]
                             Some(&rebuild_counter),
                             bounds,
                             window,
-                            cx,
                         );
                         last_layout.set(layout);
                         *legend_hits.borrow_mut() = hits;
+                        let geom_changed = match (prev, layout) {
+                            (Some(a), Some(b)) => a.plot != b.plot || a.x_axis != b.x_axis,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if geom_changed {
+                            let weak = weak_for_sync.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |chart, cx| {
+                                    if chart.drag.is_none() {
+                                        chart.clear_hover(cx);
+                                    }
+                                });
+                            });
+                        }
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                    },
+                    move |bounds, hitbox, window, cx| {
+                        let weak_for_move = weak_self.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let inside = hitbox.is_hovered_at(event.position, window);
+                                let _ = weak_for_move.update(cx, |chart, cx| {
+                                    chart.handle_mouse_move(event, inside, cx);
+                                });
+                            }
+                        });
+                        let weak_for_up = weak_self.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                                let _ = weak_for_up.update(cx, |chart, _| {
+                                    chart.finish_drag();
+                                });
+                            }
+                        });
+                        paint_option_payoff_from_cache(
+                            &params_paint,
+                            &custom_curves_paint,
+                            &reference_lines,
+                            &style_paint,
+                            show_expiration,
+                            show_theoretical,
+                            hover.as_ref(),
+                            render_cache_paint.as_ref(),
+                            Some(text_cache_paint.as_ref()),
+                            bounds,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),
@@ -2182,5 +2232,74 @@ mod tests {
             assert!(window.painted_quads().is_empty());
         })
         .expect("invalid legs zero quads");
+    }
+
+    #[gpui_kit::test]
+    fn drag_outside_bounds_continues_panning_and_release_outside_clears_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let chart_slot: Rc<RefCell<Option<Entity<OptionPayoffChart>>>> =
+            Rc::new(RefCell::new(None));
+        let chart_slot_init = Rc::clone(&chart_slot);
+        let window = cx.open_window(size(px(640.0), px(360.0)), move |_w, cx| {
+            let chart = cx.new(|cx| {
+                OptionPayoffChart::new(
+                    sample_legs(),
+                    PayoffEvalParams::new(100.0).with_default_days_to_expiry(30.0),
+                    OptionPayoffStyle::dark(),
+                    cx,
+                )
+            });
+            *chart_slot_init.borrow_mut() = Some(chart.clone());
+            struct PayoffHost {
+                chart: Entity<OptionPayoffChart>,
+            }
+            impl Render for PayoffHost {
+                fn render(
+                    &mut self,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    div().size_full().child(self.chart.clone())
+                }
+            }
+            PayoffHost { chart }
+        });
+        let chart = chart_slot.borrow().clone().expect("chart");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(chart.read(cx).view_range().is_none());
+
+            // Press inside plot, drag well past the right window boundary.
+            let p_start = point(px(300.0), px(200.0));
+            let p_outside = point(px(720.0), px(200.0));
+            window.pointer_down(p_start, MouseButton::Left, cx);
+            window.pointer_move(p_outside, Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+
+            let panned = chart
+                .read(cx)
+                .view_range()
+                .expect("dragging outside widget bounds must continue panning");
+
+            // Release outside widget bounds -> drag must clear cleanly.
+            window.pointer_up(p_outside, MouseButton::Left, cx);
+            window.render_frame(cx);
+            assert!(
+                chart.read(cx).drag.is_none(),
+                "releasing outside widget must clear drag state"
+            );
+
+            // Re-entering with left button held must NOT jump back to the stale drag origin.
+            window.pointer_move(point(px(220.0), px(200.0)), Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                chart.read(cx).view_range(),
+                Some(panned),
+                "stale drag state must not hijack subsequent mouse moves"
+            );
+        })
+        .expect("drag outside bounds test");
     }
 }

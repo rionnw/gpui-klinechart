@@ -12,10 +12,10 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, Corners, DispatchPhase, Edges, FontWeight, HitboxBehavior,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, TextAlign,
-    Window, canvas, div, fill, point, px, size,
+    App, Bounds, ContentMask, Context, Corners, Edges, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, TextAlign, Window, canvas, div, fill, point, px,
+    size,
 };
 use gpui_klinechart::{ChartRenderCache, Color, TrendPalette, ValueFormatter};
 
@@ -1130,19 +1130,9 @@ impl TreemapChart {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hitbox_hovered: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !hitbox_hovered {
-            let cleared = self.state.borrow_mut().clear_hover();
-            if cleared {
-                self.hovered_snapshot = None;
-                self.fire_hover(None);
-                cx.notify();
-            }
-            return;
-        }
-
         let (index_changed, should_notify, new_tile) = {
             let mut state = self.state.borrow_mut();
             let hit = state.hit_test_window(event.position);
@@ -1319,8 +1309,7 @@ impl Render for TreemapChart {
         let state_prepaint = self.state.clone();
         let state_paint = self.state.clone();
         let text_cache = Rc::clone(&self.text_cache);
-        let weak_self = cx.entity().downgrade();
-        let weak_for_sync = weak_self.clone();
+        let weak_for_sync = cx.entity().downgrade();
 
         let mut root = div()
             .id(("treemap-chart", cx.entity_id()))
@@ -1351,9 +1340,10 @@ impl Render for TreemapChart {
                 .min_h_0()
                 .on_hover(cx.listener(Self::handle_hover_boundary))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                .on_mouse_move(cx.listener(Self::handle_mouse_move))
                 .child(
                     canvas(
-                        move |bounds, window, cx| {
+                        move |bounds, _window, cx| {
                             let hover_invalidated =
                                 state_prepaint.borrow_mut().ensure_layout(bounds);
                             if hover_invalidated {
@@ -1369,20 +1359,8 @@ impl Render for TreemapChart {
                                     });
                                 });
                             }
-                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
                         },
-                        move |bounds, hitbox, window, cx| {
-                            let weak_for_move = weak_self.clone();
-                            window.on_mouse_event(
-                                move |event: &MouseMoveEvent, phase, window, cx| {
-                                    if phase == DispatchPhase::Bubble {
-                                        let inside = hitbox.is_hovered_at(event.position, window);
-                                        let _ = weak_for_move.update(cx, |chart, cx| {
-                                            chart.handle_mouse_move(event, inside, cx);
-                                        });
-                                    }
-                                },
-                            );
+                        move |bounds, (), window, cx| {
                             let state = state_paint.borrow();
                             if let Some(entry) = &state.cache {
                                 paint_treemap_with_cache(
